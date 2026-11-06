@@ -1,5 +1,7 @@
 # MemRBCV viewer for Windows (Rust, no R needed)
 
+Author: Stephan Frickenhaus, Alfred-Wegener-Institute Helmholtz Centre for Polar and Marine Research, Bremerhaven, Germany; created with Claude on the basis of MemRBCV, an R MemRBC shape object viewer.
+
 This project gives you two ways to view MemRBC shape files on Windows. R is not needed for either one:
 
 - **Explorer preview pane**: select a `.qs2`, `.qdata`, `.rds`, `.RData`, `.rda` or `.rdat` file and the preview pane shows the shape in 3D. You can rotate, zoom and step through chains with the mouse and keyboard. Explorer thumbnails (medium or large icons) show the shape too.
@@ -110,7 +112,3 @@ The source is in `source/`.
   - `host_test.c` loads the preview DLL the way Explorer does.
 
 Crates (all pure Rust): `windows-sys`, `flate2`, `lzma-rs`, `bzip2-rs`, `ruzstd`.
-
-Author: Stephan Frickenhaus, Alfred-Wegener-Institute Helmholtz Centre for Polar and Marine Research, Bremerhaven, Germany
-
-Created with Claude
