@@ -1,0 +1,332 @@
+//! Port of MemRBCV R/read_plot.R: infer_L(), as_phi(), shapes_from_object().
+
+use crate::geom::{aref_standard, Params};
+use crate::rser::{RObj, RVal};
+
+type Res<T> = Result<T, String>;
+
+#[derive(Clone, Debug)]
+pub struct LInfo {
+    pub l: usize,
+    pub l0: bool,
+    pub pointsym: bool,
+}
+
+fn kp(l: usize) -> usize {
+    (1..=l).step_by(2).map(|k| 2 * k + 1).sum()
+}
+
+/// Degree L from the number of coefficient rows K
+pub fn infer_l(k: usize, l_hint: Option<usize>, ps: Option<bool>) -> Res<LInfo> {
+    if let Some(lh) = l_hint {
+        let cands = [((lh + 1) * (lh + 1) - 1, false, false), ((lh + 1) * (lh + 1), true, false), (kp(lh), false, true), (kp(lh) + 1, true, true)];
+        for (kk, l0, p) in cands {
+            if k == kk && ps.map_or(true, |x| x == p) {
+                return Ok(LInfo { l: lh, l0, pointsym: p });
+            }
+        }
+    }
+    if ps != Some(true) {
+        for l in 1..=80 {
+            if k == (l + 1) * (l + 1) - 1 {
+                return Ok(LInfo { l, l0: false, pointsym: false });
+            }
+            if k == (l + 1) * (l + 1) {
+                return Ok(LInfo { l, l0: true, pointsym: false });
+            }
+        }
+    }
+    if ps != Some(false) {
+        for l in (1..=81).step_by(2) {
+            let kk = kp(l);
+            if k == kk {
+                return Ok(LInfo { l, l0: false, pointsym: true });
+            }
+            if k == kk + 1 {
+                return Ok(LInfo { l, l0: true, pointsym: true });
+            }
+        }
+    }
+    Err(format!("cannot infer L from {k} coefficient rows"))
+}
+
+/// coefficient matrix phi [3K, N] (column-major: columns are shapes)
+#[derive(Clone, Debug)]
+pub struct Phi {
+    pub data: Vec<f64>,
+    pub k: usize,
+    pub n: usize,
+}
+
+pub fn as_phi(x: &RObj) -> Res<Phi> {
+    if x.inherits(&["torch_tensor"]) {
+        return Err("torch tensors cannot be read without R (convert with as.array() before saving)".into());
+    }
+    if x.is_list() {
+        if let Some(p) = x.get("phi") {
+            return as_phi(&p);
+        }
+        if let Some(a) = x.get("A") {
+            return as_phi(&a);
+        }
+        return Err("list without $phi or $A".into());
+    }
+    let v = x.num().ok_or_else(|| format!("coefficients are of type {}, not numeric", x.type_name()))?;
+    match x.dim() {
+        None => {
+            let len = v.len();
+            if len % 3 != 0 {
+                return Err("coefficient vector length not divisible by 3".into());
+            }
+            for n in 1..=200 {
+                if len % (3 * n) != 0 {
+                    continue;
+                }
+                let k = len / (3 * n);
+                if infer_l(k, None, None).is_ok() {
+                    return Ok(Phi { data: v, k, n });
+                }
+            }
+            Err(format!("cannot split a coefficient vector of length {len} into shapes"))
+        }
+        Some(d) if d.len() == 3 => Ok(Phi { k: d[0], n: d[2], data: v }), // [K, 3, N] -> matrix(x, K*3)
+        Some(d) if d.len() == 2 && d[1] == 3 => Ok(Phi { k: d[0], n: 1, data: v }),
+        Some(d) if d.len() == 2 && d[0] % 3 == 0 => Ok(Phi { k: d[0] / 3, n: d[1], data: v }),
+        Some(d) => Err(format!("unrecognised coefficient layout {}", d.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" x "))),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub class: String,
+    pub obj_name: Option<String>,
+    pub notes: Vec<String>,
+    pub grid_stored: Option<String>,
+    pub results: Vec<String>,
+    pub history: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShapeSet {
+    /// [3K, N] column-major, K rows per coordinate (l = 0 rows removed)
+    pub phi: Vec<f64>,
+    pub k: usize,
+    pub l: usize,
+    pub pointsym: bool,
+    pub n: usize,
+    pub c0: Vec<f64>,
+    pub c0_attr: Option<Vec<f64>>,
+    pub par: Params,
+    pub aref: [[f64; 3]; 3],
+    pub assumed: Vec<String>,
+    pub info: Info,
+}
+
+impl ShapeSet {
+    pub fn coef(&self, j: usize) -> &[f64] {
+        &self.phi[j * 3 * self.k..(j + 1) * 3 * self.k]
+    }
+}
+
+fn num_opt(o: Option<RObj>) -> Option<Vec<f64>> {
+    o.and_then(|x| x.num())
+}
+
+fn int_opt(o: Option<RObj>) -> Option<usize> {
+    o.and_then(|x| x.num1()).filter(|x| x.is_finite()).map(|x| x as usize)
+}
+
+fn truthy(o: Option<RObj>) -> bool {
+    o.and_then(|x| x.num1()).map_or(false, |x| x != 0.0 && !x.is_nan())
+}
+
+/// matrix rows/cols of a numeric R object (vector -> n x 1)
+fn mat(o: &RObj) -> Option<(Vec<f64>, usize, usize)> {
+    let v = o.num()?;
+    match o.dim() {
+        Some(d) if d.len() == 2 => Some((v, d[0], d[1])),
+        _ => {
+            let n = v.len();
+            Some((v, n, 1))
+        }
+    }
+}
+
+pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet> {
+    let mut info = Info { class: obj.class().join("/"), obj_name, ..Default::default() };
+    if info.class.is_empty() {
+        info.class = obj.type_name().to_string();
+    }
+    let mut par = Params::default();
+    let mut c0: Option<Vec<f64>> = None;
+    let mut aref: Option<RObj> = None;
+    let mut assumed = Vec::new();
+    let phi: Phi;
+    let lp: LInfo;
+
+    if obj.inherits(&["MemChain"]) {
+        let ph = obj.get("phi").ok_or("MemChain without $phi")?;
+        let v = ph.num().ok_or("MemChain $phi is not numeric")?;
+        let k = int_opt(obj.path(&["basis", "Ai"])).ok_or("MemChain without $basis$Ai")?;
+        let l = int_opt(obj.path(&["basis", "L"])).ok_or("MemChain without $basis$L")?;
+        let n = v.len() / (3 * k).max(1);
+        phi = Phi { data: v, k, n };
+        lp = LInfo { l, l0: false, pointsym: truthy(obj.path(&["basis", "pointsym"])) };
+        if let Some(p) = obj.get("par") {
+            for (nm, val) in p.names().iter().zip(p.elements()) {
+                if let (Some(slot), Some(x)) = (par.get_mut(nm), val.num1()) {
+                    *slot = x;
+                }
+            }
+        }
+        c0 = num_opt(obj.get("C0"));
+        aref = obj.path(&["ref", "ARef"]);
+        let gt = obj.path(&["grid", "type"]).map(|x| x.strings().join("")).unwrap_or_else(|| "?".into());
+        let gn = int_opt(obj.path(&["grid", "ndof"])).map(|x| x.to_string()).unwrap_or_else(|| "?".into());
+        info.grid_stored = Some(format!("{gt}, {gn} points"));
+        let nms = obj.names();
+        info.results = ["StringTrans", "PRSD", "Newton", "MMC", "MTM", "BiHyperTrans", "Rep", "Saddle", "EstimError", "Modes"]
+            .iter()
+            .filter(|r| nms.iter().any(|n| n == *r))
+            .map(|s| s.to_string())
+            .collect();
+    } else if obj.inherits(&["MemRBC"]) {
+        let st = obj.path(&["StringTrans", "phi"]);
+        let pp = if let Some(sp) = st {
+            let p = as_phi(&sp)?;
+            info.notes.push(format!("0.7.0 string: {} images from $StringTrans$phi", p.n));
+            c0 = num_opt(obj.path(&["StringTrans", "C0"]));
+            p
+        } else {
+            as_phi(&obj.get("A").ok_or("MemRBC without $A")?)?
+        };
+        let lmax = int_opt(obj.path(&["bas", "L_max"]));
+        let ps = if truthy(obj.path(&["bas", "Pointsymmetry"])) { Some(true) } else { None };
+        lp = infer_l(pp.k, lmax, ps).or_else(|_| infer_l(pp.k, None, None))?;
+        if let Some(lm) = lmax {
+            if lm != lp.l {
+                info.notes.push(format!("bas$L_max = {lm}, coefficients give L = {}", lp.l));
+            }
+        }
+        phi = pp;
+        if let Some(p) = obj.get("Params") {
+            for (nm, val) in p.names().iter().zip(p.elements()) {
+                if nm == "M.C0" || nm == "M.Es" {
+                    continue;
+                }
+                let key = nm.strip_prefix("M.").unwrap_or(nm);
+                if let (Some(slot), Some(x)) = (par.get_mut(key), val.num1()) {
+                    *slot = x;
+                }
+            }
+        }
+        if c0.is_none() {
+            c0 = num_opt(obj.path(&["Params", "M.C0"]))
+                .or_else(|| obj.get("A").and_then(|a| a.attr("C0").and_then(|c| c.num())).map(|v| vec![v[0]]))
+                .or_else(|| num_opt(obj.get("C0")));
+        }
+        aref = obj.path(&["Ref", "ARef"]).or_else(|| obj.get("ARef"));
+        info.grid_stored = Some(match obj.path(&["grd", "GridType"]) {
+            Some(gt) => format!("{}, {} points", gt.strings().join(""), obj.path(&["grd", "U"]).map(|u| u.len()).unwrap_or(0)),
+            None => "?".into(),
+        });
+        if let Some(h) = obj.get("history") {
+            let hs: Vec<String> = if h.is_list() { h.elements().iter().map(|e| e.strings().join(" ")).collect() } else { h.strings() };
+            info.history = hs.iter().rev().take(3).rev().cloned().collect();
+        }
+    } else if obj.inherits(&["MemRBC_Ens"]) {
+        let a = obj.get("Aens_save").ok_or("MemRBC_Ens without saved coefficients ($Aens_save)")?;
+        phi = as_phi(&a)?;
+        lp = infer_l(phi.k, None, None)?;
+        c0 = num_opt(obj.get("C0"));
+        info.notes.push(format!("ensemble: {} members", phi.n));
+    } else {
+        phi = as_phi(obj)?;
+        lp = infer_l(phi.k, None, None)?;
+        info.notes.push("plain coefficients (no parameters in the file)".into());
+    }
+
+    let mut k = phi.k;
+    let n = phi.n;
+    if phi.data.len() < 3 * k * n || n == 0 {
+        return Err("coefficient matrix has fewer entries than expected".into());
+    }
+    let mut data = phi.data;
+    data.truncate(3 * k * n);
+    if lp.l0 {
+        // drop the leading l = 0 row of every coordinate block
+        let mut out = Vec::with_capacity(3 * (k - 1) * n);
+        for j in 0..n {
+            for b in 0..3 {
+                let base = j * 3 * k + b * k;
+                out.extend_from_slice(&data[base + 1..base + k]);
+            }
+        }
+        data = out;
+        k -= 1;
+        info.notes.push("leading l = 0 row (translation) removed".into());
+    }
+    // the coefficient count must fit the basis
+    let expect = crate::geom::Basis::new(lp.l, lp.pointsym).ai;
+    if expect != k {
+        return Err(format!("{k} coefficient rows do not match L = {} (pointsym = {}), expected {expect}", lp.l, lp.pointsym));
+    }
+
+    let c0_attr: Option<Vec<f64>> = if obj.inherits(&["MemRBC"]) {
+        obj.get("A").and_then(|a| a.attr("C0").and_then(|c| c.num()))
+    } else if !obj.inherits(&["MemChain", "MemRBC_Ens"]) {
+        obj.attr("C0").and_then(|c| c.num())
+    } else {
+        None
+    };
+    if let Some(ca) = &c0_attr {
+        if c0.is_none() {
+            c0 = Some(ca.clone());
+        }
+        info.notes.push(format!("attr(A, \"C0\") = {}", ca.iter().map(|x| crate::rser::fmt_g(*x)).collect::<Vec<_>>().join(" ")));
+    }
+    let c0 = match c0 {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            assumed.push("C0 = 0".into());
+            vec![0.0]
+        }
+    };
+    let c0: Vec<f64> = (0..n).map(|j| c0[j % c0.len()]).collect();
+
+    let aref = match aref.as_ref().and_then(mat) {
+        Some((v, mut nr, nc)) if nc >= 3 => {
+            let mut off = 0;
+            if nr > 3 && infer_l(nr, None, None).map(|x| x.l0).unwrap_or(false) {
+                off = 1;
+                nr -= 1;
+            }
+            if nr >= 3 {
+                let rows = nr + off;
+                let mut a = [[0.0; 3]; 3];
+                for (r, ar) in a.iter_mut().enumerate() {
+                    for (c, x) in ar.iter_mut().enumerate() {
+                        *x = v[c * rows + r + off];
+                    }
+                }
+                a
+            } else {
+                assumed.push("standard ellipsoid SEN reference".into());
+                aref_standard()
+            }
+        }
+        _ => {
+            assumed.push("standard ellipsoid SEN reference".into());
+            aref_standard()
+        }
+    };
+    if !obj.inherits(&["MemChain", "MemRBC"]) {
+        assumed.push("parameters model_params()".into());
+    }
+    Ok(ShapeSet { phi: data, k, l: lp.l, pointsym: lp.pointsym, n, c0, c0_attr, par, aref, assumed, info })
+}
+
+/// for diagnostics: is this object one of the MemRBC classes
+pub fn is_memrbc(o: &RObj) -> bool {
+    o.inherits(&["MemRBC", "MemChain", "MemRBC_Ens"]) || matches!(o.val, RVal::Real(_))
+}

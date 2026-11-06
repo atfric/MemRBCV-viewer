@@ -1,0 +1,16 @@
+[package]
+name = "memrbcv-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone MemRBC shape viewer: 3D window plus text information"
+
+[[bin]]
+name = "memrbcv-view"
+path = "src/main.rs"
+
+[dependencies]
+memrbcv-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

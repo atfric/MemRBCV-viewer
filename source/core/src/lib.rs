@@ -1,0 +1,343 @@
+//! memrbcv-core: read MemRBC shape objects (MemRBC 0.7.0 / MemRBC4 / MemRBC.CUDA) from .qs2 / .rds / .RData
+//! files without R, evaluate geometry and energy as the R package MemRBCV, and render them in software.
+
+pub mod geom;
+pub mod qdata;
+pub mod render;
+pub mod rser;
+pub mod shapes;
+#[cfg(windows)]
+pub mod winview;
+
+use geom::{Basis, GradNorms, Grid, Model, ShapeEval};
+use render::{Image, RenderOpts};
+use shapes::ShapeSet;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    H,
+    Alpha,
+    Beta,
+    None,
+}
+
+impl Field {
+    pub fn next(self) -> Field {
+        match self {
+            Field::H => Field::Alpha,
+            Field::Alpha => Field::Beta,
+            Field::Beta => Field::None,
+            Field::None => Field::H,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::H => "mean curvature H",
+            Field::Alpha => "SEN area dilation \u{3b1}",
+            Field::Beta => "SEN shear \u{3b2}",
+            Field::None => "no colouring",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Field> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "h" | "curv" | "curvature" => Field::H,
+            "alpha" | "a" => Field::Alpha,
+            "beta" | "b" => Field::Beta,
+            "none" | "grey" | "gray" => Field::None,
+            _ => return None,
+        })
+    }
+}
+
+/// geometry of one shape prepared for display
+pub struct ShapeView {
+    pub x: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub h: Vec<f32>,
+    pub alpha: Vec<f32>,
+    pub beta: Vec<f32>,
+    pub radius: f32,
+    /// bounding box centre
+    pub center: [f32; 3],
+    pub energy: geom::Energy,
+}
+
+impl ShapeView {
+    pub fn field(&self, f: Field) -> Option<&[f32]> {
+        match f {
+            Field::H => Some(&self.h),
+            Field::Alpha => Some(&self.alpha),
+            Field::Beta => Some(&self.beta),
+            Field::None => None,
+        }
+    }
+}
+
+pub struct Doc {
+    pub name: String,
+    pub format: String,
+    pub obj_name: Option<String>,
+    pub other_names: Vec<String>,
+    pub structure: String,
+    structures: Vec<String>,
+    pub set: Result<ShapeSet, String>,
+    model: Option<Model>,
+    disp: Option<Model>,
+    views: Vec<OnceLock<Arc<ShapeView>>>,
+    grads: Vec<OnceLock<GradNorms>>,
+}
+
+/// minimum GLS n of the display mesh
+pub const DISPLAY_MIN_N: usize = 48;
+
+impl Doc {
+    pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Doc, String> {
+        let name = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        let loaded = rser::load_bytes(bytes)?;
+        let structures: Vec<String> = (1..=5)
+            .map(|d| {
+                let mut s = String::new();
+                rser::describe(&loaded.obj, d, 40, "", &mut s);
+                s
+            })
+            .collect();
+        let structure = structures[1].clone();
+        let set = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shapes::shapes_from_object(&loaded.obj, loaded.obj_name.clone())))
+            .unwrap_or_else(|_| Err("internal error while extracting shapes".into()));
+        let (model, disp) = match &set {
+            Ok(s) => {
+                let basis = Basis::new(s.l, s.pointsym);
+                let n = geom::grid_n(s.l);
+                let m = Model::new(basis.clone(), Grid::gls(n), s.par.clone(), s.aref);
+                let d = if n < DISPLAY_MIN_N { Some(Model::new(basis, Grid::gls(DISPLAY_MIN_N), s.par.clone(), s.aref)) } else { None };
+                (Some(m), d)
+            }
+            Err(_) => (None, None),
+        };
+        let nsh = set.as_ref().map(|s| s.n).unwrap_or(0);
+        Ok(Doc {
+            name: name.to_string(),
+            format: loaded.format,
+            obj_name: loaded.obj_name,
+            other_names: loaded.other_names,
+            structure,
+            structures,
+            set,
+            model,
+            disp,
+            views: (0..nsh).map(|_| OnceLock::new()).collect(),
+            grads: (0..nsh).map(|_| OnceLock::new()).collect(),
+        })
+    }
+
+    pub fn from_path(p: &std::path::Path) -> Result<Doc, String> {
+        let b = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        Doc::from_bytes(&b, &p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+
+    /// str()-like structure of the R object, depth 1..5
+    pub fn structure_depth(&self, d: usize) -> &str {
+        &self.structures[d.clamp(1, 5) - 1]
+    }
+
+    pub fn n_shapes(&self) -> usize {
+        self.set.as_ref().map(|s| s.n).unwrap_or(0)
+    }
+
+    fn display_model(&self) -> Option<&Model> {
+        self.disp.as_ref().or(self.model.as_ref())
+    }
+
+    pub fn faces(&self) -> &[[u32; 3]] {
+        self.display_model().map(|m| m.grid.faces.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn energy_grid(&self) -> Option<(usize, usize)> {
+        self.model.as_ref().map(|m| (m.grid.n, m.grid.ndof()))
+    }
+
+    /// display geometry and energy of shape j, if already computed
+    pub fn cached_view(&self, j: usize) -> Option<Arc<ShapeView>> {
+        self.views.get(j)?.get().cloned()
+    }
+
+    /// display geometry and energy of shape j (computed once; concurrent callers wait for the same result)
+    pub fn view(&self, j: usize) -> Option<Arc<ShapeView>> {
+        let cell = self.views.get(j)?;
+        let s = self.set.as_ref().ok()?;
+        let m = self.model.as_ref()?;
+        Some(cell.get_or_init(|| self.compute_view(s, m, j)).clone())
+    }
+
+    fn compute_view(&self, s: &ShapeSet, m: &Model, j: usize) -> Arc<ShapeView> {
+        let a = s.coef(j);
+        let ev: ShapeEval = m.evaluate(a, s.c0[j], false);
+        let energy = ev.energy.clone();
+        let ev = match &self.disp {
+            Some(d) => d.evaluate(a, s.c0[j], false),
+            None => ev,
+        };
+        let faces = self.faces();
+        let normals = geom::vertex_normals(&ev.x, faces);
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in &ev.x {
+            for c in 0..3 {
+                lo[c] = lo[c].min(p[c]);
+                hi[c] = hi[c].max(p[c]);
+            }
+        }
+        let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+        let radius = ev.x.iter().map(|p| ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt()).fold(0.0f32, f32::max);
+        Arc::new(ShapeView { x: ev.x, normals, h: ev.h, alpha: ev.alpha, beta: ev.beta, radius, center, energy })
+    }
+
+    pub fn cached_grad(&self, j: usize) -> Option<GradNorms> {
+        self.grads.get(j)?.get().cloned()
+    }
+
+    /// gradient norms of shape j (computed once; analytic gradient on the standard GLS grid)
+    pub fn grad(&self, j: usize) -> Option<GradNorms> {
+        let cell = self.grads.get(j)?;
+        let s = self.set.as_ref().ok()?;
+        let m = self.model.as_ref()?;
+        Some(cell.get_or_init(|| m.evaluate(s.coef(j), s.c0[j], true).grad.unwrap_or_default()).clone())
+    }
+
+    /// number of shapes whose geometry / energy is computed
+    pub fn n_computed(&self) -> usize {
+        self.views.iter().filter(|c| c.get().is_some()).count()
+    }
+
+    /// largest radius over all shapes (consistent zoom while stepping through a chain); evaluates all shapes
+    pub fn max_radius(&self) -> f32 {
+        (0..self.n_shapes()).filter_map(|j| self.view(j)).map(|v| v.radius).fold(0.0, f32::max)
+    }
+
+    /// object information (without the per-shape table)
+    pub fn info_text(&self) -> String {
+        let mut o = String::new();
+        let mut line = |k: &str, v: String| o.push_str(&format!("{k:<12}: {v}\n"));
+        line("File", self.name.clone());
+        line("Format", self.format.clone());
+        if let Some(n) = &self.obj_name {
+            let others = if self.other_names.is_empty() { String::new() } else { format!(" (also in file: {})", self.other_names.join(", ")) };
+            line("Object name", format!("{n}{others}"));
+        }
+        match &self.set {
+            Err(e) => {
+                line("Shapes", format!("none -- {e}"));
+            }
+            Ok(s) => {
+                line("Class", s.info.class.clone());
+                line("Shapes", format!("N = {}, L = {}{}, {} coefficient rows per coordinate", s.n, s.l, if s.pointsym { " (point-symmetric, odd l only)" } else { "" }, s.k));
+                let (cmin, cmax) = s.c0.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+                line("C0", if cmin == cmax { rser::fmt_g(cmin) } else { format!("{} .. {} (per shape)", rser::fmt_g(cmin), rser::fmt_g(cmax)) });
+                let pv = s.par.values();
+                line("Parameters", geom::Params::NAMES.iter().zip(pv.iter()).map(|(n, v)| format!("{n}={}", rser::fmt_g(*v))).collect::<Vec<_>>().join(" "));
+                line("SEN ref l=1", s.aref.iter().map(|r| format!("[{}]", r.iter().map(|x| rser::fmt_g(*x)).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(" "));
+                if !s.assumed.is_empty() {
+                    line("Assumed", s.assumed.join("; "));
+                }
+                if let Some(g) = &s.info.grid_stored {
+                    line("Stored grid", g.clone());
+                }
+                if let Some((n, nd)) = self.energy_grid() {
+                    line("Energy grid", format!("GLS (RGrid) n = {n}, {nd} points{}", if n < DISPLAY_MIN_N { format!("; display mesh n = {DISPLAY_MIN_N}") } else { String::new() }));
+                }
+                if !s.info.results.is_empty() {
+                    line("Results", s.info.results.join(", "));
+                }
+                for n in &s.info.notes {
+                    line("Note", n.clone());
+                }
+                for h in &s.info.history {
+                    line("History", h.clone());
+                }
+            }
+        }
+        o
+    }
+
+    pub fn table_header() -> String {
+        format!(
+            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}",
+            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl"
+        )
+    }
+
+    pub fn table_row(&self, j: usize, with_grad: bool) -> Option<String> {
+        let v = self.view(j)?;
+        let e = &v.energy;
+        let c0 = self.set.as_ref().ok()?.c0[j];
+        let g = if with_grad { self.grad(j) } else { self.cached_grad(j) };
+        let gs = |x: Option<f64>| x.map(|x| format!("{:>10.4e}", x)).unwrap_or_else(|| format!("{:>10}", "-"));
+        Some(format!(
+            "{:>6} {:>8.4} {:>10.4} {:>10.4} {:>7.4} {:>10.4} {:>10.5} {:>8.5} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {} {} {}",
+            j + 1,
+            c0,
+            e.area,
+            e.volume,
+            e.v_red,
+            e.curv,
+            e.e,
+            e.e_es,
+            e.wb,
+            e.w_h,
+            e.w_ade,
+            e.ws,
+            gs(g.as_ref().map(|g| g.gn)),
+            gs(g.as_ref().map(|g| g.gp)),
+            gs(g.as_ref().map(|g| g.gp_euclid))
+        ))
+    }
+
+    /// short per-shape lines for an overlay
+    pub fn shape_lines(&self, j: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(v) = self.view(j) {
+            let e = &v.energy;
+            let c0 = self.set.as_ref().map(|s| s.c0[j]).unwrap_or(0.0);
+            out.push(format!("shape {} / {}   C0 = {}", j + 1, self.n_shapes(), rser::fmt_g(c0)));
+            out.push(format!("E = {} aJ   E/Es = {}", rser::fmt_g(e.e), rser::fmt_g(e.e_es)));
+            out.push(format!("Wb = {}  (W_H {}, W_ADE {})   Ws = {}", rser::fmt_g(e.wb), rser::fmt_g(e.w_h), rser::fmt_g(e.w_ade), rser::fmt_g(e.ws)));
+            out.push(format!("A = {}   V = {}   v = {}   C = {}", rser::fmt_g(e.area), rser::fmt_g(e.volume), rser::fmt_g(e.v_red), rser::fmt_g(e.curv)));
+            match self.cached_grad(j) {
+                Some(g) => out.push(format!("|G| = {}   |Gp| = {}   |Gp|eucl = {}", rser::fmt_g(g.gn), rser::fmt_g(g.gp), rser::fmt_g(g.gp_euclid))),
+                None => out.push("|Gp| ...".into()),
+            }
+        }
+        out
+    }
+
+    /// render shape j into an image (with a colour bar when a field is shown); returns the image and the zlim
+    pub fn render(&self, j: usize, field: Field, w: usize, h: usize, theta: f64, phi: f64, zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>) -> Option<(Image, Option<(f32, f32)>)> {
+        self.render_ex(j, field, w, h, theta, phi, zoom, pan, bg, radius, true)
+    }
+
+    /// as [Doc::render], optionally without the colour bar (thumbnails)
+    pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, theta: f64, phi: f64, zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool) -> Option<(Image, Option<(f32, f32)>)> {
+        let v = self.view(j)?;
+        let mut img = Image::new(w, h, [1.0; 3]);
+        match bg {
+            Some(c) => img.px.fill(render::rgb(c)),
+            None => img.fill_gradient([0.97, 0.97, 0.98], [0.84, 0.86, 0.89]),
+        }
+        let f = v.field(field);
+        let zl = f.map(render::zlim);
+        let cols: Vec<[f32; 3]> = match (f, zl) {
+            (Some(f), Some((a, b))) => f.iter().map(|&x| render::palette((x - a) / (b - a))).collect(),
+            _ => vec![[0.80, 0.80, 0.80]; v.x.len()],
+        };
+        let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
+        let bar = with_bar && zl.is_some() && w > 200;
+        let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
+        let opts = RenderOpts { r: render::view_matrix(theta, phi), center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, ..Default::default() };
+        render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
+        if bar {
+            render::colorbar(&mut img, (w / 30).max(10));
+        }
+        Some((img, zl))
+    }
+}

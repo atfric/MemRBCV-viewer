@@ -1,0 +1,16 @@
+[package]
+name = "memrbcv-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows Explorer preview handler and thumbnail provider for MemRBC shape files"
+
+[lib]
+name = "memrbcv_preview"
+crate-type = ["cdylib"]
+
+[dependencies]
+memrbcv-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

@@ -1,0 +1,774 @@
+//! Reader for R's serialization format (saveRDS / save / qs2::qs_save) without R.
+//!
+//! Supports XDR ("X\n") and native little-endian binary ("B\n") streams, format versions 2 and 3,
+//! reference tables, environments, closures, byte code (skipped structurally), and the common
+//! ALTREP classes (compact sequences, deferred strings, wrappers).
+
+use std::rc::Rc;
+
+pub type RObj = Rc<RNode>;
+
+#[derive(Debug, Clone)]
+pub enum RVal {
+    Null,
+    Sym(String),
+    Char(Option<String>),
+    Lgl(Vec<i32>),
+    Int(Vec<i32>),
+    Real(Vec<f64>),
+    Cplx(Vec<(f64, f64)>),
+    Str(Vec<Option<String>>),
+    List(Vec<RObj>),
+    /// pairlist-like objects (LISTSXP, LANGSXP, CLOSXP, ...): kind = SEXPTYPE
+    Pair(u32, Vec<(Option<String>, RObj)>),
+    Raw(Vec<u8>),
+    Env(usize),
+    S4,
+    Other(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct RNode {
+    pub val: RVal,
+    pub attr: Vec<(String, RObj)>,
+}
+
+pub const NA_INTEGER: i32 = i32::MIN;
+
+impl RNode {
+    pub fn new(val: RVal) -> RObj {
+        Rc::new(RNode { val, attr: Vec::new() })
+    }
+    pub fn attr(&self, name: &str) -> Option<&RObj> {
+        self.attr.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+    pub fn class(&self) -> Vec<String> {
+        self.attr("class").map(|c| c.strings()).unwrap_or_default()
+    }
+    pub fn inherits(&self, cls: &[&str]) -> bool {
+        let c = self.class();
+        c.iter().any(|x| cls.contains(&x.as_str()))
+    }
+    pub fn len(&self) -> usize {
+        match &self.val {
+            RVal::Null => 0,
+            RVal::Lgl(v) | RVal::Int(v) => v.len(),
+            RVal::Real(v) => v.len(),
+            RVal::Cplx(v) => v.len(),
+            RVal::Str(v) => v.len(),
+            RVal::List(v) => v.len(),
+            RVal::Pair(_, v) => v.len(),
+            RVal::Raw(v) => v.len(),
+            _ => 1,
+        }
+    }
+    pub fn is_numeric(&self) -> bool {
+        matches!(self.val, RVal::Real(_) | RVal::Int(_)) && !self.inherits(&["factor"])
+    }
+    pub fn is_list(&self) -> bool {
+        matches!(self.val, RVal::List(_) | RVal::Pair(2, _))
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self.val, RVal::Null)
+    }
+    /// numeric values (logical / integer NA -> NaN)
+    pub fn num(&self) -> Option<Vec<f64>> {
+        match &self.val {
+            RVal::Real(v) => Some(v.clone()),
+            RVal::Int(v) | RVal::Lgl(v) => {
+                Some(v.iter().map(|&x| if x == NA_INTEGER { f64::NAN } else { x as f64 }).collect())
+            }
+            _ => None,
+        }
+    }
+    pub fn num1(&self) -> Option<f64> {
+        self.num().and_then(|v| v.first().copied())
+    }
+    pub fn strings(&self) -> Vec<String> {
+        match &self.val {
+            RVal::Str(v) => v.iter().map(|s| s.clone().unwrap_or_else(|| "NA".into())).collect(),
+            RVal::Sym(s) => vec![s.clone()],
+            RVal::Char(s) => vec![s.clone().unwrap_or_else(|| "NA".into())],
+            _ => Vec::new(),
+        }
+    }
+    pub fn dim(&self) -> Option<Vec<usize>> {
+        self.attr("dim").and_then(|d| d.num()).map(|v| v.iter().map(|&x| x as usize).collect())
+    }
+    pub fn names(&self) -> Vec<String> {
+        if let RVal::Pair(_, items) = &self.val {
+            return items.iter().map(|(t, _)| t.clone().unwrap_or_default()).collect();
+        }
+        self.attr("names").map(|n| n.strings()).unwrap_or_default()
+    }
+    pub fn elements(&self) -> Vec<RObj> {
+        match &self.val {
+            RVal::List(v) => v.clone(),
+            RVal::Pair(_, v) => v.iter().map(|(_, o)| o.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// R's `x$name` on lists: exact match first, then a unique partial match
+    pub fn get(&self, name: &str) -> Option<RObj> {
+        if !self.is_list() {
+            return None;
+        }
+        let nms = self.names();
+        let el = self.elements();
+        if let Some(i) = nms.iter().position(|n| n == name) {
+            return el.get(i).cloned();
+        }
+        let part: Vec<usize> = nms.iter().enumerate().filter(|(_, n)| n.starts_with(name)).map(|(i, _)| i).collect();
+        if part.len() == 1 {
+            return el.get(part[0]).cloned();
+        }
+        None
+    }
+    /// nested access: obj.path(&["basis", "L"])
+    pub fn path(&self, p: &[&str]) -> Option<RObj> {
+        let mut cur = self.get(p[0])?;
+        for k in &p[1..] {
+            cur = cur.get(k)?;
+        }
+        Some(cur)
+    }
+    pub fn type_name(&self) -> &'static str {
+        match &self.val {
+            RVal::Null => "NULL",
+            RVal::Sym(_) => "symbol",
+            RVal::Char(_) => "char",
+            RVal::Lgl(_) => "logical",
+            RVal::Int(_) => "integer",
+            RVal::Real(_) => "double",
+            RVal::Cplx(_) => "complex",
+            RVal::Str(_) => "character",
+            RVal::List(_) => "list",
+            RVal::Pair(2, _) => "pairlist",
+            RVal::Pair(3, _) => "closure",
+            RVal::Pair(6, _) => "language",
+            RVal::Pair(5, _) => "promise",
+            RVal::Pair(_, _) => "pairlist",
+            RVal::Raw(_) => "raw",
+            RVal::Env(_) => "environment",
+            RVal::S4 => "S4",
+            RVal::Other(s) => s,
+        }
+    }
+}
+
+/// Short str()-like description of an R object (depth-limited)
+pub fn describe(o: &RObj, depth: usize, max_items: usize, indent: &str, out: &mut String) {
+    let cls = o.class();
+    let head = {
+        let mut s = String::from(o.type_name());
+        if let Some(d) = o.dim() {
+            s += &format!(" [{}]", d.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" x "));
+        } else if !matches!(o.val, RVal::Env(_) | RVal::Null | RVal::S4 | RVal::Other(_)) {
+            s += &format!(" ({})", o.len());
+        }
+        if !cls.is_empty() {
+            s += &format!(" <{}>", cls.join("/"));
+        }
+        match &o.val {
+            RVal::Real(v) if o.dim().is_none() && !v.is_empty() => {
+                s += &format!(": {}", v.iter().take(5).map(|x| fmt_g(*x)).collect::<Vec<_>>().join(" "));
+                if v.len() > 5 { s += " ..." }
+            }
+            RVal::Int(v) | RVal::Lgl(v) if o.dim().is_none() && !v.is_empty() && !o.inherits(&["factor"]) => {
+                let lg = matches!(o.val, RVal::Lgl(_));
+                s += &format!(": {}", v.iter().take(8).map(|&x| if x == NA_INTEGER { "NA".into() } else if lg { if x != 0 { "TRUE".into() } else { "FALSE".into() } } else { x.to_string() }).collect::<Vec<_>>().join(" "));
+                if v.len() > 8 { s += " ..." }
+            }
+            RVal::Str(v) if !v.is_empty() => {
+                let t: Vec<String> = v.iter().take(3).map(|x| match x { Some(x) => format!("\"{}\"", trunc(x, 50)), None => "NA".into() }).collect();
+                s += &format!(": {}", t.join(" "));
+                if v.len() > 3 { s += " ..." }
+            }
+            _ => {}
+        }
+        s
+    };
+    out.push_str(&head);
+    out.push('\n');
+    if depth == 0 || !o.is_list() {
+        return;
+    }
+    let nms = o.names();
+    let el = o.elements();
+    for (i, e) in el.iter().enumerate() {
+        if i >= max_items {
+            out.push_str(&format!("{indent}  ... {} more\n", el.len() - max_items));
+            break;
+        }
+        let nm = nms.get(i).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| format!("[[{}]]", i + 1));
+        out.push_str(&format!("{indent} ${nm}: "));
+        describe(e, depth - 1, max_items, &format!("{indent}  "), out);
+    }
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() > n { format!("{}...", s.chars().take(n).collect::<String>()) } else { s.to_string() }
+}
+
+pub fn fmt_g(x: f64) -> String {
+    if x.is_nan() { return "NA".into() }
+    if x == 0.0 { return "0".into() }
+    let a = x.abs();
+    if (1e-4..1e6).contains(&a) {
+        let s = format!("{:.6}", x);
+        let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+        // limit to ~6 significant digits
+        let digits = 6i32 - (a.log10().floor() as i32) - 1;
+        if digits >= 0 { let s2 = format!("{:.*}", digits as usize, x); return s2.trim_end_matches('0').trim_end_matches('.').to_string() }
+        s
+    } else {
+        format!("{:.5e}", x)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// stream reader
+
+pub struct Unserializer<'a> {
+    d: &'a [u8],
+    p: usize,
+    xdr: bool,
+    refs: Vec<RObj>,
+    n_env: usize,
+    depth: usize,
+    pub version: i32,
+    pub writer_version: String,
+    pub encoding: String,
+}
+
+type Res<T> = Result<T, String>;
+
+const NILVALUE: u32 = 254;
+const REFSXP: u32 = 255;
+
+impl<'a> Unserializer<'a> {
+    pub fn new(d: &'a [u8]) -> Res<Self> {
+        if d.len() < 2 {
+            return Err("stream too short".into());
+        }
+        let xdr = match &d[0..2] {
+            b"X\n" => true,
+            b"B\n" => false,
+            b"A\n" => return Err("ASCII serialization (ascii = TRUE) is not supported".into()),
+            _ => return Err("not an R serialization stream".into()),
+        };
+        let mut u = Unserializer { d, p: 2, xdr, refs: Vec::new(), n_env: 0, depth: 0, version: 0, writer_version: String::new(), encoding: String::new() };
+        u.version = u.int()?;
+        let wv = u.int()?;
+        let _minv = u.int()?;
+        u.writer_version = format!("{}.{}.{}", wv / 65536, (wv % 65536) / 256, wv % 256);
+        if u.version == 3 {
+            let n = u.int()? as usize;
+            u.encoding = String::from_utf8_lossy(u.bytes(n)?).into_owned();
+        } else if u.version != 2 {
+            return Err(format!("unsupported serialization version {}", u.version));
+        }
+        Ok(u)
+    }
+
+    fn bytes(&mut self, n: usize) -> Res<&'a [u8]> {
+        if self.p + n > self.d.len() {
+            return Err("unexpected end of data".into());
+        }
+        let s = &self.d[self.p..self.p + n];
+        self.p += n;
+        Ok(s)
+    }
+    fn int(&mut self) -> Res<i32> {
+        let b = self.bytes(4)?;
+        let a = [b[0], b[1], b[2], b[3]];
+        Ok(if self.xdr { i32::from_be_bytes(a) } else { i32::from_le_bytes(a) })
+    }
+    fn dbl(&mut self) -> Res<f64> {
+        let b = self.bytes(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Ok(if self.xdr { f64::from_be_bytes(a) } else { f64::from_le_bytes(a) })
+    }
+    fn length(&mut self) -> Res<usize> {
+        let n = self.int()?;
+        if n == -1 {
+            let hi = self.int()? as u32 as u64;
+            let lo = self.int()? as u32 as u64;
+            let l = (hi << 32) + lo;
+            if l as usize > self.d.len() * 8 {
+                return Err("implausible vector length".into());
+            }
+            return Ok(l as usize);
+        }
+        if n < 0 {
+            return Err("negative length".into());
+        }
+        Ok(n as usize)
+    }
+    fn ints(&mut self, n: usize) -> Res<Vec<i32>> {
+        if self.p + 4 * n > self.d.len() {
+            return Err("unexpected end of data".into());
+        }
+        (0..n).map(|_| self.int()).collect()
+    }
+    fn dbls(&mut self, n: usize) -> Res<Vec<f64>> {
+        if self.p + 8 * n > self.d.len() {
+            return Err("unexpected end of data".into());
+        }
+        (0..n).map(|_| self.dbl()).collect()
+    }
+    fn string_vec(&mut self) -> Res<Vec<Option<String>>> {
+        if self.int()? != 0 {
+            return Err("names in persistent strings are not supported".into());
+        }
+        let n = self.int()? as usize;
+        let mut v = Vec::with_capacity(n.min(1 << 20));
+        for _ in 0..n {
+            let o = self.item()?;
+            v.push(match &o.val { RVal::Char(s) => s.clone(), _ => None });
+        }
+        Ok(v)
+    }
+
+    pub fn read(&mut self) -> Res<RObj> {
+        self.item()
+    }
+
+    fn item(&mut self) -> Res<RObj> {
+        let flags = self.int()? as u32;
+        self.item_flags(flags, 0)
+    }
+
+    fn item_flags(&mut self, flags: u32, depth: usize) -> Res<RObj> {
+        if self.depth > 400 {
+            return Err("nesting too deep".into());
+        }
+        self.depth += 1;
+        let r = self.item_flags_inner(flags, depth);
+        self.depth -= 1;
+        r
+    }
+
+    fn item_flags_inner(&mut self, flags: u32, depth: usize) -> Res<RObj> {
+        let ty = flags & 0xff;
+        let hasattr = flags & (1 << 9) != 0;
+        let hastag = flags & (1 << 10) != 0;
+        match ty {
+            NILVALUE => return Ok(RNode::new(RVal::Null)),
+            242 => return Ok(RNode::new(RVal::Other("emptyenv"))),
+            241 => return Ok(RNode::new(RVal::Other("baseenv"))),
+            253 => return Ok(RNode::new(RVal::Other("globalenv"))),
+            252 => return Ok(RNode::new(RVal::Other("unbound"))),
+            251 => return Ok(RNode::new(RVal::Other("missingarg"))),
+            250 => return Ok(RNode::new(RVal::Other("basenamespace"))),
+            REFSXP => {
+                let mut i = (flags >> 8) as usize;
+                if i == 0 {
+                    i = self.int()? as usize;
+                }
+                return self.refs.get(i.wrapping_sub(1)).cloned().ok_or_else(|| "bad reference index".to_string());
+            }
+            247 => {
+                let _ = self.string_vec()?;
+                let o = RNode::new(RVal::Other("persistent"));
+                self.refs.push(o.clone());
+                return Ok(o);
+            }
+            1 => {
+                let c = self.item()?;
+                let name = match &c.val { RVal::Char(Some(s)) => s.clone(), _ => String::new() };
+                let o = RNode::new(RVal::Sym(name));
+                self.refs.push(o.clone());
+                return Ok(o);
+            }
+            248 | 249 => {
+                let v = self.string_vec()?;
+                let o = RNode::new(RVal::Str(v));
+                let o = Rc::new(RNode { val: RVal::Other(if ty == 248 { "package" } else { "namespace" }), attr: vec![("spec".into(), o)] });
+                self.refs.push(o.clone());
+                return Ok(o);
+            }
+            4 => {
+                let _locked = self.int()?;
+                let idx = self.n_env;
+                self.n_env += 1;
+                let o = RNode::new(RVal::Env(idx));
+                self.refs.push(o.clone());
+                let _enclos = self.item()?;
+                let _frame = self.item()?;
+                let _hashtab = self.item()?;
+                let _attrib = self.item()?;
+                return Ok(o);
+            }
+            2 | 6 | 3 | 5 | 17 => return self.pairlist(flags, depth),
+            _ => {}
+        }
+        let mut node = match ty {
+            22 => {
+                let o = RNode::new(RVal::Other("externalptr"));
+                self.refs.push(o.clone());
+                let _prot = self.item()?;
+                let _tag = self.item()?;
+                RNode { val: RVal::Other("externalptr"), attr: vec![] }
+            }
+            23 => {
+                let o = RNode::new(RVal::Other("weakref"));
+                self.refs.push(o);
+                RNode { val: RVal::Other("weakref"), attr: vec![] }
+            }
+            7 | 8 => {
+                let n = self.int()? as usize;
+                self.bytes(n)?;
+                RNode { val: RVal::Other("builtin"), attr: vec![] }
+            }
+            9 => {
+                let n = self.int()?;
+                let s = if n == -1 { None } else { Some(String::from_utf8_lossy(self.bytes(n as usize)?).into_owned()) };
+                RNode { val: RVal::Char(s), attr: vec![] }
+            }
+            10 | 13 => {
+                let n = self.length()?;
+                let v = self.ints(n)?;
+                RNode { val: if ty == 10 { RVal::Lgl(v) } else { RVal::Int(v) }, attr: vec![] }
+            }
+            14 => {
+                let n = self.length()?;
+                RNode { val: RVal::Real(self.dbls(n)?), attr: vec![] }
+            }
+            15 => {
+                let n = self.length()?;
+                let v = self.dbls(2 * n)?;
+                RNode { val: RVal::Cplx(v.chunks(2).map(|c| (c[0], c[1])).collect()), attr: vec![] }
+            }
+            16 => {
+                let n = self.length()?;
+                let mut v = Vec::with_capacity(n.min(1 << 20));
+                for _ in 0..n {
+                    let c = self.item()?;
+                    v.push(match &c.val { RVal::Char(s) => s.clone(), _ => None });
+                }
+                RNode { val: RVal::Str(v), attr: vec![] }
+            }
+            19 | 20 => {
+                let n = self.length()?;
+                let mut v = Vec::with_capacity(n.min(1 << 20));
+                for _ in 0..n {
+                    let f = self.int()? as u32;
+                    v.push(self.item_flags(f, depth + 1)?);
+                }
+                RNode { val: if ty == 19 { RVal::List(v) } else { RVal::Other("expression") }, attr: vec![] }
+            }
+            21 => {
+                self.bytecode()?;
+                RNode { val: RVal::Other("bytecode"), attr: vec![] }
+            }
+            24 => {
+                let n = self.length()?;
+                RNode { val: RVal::Raw(self.bytes(n)?.to_vec()), attr: vec![] }
+            }
+            25 => RNode { val: RVal::S4, attr: vec![] },
+            238 => {
+                let info = self.item()?;
+                let state = self.item()?;
+                let attr = self.item()?;
+                let mut n = altrep(&info, &state)?;
+                n.attr = pairlist_to_attr(&attr);
+                return Ok(Rc::new(n));
+            }
+            _ => return Err(format!("unsupported SEXP type {ty} in stream")),
+        };
+        if hasattr {
+            let a = self.item()?;
+            node.attr = pairlist_to_attr(&a);
+        }
+        let _ = hastag;
+        Ok(Rc::new(node))
+    }
+
+    /// pairlist-like cells, read iteratively along the CDR chain
+    fn pairlist(&mut self, first_flags: u32, depth: usize) -> Res<RObj> {
+        let kind = first_flags & 0xff;
+        let mut items: Vec<(Option<String>, RObj)> = Vec::new();
+        let mut attr = Vec::new();
+        let mut flags = first_flags;
+        let mut first = true;
+        loop {
+            let hasattr = flags & (1 << 9) != 0;
+            let hastag = flags & (1 << 10) != 0;
+            if hasattr {
+                let a = self.item()?;
+                if first {
+                    attr = pairlist_to_attr(&a);
+                }
+            }
+            let tag = if hastag {
+                let t = self.item()?;
+                match &t.val { RVal::Sym(s) => Some(s.clone()), RVal::Char(s) => s.clone(), _ => None }
+            } else {
+                None
+            };
+            let cf = self.int()? as u32;
+            let car = self.item_flags(cf, depth + 1)?;
+            items.push((tag, car));
+            first = false;
+            let next = self.int()? as u32;
+            let nt = next & 0xff;
+            if nt == kind && matches!(nt, 2 | 6 | 17) {
+                flags = next;
+                continue;
+            }
+            if nt == 2 {
+                // e.g. LANGSXP followed by LISTSXP arguments
+                flags = next;
+                continue;
+            }
+            let cdr = self.item_flags(next, depth + 1)?;
+            if !cdr.is_null() {
+                items.push((None, cdr));
+            }
+            break;
+        }
+        Ok(Rc::new(RNode { val: RVal::Pair(kind, items), attr }))
+    }
+
+    fn bytecode(&mut self) -> Res<()> {
+        let reps = self.int()?;
+        if reps < 0 || reps > 1 << 24 {
+            return Err("bad byte code".into());
+        }
+        self.bc1()
+    }
+    fn bc1(&mut self) -> Res<()> {
+        let _code = self.item()?;
+        let n = self.int()?;
+        for _ in 0..n {
+            let ty = self.int()? as u32;
+            match ty {
+                21 => self.bc1()?,
+                6 | 2 | 244 | 243 | 240 | 239 => self.bclang(ty)?,
+                _ => {
+                    self.item()?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn bclang(&mut self, ty: u32) -> Res<()> {
+        match ty {
+            243 => {
+                self.int()?;
+            }
+            244 | 6 | 2 | 240 | 239 => {
+                let mut t = ty;
+                if t == 244 {
+                    self.int()?;
+                    t = self.int()? as u32;
+                }
+                if t == 240 || t == 239 {
+                    self.item()?;
+                }
+                self.item()?; // tag
+                let a = self.int()? as u32;
+                self.bclang(a)?;
+                let d = self.int()? as u32;
+                self.bclang(d)?;
+            }
+            _ => {
+                self.item()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pairlist_to_attr(a: &RObj) -> Vec<(String, RObj)> {
+    match &a.val {
+        RVal::Pair(_, items) => items.iter().map(|(t, v)| (t.clone().unwrap_or_default(), v.clone())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn altrep(info: &RObj, state: &RObj) -> Res<RNode> {
+    let cls = match &info.val {
+        RVal::Pair(_, items) if !items.is_empty() => match &items[0].1.val { RVal::Sym(s) => s.clone(), _ => String::new() },
+        _ => String::new(),
+    };
+    let first_of = |s: &RObj| -> Option<RObj> {
+        match &s.val {
+            RVal::Pair(_, it) => it.first().map(|x| x.1.clone()),
+            RVal::List(v) => v.first().cloned(),
+            _ => None,
+        }
+    };
+    match cls.as_str() {
+        "compact_intseq" | "compact_realseq" => {
+            let v = state.num().ok_or("bad compact sequence")?;
+            if v.len() < 3 {
+                return Err("bad compact sequence".into());
+            }
+            let (n, n1, inc) = (v[0] as usize, v[1], v[2]);
+            if cls == "compact_intseq" {
+                Ok(RNode { val: RVal::Int((0..n).map(|i| (n1 + inc * i as f64) as i32).collect()), attr: vec![] })
+            } else {
+                Ok(RNode { val: RVal::Real((0..n).map(|i| n1 + inc * i as f64).collect()), attr: vec![] })
+            }
+        }
+        "deferred_string" => {
+            let arg = first_of(state).ok_or("bad deferred string")?;
+            let v: Vec<Option<String>> = match &arg.val {
+                RVal::Int(x) => x.iter().map(|&i| if i == NA_INTEGER { None } else { Some(i.to_string()) }).collect(),
+                RVal::Real(x) => x.iter().map(|&d| if d.is_nan() { None } else { Some(fmt_r_num(d)) }).collect(),
+                RVal::Str(x) => x.clone(),
+                _ => return Err("bad deferred string".into()),
+            };
+            Ok(RNode { val: RVal::Str(v), attr: vec![] })
+        }
+        c if c.starts_with("wrap_") => {
+            let x = first_of(state).ok_or("bad wrapper")?;
+            Ok(RNode { val: x.val.clone(), attr: x.attr.clone() })
+        }
+        other => Err(format!("unsupported ALTREP class '{other}'")),
+    }
+}
+
+fn fmt_r_num(d: f64) -> String {
+    if d == d.trunc() && d.abs() < 1e15 { format!("{}", d as i64) } else { format!("{}", d) }
+}
+
+// ------------------------------------------------------------------------------------------------
+// containers
+
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub obj: RObj,
+    /// for save() files: object name; others in the file
+    pub obj_name: Option<String>,
+    pub other_names: Vec<String>,
+    pub format: String,
+}
+
+fn decompress(d: &[u8]) -> Res<(Vec<u8>, &'static str)> {
+    use std::io::Read;
+    if d.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        flate2::read::MultiGzDecoder::new(d).read_to_end(&mut out).map_err(|e| format!("gzip: {e}"))?;
+        return Ok((out, "gzip"));
+    }
+    if d.starts_with(b"BZh") {
+        let mut out = Vec::new();
+        bzip2_rs::DecoderReader::new(d).read_to_end(&mut out).map_err(|e| format!("bzip2: {e}"))?;
+        return Ok((out, "bzip2"));
+    }
+    if d.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0]) {
+        let mut out = Vec::new();
+        lzma_rs::xz_decompress(&mut std::io::BufReader::new(d), &mut out).map_err(|e| format!("xz: {e:?}"))?;
+        return Ok((out, "xz"));
+    }
+    if d.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        let mut out = Vec::new();
+        let mut dec = ruzstd::StreamingDecoder::new(d).map_err(|e| format!("zstd: {e}"))?;
+        dec.read_to_end(&mut out).map_err(|e| format!("zstd: {e}"))?;
+        return Ok((out, "zstd"));
+    }
+    Ok((d.to_vec(), "none"))
+}
+
+/// qs2 format (qs2::qs_save): 24 byte header, then zstd blocks [u32 size | data] containing an R serialization stream
+pub fn qs2_payload(d: &[u8]) -> Res<Vec<u8>> {
+    if d.len() < 24 {
+        return Err("qs2: file too short".into());
+    }
+    if d[4] > 1 {
+        return Err(format!("qs2: format version {} is newer than supported (1)", d[4]));
+    }
+    if d[5] != 1 {
+        return Err("qs2: unknown compression".into());
+    }
+    if d[6] != 2 {
+        return Err("qs2: big-endian file".into());
+    }
+    let mut p = 24usize;
+    let mut out = Vec::new();
+    while p + 4 <= d.len() {
+        let zs = u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]);
+        p += 4;
+        let shuffled = zs & 0x8000_0000 != 0;
+        let n = (zs & 0x7fff_ffff) as usize;
+        if p + n > d.len() {
+            return Err("qs2: truncated block".into());
+        }
+        let block = zstd_block(&d[p..p + n])?;
+        p += n;
+        if shuffled {
+            out.extend_from_slice(&unshuffle(&block, 8));
+        } else {
+            out.extend_from_slice(&block);
+        }
+    }
+    Ok(out)
+}
+
+fn zstd_block(z: &[u8]) -> Res<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let mut dec = ruzstd::StreamingDecoder::new(z).map_err(|e| format!("qs2 zstd: {e}"))?;
+    dec.read_to_end(&mut out).map_err(|e| format!("qs2 zstd: {e}"))?;
+    Ok(out)
+}
+
+/// inverse of the blosc-style byte shuffle with element size `es` (trailing remainder bytes unchanged)
+pub fn unshuffle(s: &[u8], es: usize) -> Vec<u8> {
+    let n = s.len();
+    let rem = n % es;
+    let ne = (n - rem) / es;
+    let mut out = vec![0u8; n];
+    for j in 0..es {
+        for i in 0..ne {
+            out[i * es + j] = s[j * ne + i];
+        }
+    }
+    out[n - rem..].copy_from_slice(&s[n - rem..]);
+    out
+}
+
+/// Read any supported file (bytes) into an R object.
+pub fn load_bytes(d: &[u8]) -> Res<Loaded> {
+    if d.len() >= 4 && d[0..3] == [0x0B, 0x0E, 0x0A] {
+        match d[3] {
+            0xC1 => {
+                let s = qs2_payload(d)?;
+                let mut u = Unserializer::new(&s)?;
+                let obj = u.read()?;
+                return Ok(Loaded { obj, obj_name: None, other_names: vec![], format: format!("qs2 v{} (zstd{}), R serialization v{} by R {}", d[4], if d[7] != 0 { ", shuffle" } else { "" }, u.version, u.writer_version) });
+            }
+            0xCD => return crate::qdata::load_qdata(d),
+            0x0C => return Err("legacy 'qs' format (qs::qsave) is not supported; re-save with qs2::qs_save or saveRDS".into()),
+            _ => {}
+        }
+    }
+    let (raw, comp) = decompress(d)?;
+    if raw.starts_with(b"RDX2\n") || raw.starts_with(b"RDX3\n") || raw.starts_with(b"RDB2\n") || raw.starts_with(b"RDB3\n") {
+        let mut u = Unserializer::new(&raw[5..])?;
+        let top = u.read()?;
+        let fmt = format!("RData ({}), R serialization v{} by R {}", comp, u.version, u.writer_version);
+        let (names, objs): (Vec<String>, Vec<RObj>) = match &top.val {
+            RVal::Pair(_, items) => items.iter().map(|(t, o)| (t.clone().unwrap_or_default(), o.clone())).unzip(),
+            _ => return Err("RData: unexpected top-level object".into()),
+        };
+        // first shape-like object
+        let idx = objs
+            .iter()
+            .position(|x| x.inherits(&["MemRBC", "MemChain", "MemRBC_Ens"]))
+            .or_else(|| objs.iter().position(|x| x.is_numeric() || x.is_list()))
+            .ok_or("RData: no shape object in the file")?;
+        let others = names.iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, n)| n.clone()).collect();
+        return Ok(Loaded { obj: objs[idx].clone(), obj_name: Some(names[idx].clone()), other_names: others, format: fmt });
+    }
+    if raw.starts_with(b"RDA") {
+        return Err("ASCII RData files are not supported".into());
+    }
+    let mut u = Unserializer::new(&raw)?;
+    let obj = u.read()?;
+    Ok(Loaded { obj, obj_name: None, other_names: vec![], format: format!("RDS ({}), R serialization v{} by R {}", comp, u.version, u.writer_version) })
+}

@@ -1,0 +1,15 @@
+[package]
+name = "memrbcv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reader (rds/RData/qs2), spectral RBC geometry, energy and software renderer for MemRBC shape objects"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rs = "0.3"
+bzip2-rs = "0.1"
+ruzstd = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
