@@ -7,8 +7,12 @@ pub mod render;
 pub mod rser;
 pub mod shapes;
 pub mod spicules;
+pub mod minimize;
 #[cfg(windows)]
 pub mod winview;
+#[cfg(target_os = "linux")]
+pub mod linview;
+pub mod ui;
 
 use geom::{Basis, GradNorms, Grid, Model, ShapeEval};
 use render::{Image, RenderOpts};
@@ -85,13 +89,42 @@ pub struct Doc {
     pub set: Result<ShapeSet, String>,
     model: Option<Model>,
     disp: Option<Model>,
-    views: Vec<OnceLock<Arc<ShapeView>>>,
-    grads: Vec<OnceLock<GradNorms>>,
+    /// per shape: (possibly edited) coefficients and lazily computed results; replaced as a whole on edits
+    entries: Vec<std::sync::RwLock<Arc<Entry>>>,
     /// model on the stored grid of the object (spicule count), with the mesh neighbours
     sp_model: Option<(Model, Vec<Vec<u32>>)>,
     sp_disp_nb: OnceLock<Vec<Vec<u32>>>,
-    spics: Vec<OnceLock<Arc<spicules::Spicules>>>,
     pub sp_settings: spicules::SpiculeSettings,
+    min_model: OnceLock<Option<minimize::MinModel>>,
+    /// the file's R serialization stream and container (to write the object back), and per shape the byte offset of
+    /// its coefficient vector in it with the index of the first element
+    source: Option<rser::Source>,
+    shape_off: Vec<Option<(usize, usize)>>,
+    /// interactive minimisation per shape (state, undo, trace)
+    pub sessions: std::sync::Mutex<std::collections::HashMap<usize, Arc<std::sync::Mutex<minimize::Session>>>>,
+}
+
+#[derive(Default)]
+struct Entry {
+    /// edited coefficients (None: as in the file)
+    coef: Option<Arc<Vec<f64>>>,
+    view: OnceLock<Arc<ShapeView>>,
+    grad: OnceLock<GradNorms>,
+    spic: OnceLock<Arc<spicules::Spicules>>,
+}
+
+/// `<stem>-viewer.<ext>` next to `p` (`-viewer2`, `-viewer3`, ... if it exists)
+pub fn modified_path(p: &std::path::Path, ext: &str) -> std::path::PathBuf {
+    let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+    let ext = format!(".{ext}");
+    for k in 1.. {
+        let name = if k == 1 { format!("{stem}-viewer{ext}") } else { format!("{stem}-viewer{k}{ext}") };
+        let q = p.with_file_name(name);
+        if !q.exists() {
+            return q;
+        }
+    }
+    unreachable!()
 }
 
 /// one-line spicule summary
@@ -137,6 +170,14 @@ impl Doc {
             Err(_) => (None, None),
         };
         let nsh = set.as_ref().map(|s| s.n + s.n_la).unwrap_or(0);
+        let mut source = loaded.source;
+        let shape_off: Vec<Option<(usize, usize)>> = match (&set, &source) {
+            (Ok(s), Some(src)) => s.src_nodes.iter().map(|x| x.and_then(|(node, base)| src.reals.get(&node).map(|off| (*off, base)))).collect(),
+            _ => vec![None; nsh],
+        };
+        if let Some(src) = source.as_mut() {
+            src.reals = std::collections::HashMap::new();
+        }
         let sp_model = match &set {
             Ok(s) => s.sp_grid.as_ref().map(|g| {
                 let n = g.u.len();
@@ -156,11 +197,13 @@ impl Doc {
             set,
             model,
             disp,
-            views: (0..nsh).map(|_| OnceLock::new()).collect(),
-            grads: (0..nsh).map(|_| OnceLock::new()).collect(),
+            entries: (0..nsh).map(|_| std::sync::RwLock::new(Arc::new(Entry::default()))).collect(),
             sp_model,
             sp_disp_nb: OnceLock::new(),
-            spics: (0..nsh).map(|_| OnceLock::new()).collect(),
+            min_model: OnceLock::new(),
+            source,
+            shape_off,
+            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             sp_settings: spicules::SpiculeSettings::default(),
         })
     }
@@ -206,25 +249,69 @@ impl Doc {
         self.model.as_ref().map(|m| (m.grid.n, m.grid.ndof()))
     }
 
+    fn entry(&self, j: usize) -> Option<Arc<Entry>> {
+        self.entries.get(j).map(|e| e.read().unwrap().clone())
+    }
+
+    /// current coefficients of shape j ([K, 3] column-major; edited by the minimisation or as in the file)
+    pub fn coef(&self, j: usize) -> Option<Vec<f64>> {
+        let e = self.entry(j)?;
+        match &e.coef {
+            Some(c) => Some(c.as_ref().clone()),
+            None => self.set.as_ref().ok().filter(|s| j < s.n + s.n_la).map(|s| s.coef(j).to_vec()),
+        }
+    }
+
+    fn coef_in(&self, e: &Entry, j: usize) -> Option<Arc<Vec<f64>>> {
+        match &e.coef {
+            Some(c) => Some(c.clone()),
+            None => self.set.as_ref().ok().filter(|s| j < s.n + s.n_la).map(|s| Arc::new(s.coef(j).to_vec())),
+        }
+    }
+
+    pub fn c0(&self, j: usize) -> f64 {
+        self.set.as_ref().ok().and_then(|s| s.c0.get(j).copied()).unwrap_or(0.0)
+    }
+
+    /// replace the coefficients of shape j (drops the cached results of that shape)
+    pub fn set_coef(&self, j: usize, c: Option<Vec<f64>>) {
+        if let Some(e) = self.entries.get(j) {
+            *e.write().unwrap() = Arc::new(Entry { coef: c.map(Arc::new), ..Default::default() });
+        }
+    }
+
+    pub fn is_edited(&self, j: usize) -> bool {
+        self.entry(j).map_or(false, |e| e.coef.is_some())
+    }
+
     /// display geometry and energy of shape j, if already computed
     pub fn cached_view(&self, j: usize) -> Option<Arc<ShapeView>> {
-        self.views.get(j)?.get().cloned()
+        self.entry(j)?.view.get().cloned()
     }
 
     /// display geometry and energy of shape j (computed once; concurrent callers wait for the same result)
     pub fn view(&self, j: usize) -> Option<Arc<ShapeView>> {
-        let cell = self.views.get(j)?;
-        let s = self.set.as_ref().ok()?;
+        let e = self.entry(j)?;
         let m = self.model.as_ref()?;
-        Some(cell.get_or_init(|| self.compute_view(s, m, j)).clone())
+        let a = self.coef_in(&e, j)?;
+        Some(e.view.get_or_init(|| {
+            let mut v = self.compute_view(m, &a, self.c0(j));
+            // energies on the stored grid of the object (as R computes them) when it has one
+            if let Some(mm) = self.min_model().filter(|mm| mm.is_stored()) {
+                if let Some(vm) = Arc::get_mut(&mut v) {
+                    vm.energy = mm.energy_only(&a, self.c0(j));
+                }
+            }
+            v
+        })
+        .clone())
     }
 
-    fn compute_view(&self, s: &ShapeSet, m: &Model, j: usize) -> Arc<ShapeView> {
-        let a = s.coef(j);
-        let ev: ShapeEval = m.evaluate(a, s.c0[j], false);
+    fn compute_view(&self, m: &Model, a: &[f64], c0: f64) -> Arc<ShapeView> {
+        let ev: ShapeEval = m.evaluate(a, c0, false);
         let energy = ev.energy.clone();
         let ev = match &self.disp {
-            Some(d) => d.evaluate(a, s.c0[j], false),
+            Some(d) => d.evaluate(a, c0, false),
             None => ev,
         };
         let faces = self.faces();
@@ -259,51 +346,144 @@ impl Doc {
     }
 
     pub fn cached_grad(&self, j: usize) -> Option<GradNorms> {
-        self.grads.get(j)?.get().cloned()
+        self.entry(j)?.grad.get().cloned()
     }
 
     /// gradient norms of shape j (computed once; analytic gradient on the standard GLS grid)
     pub fn grad(&self, j: usize) -> Option<GradNorms> {
-        let cell = self.grads.get(j)?;
-        let s = self.set.as_ref().ok()?;
+        let e = self.entry(j)?;
         let m = self.model.as_ref()?;
-        Some(cell.get_or_init(|| m.evaluate(s.coef(j), s.c0[j], true).grad.unwrap_or_default()).clone())
+        let a = self.coef_in(&e, j)?;
+        Some(
+            e.grad
+                .get_or_init(|| match self.min_model().filter(|mm| mm.is_stored()) {
+                    Some(mm) => mm.evaluate_norms(&a, self.c0(j)).1,
+                    None => m.evaluate(&a, self.c0(j), true).grad.unwrap_or_default(),
+                })
+                .clone(),
+        )
     }
 
     pub fn cached_spicules(&self, j: usize) -> Option<Arc<spicules::Spicules>> {
-        self.spics.get(j)?.get().cloned()
+        self.entry(j)?.spic.get().cloned()
     }
 
     /// spicules of shape j (computed once): local maxima of H on the stored grid mesh of the object
     /// (as MemRBC.CUDA Chain_spicules), or on the GLS display mesh when the object has no triangulated grid
     pub fn spicules(&self, j: usize) -> Option<Arc<spicules::Spicules>> {
-        let cell = self.spics.get(j)?;
+        let e = self.entry(j)?;
         let s = self.set.as_ref().ok()?;
+        let a = self.coef_in(&e, j)?;
         Some(
-            cell.get_or_init(|| {
-                let st = &self.sp_settings;
-                match &self.sp_model {
-                    Some((m, nb)) => {
-                        let ev = m.evaluate(s.coef(j), s.c0[j], false);
-                        let kind = s.sp_grid.as_ref().map(|g| g.kind.clone()).unwrap_or_default();
-                        Arc::new(spicules::count(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len())))
-                    }
-                    None => match self.view(j) {
-                        Some(v) => {
-                            let nb = self.sp_disp_nb.get_or_init(|| spicules::neighbours(v.x.len(), self.faces()));
-                            Arc::new(spicules::count(&v.h, &v.x, nb, st, "GLS display mesh"))
+            e.spic
+                .get_or_init(|| {
+                    let st = &self.sp_settings;
+                    match &self.sp_model {
+                        Some((m, nb)) => {
+                            let ev = m.evaluate(&a, self.c0(j), false);
+                            let kind = s.sp_grid.as_ref().map(|g| g.kind.clone()).unwrap_or_default();
+                            Arc::new(spicules::count(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len())))
                         }
-                        None => Arc::new(spicules::Spicules::default()),
-                    },
-                }
-            })
-            .clone(),
+                        None => match self.view(j) {
+                            Some(v) => {
+                                let nb = self.sp_disp_nb.get_or_init(|| spicules::neighbours(v.x.len(), self.faces()));
+                                Arc::new(spicules::count(&v.h, &v.x, nb, st, "GLS display mesh"))
+                            }
+                            None => Arc::new(spicules::Spicules::default()),
+                        },
+                    }
+                })
+                .clone(),
         )
+    }
+
+    /// Write the whole object as in the file, with the current (edited) coefficients patched into its R serialization
+    /// stream, in the original container (qs2, rds, RData; bzip2 is written as gzip). Returns the number of shapes
+    /// written with changed coefficients.
+    pub fn save_object(&self, path: &std::path::Path) -> Result<usize, String> {
+        let src = self.source.as_ref().ok_or("this format (qdata) cannot be written back; use Ctrl+E for the coefficients")?;
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let mut payload = src.payload.clone();
+        let mut count = 0;
+        for j in 0..s.n + s.n_la {
+            if !self.is_edited(j) {
+                continue;
+            }
+            let (off, base) = self.shape_off.get(j).copied().flatten().ok_or_else(|| format!("the coefficients of {} cannot be located in the file", self.shape_label(j)))?;
+            let a = self.coef(j).ok_or("no coefficients")?;
+            let k = s.k;
+            for b in 0..3 {
+                for r in 0..k {
+                    let elem = base + b * s.k_orig + r + if s.l0 { 1 } else { 0 };
+                    if off + 8 * (elem + 1) > payload.len() {
+                        return Err("coefficient position outside the file data".into());
+                    }
+                    rser::Source::put_f64(&mut payload, off, elem, a[b * k + r], src.xdr);
+                }
+            }
+            count += 1;
+        }
+        // qs2 for qs2 and rds input (one object); RData (several objects) keeps its format
+        let bytes = match &src.container {
+            rser::Container::Qs2(h) => rser::Source::qs2_bytes(&payload, Some(h)),
+            rser::Container::Rds(_) => rser::Source::qs2_bytes(&payload, None),
+            rser::Container::RData(_) => src.encode(&payload)?,
+        };
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(count)
+    }
+
+    /// file extension that [Doc::save_object] writes: "qs2", or "RData" for save() files
+    pub fn object_ext(&self) -> &'static str {
+        match self.source.as_ref().map(|s| &s.container) {
+            Some(rser::Container::RData(_)) => "RData",
+            _ => "qs2",
+        }
+    }
+
+    pub fn can_save_object(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// minimisation model: stored grid, weights, SEN reference and Sobolev weights of the object when present
+    /// (as MemRBC.CUDA uses them), else the standard GLS grid
+    pub fn min_model(&self) -> Option<&minimize::MinModel> {
+        self.min_model.get_or_init(|| self.set.as_ref().ok().and_then(minimize::MinModel::from_set)).as_ref()
+    }
+
+    /// minimisation session of shape j (created on first use)
+    pub fn session(&self, j: usize) -> Option<Arc<std::sync::Mutex<minimize::Session>>> {
+        let mm = self.min_model()?;
+        let a = self.coef(j)?;
+        let mut ss = self.sessions.lock().unwrap();
+        if let Some(s) = ss.get(&j) {
+            return Some(s.clone());
+        }
+        let target = self.set.as_ref().ok().and_then(|s| s.targets.get(j).copied().flatten());
+        let s = Arc::new(std::sync::Mutex::new(minimize::Session::new(mm, a, self.c0(j), target, self.fix_c(j))));
+        ss.insert(j, s.clone());
+        Some(s)
+    }
+
+    /// third constraint on the integrated curvature C for the inner frames 2 .. N-1 of a chain whose members all
+    /// have the same C0 (a path between two shapes at fixed C0, e.g. a string); C is fixed at its current value
+    pub fn fix_c(&self, j: usize) -> bool {
+        let Ok(s) = &self.set else { return false };
+        let n = s.n;
+        if n < 3 || j == 0 || j >= n - 1 {
+            return false;
+        }
+        let c = &s.c0[..n];
+        c.iter().all(|&x| (x - c[0]).abs() <= 1e-12 * c[0].abs().max(1.0))
+    }
+
+    pub fn has_session(&self, j: usize) -> bool {
+        self.sessions.lock().unwrap().contains_key(&j)
     }
 
     /// number of shapes whose geometry / energy is computed
     pub fn n_computed(&self) -> usize {
-        self.views.iter().filter(|c| c.get().is_some()).count()
+        self.entries.iter().filter(|e| e.read().unwrap().view.get().is_some()).count()
     }
 
     /// largest radius over all shapes (consistent zoom while stepping through a chain); evaluates all shapes
@@ -339,8 +519,13 @@ impl Doc {
                 if let Some(g) = &s.info.grid_stored {
                     line("Stored grid", g.clone());
                 }
-                if let Some((n, nd)) = self.energy_grid() {
-                    line("Energy grid", format!("GLS (RGrid) n = {n}, {nd} points{}", if n < DISPLAY_MIN_N { format!("; display mesh n = {DISPLAY_MIN_N}") } else { String::new() }));
+                match self.min_model().filter(|mm| mm.is_stored()) {
+                    Some(mm) => line("Energy grid", format!("{} (as in R); display mesh GLS", mm.info)),
+                    None => {
+                        if let Some((n, nd)) = self.energy_grid() {
+                            line("Energy grid", format!("GLS (RGrid) n = {n}, {nd} points{}", if n < DISPLAY_MIN_N { format!("; display mesh n = {DISPLAY_MIN_N}") } else { String::new() }));
+                        }
+                    }
                 }
                 if !s.info.results.is_empty() {
                     line("Results", s.info.results.join(", "));

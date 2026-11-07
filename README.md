@@ -38,6 +38,31 @@ To remove it, run `uninstall.cmd`. It unregisters everything, removes the deskto
 
 If you downloaded the folder as a zip, open *Properties* on the zip and tick *Unblock* before you unpack it.
 
+## Ubuntu / Linux
+
+The same viewer runs on Linux with the same controls as on Windows: 3D window, chain plot, cross-section, spicules and minimisation. It has no Explorer preview pane; file-manager thumbnails take its place.
+
+```
+cd linux
+bash install.sh            # for the current user (~/.local), no sudo
+bash install.sh --system   # for all users (/usr/local, sudo); needed for thumbnails in GNOME Files
+```
+
+The installer sets up:
+
+- the viewer `memrbcv-view`
+- the file types `.qs2` / `.qdata` with the echinocyte icon; double click opens the viewer
+- shape thumbnails in file managers (GNOME Files, Nemo, Caja and others)
+- a menu entry and a desktop icon "MemRBCV viewer"
+
+`bash uninstall.sh` (or `bash uninstall.sh --system`) removes it again. Use `bash`: a checkout made on Windows may not keep the executable bit.
+
+Requirements and limits:
+
+- The binary in `bin/linux/` is built on Ubuntu 22.04 (x86_64). It runs on Ubuntu 22.04 and newer; Wayland sessions use XWayland.
+- Optional helpers: `zenity` for the file dialog (key O) and `xclip` or `wl-clipboard` for copying the info (key C).
+- The same command-line options as on Windows work: `--no-window`, `--png`, `--steps`, and `--thumb SIZE OUT.png`.
+
 ## Standalone viewer
 
 ```         
@@ -75,8 +100,15 @@ These work in the preview pane and in the window:
 | F | colouring: mean curvature H → SEN α → SEN β → none |
 | I | show or hide the info overlay |
 | C | copy the info (parameters, energies, structure) to the clipboard |
-| S (window) | save a PNG next to the file |
+| Ctrl+S (window) | save a PNG next to the file |
 | O (window) | open a file |
+| s | minimisation: one PRSD step (projected Sobolev steepest descent, `del` = 1e-3) |
+| S | minimisation: PRSD_BB, 10 Barzilai-Borwein steps |
+| n | minimisation: one Newton iteration (trust-region SQP, finite-difference Hessian) |
+| N | Newton with exact Hessian (next version) |
+| Ctrl+Z | undo the last minimisation step |
+| Ctrl+E | save the current coefficients as `.rds` next to the file |
+| V | save the whole object with the minimised coefficients as `<file>-viewer.qs2` |
 
 For chains (N \> 1), an energy plot sits next to the 3D view (below it in narrow, tall panes). Members are computed in the background, and the plot fills in as they finish. The x axis is C0 when C0 changes monotonically along the chain (C0 series), otherwise the member index. The current member is marked in red.
 
@@ -87,6 +119,47 @@ The overlay shows these values for the current shape:
 | Energy    | E (aJ), E/Es, Wb (W_H, W_ADE), Ws                        |
 | Geometry  | Area, Volume, reduced volume v, C                        |
 | Gradients | \|G\|, \|Gp\| and \|Gp\|eucl, computed in the background |
+
+## Interactive minimisation
+
+Single steps on the current shape, ported from MemRBC.CUDA (CPU, float64). Each runs in the background, and the window stays usable.
+
+| Key | R counterpart | One step |
+|---|---|---|
+| s | `PRSD_Chain(method = "sd")` | constraint iteration (`ncons` = 2), one projected Sobolev gradient step with `del` = 1e-3 (rejected if E rises), constraint iteration |
+| S | `PRSD_Chain(method = "bb")` | 10 Barzilai-Borwein steps with non-monotone line search (`nm` = 8, `bb_tau` = 0.1); the BB step length carries over between presses |
+| n | `Newton_Chain()` | one trust-region SQP iteration: normal step onto the constraints, then Steihaug projected-preconditioned CG (`cg_max` = 60, `cg_tol` = 0.1) with rigid rotations projected out, then the ρ test and restoration |
+
+Newton's Hessian-vector products use central finite differences of the analytic gradient. R uses double autograd.
+
+**Third constraint on C.** In a chain where all members have the same C0 (e.g. a string between two shapes), minimising an inner frame 2 … N-1 also keeps the integrated curvature C at the value it had when that frame was first minimised. This is the equivalent of R's `fixC = TRUE`. The constraint iteration, the projected gradient and Newton's SQP step then use Area, Volume and C. |Gp| and max|c| refer to all three constraints. The end frames 1 and N, and chains with different C0 values, keep Area and Volume only. The info panel shows "minimisation constraints: Area, Volume and C" for such frames.
+
+**Where it runs.** On a MemChain the steps use the object's stored grid (`$grid`; on WGrid the weights `wp`, as R does), its stored SEN reference (`$ref`), its Sobolev weights (`$basis$wf`) and the targets `$target`. Other objects use the GLS grid, and the targets are the Area and Volume at the start.
+
+**What you see.**
+- The plot panel shows |Gp| per step on a log scale: blue = s, green = S, red = n.
+- The info panel shows the last step: E/Es, |Gp| and max|c|.
+- The console prints one line per step.
+
+**Undo and saving.** Ctrl+Z undoes the last step. Ctrl+E writes the coefficients as `<file>_shape<k>_step<m>.rds`: a matrix [K, 3] with attribute `C0`, readable by `readRDS()` and by the viewer.
+
+**Saving the whole object (V).** Writes `<file>-viewer.qs2` next to the input (`-viewer2`, … if the name exists). The original file is never overwritten.
+- `.qs2` and `.rds` inputs become qs2: zstd blocks, no checksum, readable with `qs2::qs_read()`. `.RData` holds several objects, so it is written back as `.RData`.
+- The viewer keeps the file's R serialization stream and overwrites only the coefficient values of the minimised shapes, including `$LA` snapshots.
+- Everything else stays exactly as in the file: grid, reference, `$history`, `$Newton` / `$PRSD` results, environments. Stored results therefore describe the old coefficients. The minimisation is not added to `$history`.
+- qdata files cannot be written back; use Ctrl+E for the coefficients.
+
+**Without a window.** Run `memrbcv-view.exe --steps s,S,n,n [--save-object out.qs2] [--save-rds out.rds] [--show] file`.
+
+**Energies match R.** For MemChain objects the overlay energies and |Gp| are computed on the stored grid, as in R. On converged files the viewer reproduces R's stored Newton GpN:
+
+| File | Viewer \|Gp\| | R GpN |
+|---|---|---|
+| D2E22f-C0_1 | 2.109e-12 | 2.109e-12 |
+| D2E22p-C0_11 | 3.020e-10 | 3.017e-10 |
+| D2E22p-C0_0 | 6.468e-12 | 6.478e-12 |
+
+The Volume gradient is the exact derivative of the discrete quadrature sum, as R's autograd computes it. The continuum identity δV = ∫ δX·N dA is off by the quadrature error at high l, enough to leave |Gp| ≈ 3e-4 at converged points. Note that MemRBCV's R `shape_gradient()` still uses the continuum form.
 
 ## Spicules
 
@@ -138,7 +211,9 @@ If an `.rds` file holds no shape, the preview shows the structure of the object 
 The source is in `source/`.
 
 - **On Windows**: install Rust (rustup, stable toolchain), then run `cargo build --release` in `source/`. The binaries are written to `target\release\`.
-- **On Linux (cross-compile)**: these binaries were built with `cargo build --release --target x86_64-pc-windows-gnu`.
+- **On Linux**: `cargo build --release -p memrbcv-view` in `source/`. Building needs no X11 development packages; X11 is loaded at run time.
+- **Layout**: viewer logic and drawing live in `core/src/ui.rs`. The thin window layers are `winview.rs` (Win32, also the preview pane) and `linview.rs` (X11, minifb). Text uses the embedded DejaVu fonts (`core/fonts/`, see `LICENSE-DejaVu.txt`).
+- **Windows binaries built on Linux**: the shipped exe and DLL were cross-compiled with `cargo build --release --target x86_64-pc-windows-gnu`.
 - **Tests**: run `cargo test -p memrbcv-core`. The tests check:
   - basis orthonormality
   - sphere area, volume, curvature, W_H and W_ADE

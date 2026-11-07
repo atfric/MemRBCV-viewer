@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MemRBC shape files written by qs2::qs_save / qs2::qd_save (MemRBC, MemRBC4, MemRBC.CUDA) -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-memrbc-qs2">
+    <comment>MemRBC shape file (qs2)</comment>
+    <icon name="application-x-memrbc-qs2"/>
+    <glob pattern="*.qs2"/>
+    <magic priority="60">
+      <match type="string" offset="0" value="\x0b\x0e\x0a\xc1"/>
+    </magic>
+  </mime-type>
+  <mime-type type="application/x-memrbc-qdata">
+    <comment>MemRBC shape file (qdata)</comment>
+    <icon name="application-x-memrbc-qs2"/>
+    <glob pattern="*.qdata"/>
+    <magic priority="60">
+      <match type="string" offset="0" value="\x0b\x0e\x0a\xcd"/>
+    </magic>
+  </mime-type>
+</mime-info>

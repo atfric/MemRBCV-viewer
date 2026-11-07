@@ -1,0 +1,1300 @@
+//! Platform-independent viewer UI: state, input handling, background computations, and drawing of the 3D view,
+//! chain / trace plots and text overlays into an [Image] (text with embedded DejaVu fonts via fontdue).
+//! The window layers (Win32: winview.rs, X11: linview.rs) only translate input events, show the image and provide
+//! clipboard, file dialog and title.
+
+use crate::render::Image;
+use crate::{Doc, Field};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const QUANTITIES: [&str; 6] = ["E/Es", "Wb", "Ws", "C", "v", "Nsp"];
+pub const DEFAULT_PHI: f64 = -60.0;
+/// interval of the chain animation (Space)
+pub const PLAY_MS: u64 = 120;
+
+// ------------------------------------------------------------------------------------------------
+// module busy counter (the Windows preview DLL may only be unloaded when nothing runs)
+
+/// number of live views, COM objects and background threads that use this module's code
+pub static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+pub struct BusyGuard;
+impl BusyGuard {
+    pub fn new() -> BusyGuard {
+        BUSY.fetch_add(1, Ordering::SeqCst);
+        BusyGuard
+    }
+}
+impl Default for BusyGuard {
+    fn default() -> Self {
+        BusyGuard::new()
+    }
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+pub fn busy() -> usize {
+    BUSY.load(Ordering::SeqCst)
+}
+
+// ------------------------------------------------------------------------------------------------
+// events
+
+/// notifications from background threads to the window (delivered on the UI thread via [View::notify])
+#[derive(Clone, Copy, Debug)]
+pub enum Notify {
+    Grad(usize),
+    Prefetch(usize),
+    Status,
+    MinDone(usize),
+}
+
+impl Notify {
+    pub fn encode(self) -> (usize, usize) {
+        match self {
+            Notify::Grad(j) => (1, j),
+            Notify::Prefetch(j) => (2, j),
+            Notify::Status => (3, 0),
+            Notify::MinDone(j) => (4, j),
+        }
+    }
+    pub fn decode(k: usize, j: usize) -> Notify {
+        match k {
+            1 => Notify::Grad(j),
+            2 => Notify::Prefetch(j),
+            4 => Notify::MinDone(j),
+            _ => Notify::Status,
+        }
+    }
+}
+
+pub type Notifier = Arc<dyn Fn(Notify) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Space,
+    Plus,
+    Minus,
+    Escape,
+    /// letter or digit (upper case)
+    Char(char),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// what the window layer has to do after an event
+#[derive(Default, Debug)]
+pub struct Resp {
+    pub redraw: bool,
+    pub close: bool,
+    pub open_dialog: bool,
+    pub copy: Option<String>,
+    pub title: bool,
+}
+
+impl Resp {
+    fn redraw() -> Resp {
+        Resp { redraw: true, ..Default::default() }
+    }
+    fn none() -> Resp {
+        Resp::default()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// state
+
+pub struct View {
+    pub doc: Option<Arc<Doc>>,
+    pub error: Option<String>,
+    pub path: Option<PathBuf>,
+    pub shape: usize,
+    pub field: Field,
+    pub theta: f64,
+    pub phi: f64,
+    zoom: f64,
+    pan: (f64, f64),
+    pub show_info: bool,
+    playing: bool,
+    drag: Option<(i32, i32, bool)>,
+    radius: f32,
+    pub bg: Option<[f32; 3]>,
+    pub top_level: bool,
+    pending: Vec<usize>,
+    init_theta: f64,
+    init_phi: f64,
+    /// current view rotation (trackball; starts at view_matrix(theta, phi))
+    pub rot: [[f64; 3]; 3],
+    pub show_profile: bool,
+    pub quantity: usize,
+    profile: Option<(i32, i32, i32, i32)>,
+    profile_x: Vec<i32>,
+    scrub: bool,
+    prefetch: Option<Arc<AtomicBool>>,
+    _busy: BusyGuard,
+    /// cross-section plane: screen depth as a fraction of the shape radius (+1 in front, -1 behind), None = off
+    pub section: Option<f64>,
+    /// last selected main shape (chain member); shape >= n shows a $LA snapshot
+    pub main: usize,
+    pub show_tips: bool,
+    min_status: Arc<Mutex<Option<String>>>,
+    min_busy: bool,
+    trace_cache: Option<(usize, Vec<crate::minimize::TraceRow>)>,
+    message: Option<String>,
+    px_per_unit: f64,
+    notifier: Option<Notifier>,
+    last_size: (usize, usize),
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if let Some(c) = &self.prefetch {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn quantity(e: &crate::geom::Energy, q: usize) -> f64 {
+    match q {
+        0 => e.e_es,
+        1 => e.wb,
+        2 => e.ws,
+        3 => e.curv,
+        _ => e.v_red,
+    }
+}
+
+impl View {
+    pub fn new(doc: Result<Arc<Doc>, String>, field: Field, shape: usize, theta: f64, phi: f64, path: Option<PathBuf>, top_level: bool) -> View {
+        let (doc, error) = match doc {
+            Ok(d) => (Some(d), None),
+            Err(e) => (None, Some(e)),
+        };
+        let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
+        View {
+            doc,
+            error,
+            path,
+            shape: shape.min(n.saturating_sub(1)),
+            field,
+            theta,
+            phi,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            show_info: true,
+            playing: false,
+            drag: None,
+            radius: 0.0,
+            bg: None,
+            top_level,
+            pending: Vec::new(),
+            init_theta: theta,
+            init_phi: phi,
+            rot: crate::render::view_matrix(theta, phi),
+            show_profile: true,
+            quantity: 0,
+            profile: None,
+            profile_x: Vec::new(),
+            scrub: false,
+            prefetch: None,
+            _busy: BusyGuard::new(),
+            section: None,
+            main: shape.min(n.saturating_sub(1)),
+            show_tips: true,
+            min_status: Arc::new(Mutex::new(None)),
+            min_busy: false,
+            trace_cache: None,
+            message: None,
+            px_per_unit: 1.0,
+            notifier: None,
+            last_size: (800, 600),
+        }
+    }
+
+    /// set the notifier (posts background notifications to the UI thread) and start the background work
+    pub fn start(&mut self, notifier: Notifier) {
+        self.notifier = Some(notifier);
+        self.refresh_trace();
+        self.ensure_grad();
+        self.start_prefetch();
+    }
+
+    pub fn n(&self) -> usize {
+        self.doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0)
+    }
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+    fn reset_view(&mut self) {
+        self.theta = self.init_theta;
+        self.phi = self.init_phi;
+        self.rot = crate::render::view_matrix(self.theta, self.phi);
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+    }
+
+    /// window title
+    pub fn title(&self) -> String {
+        let name = self.doc.as_ref().map(|d| d.name.clone()).or_else(|| self.path.as_ref().map(|p| p.display().to_string())).unwrap_or_default();
+        let lab = self.doc.as_ref().map(|d| d.shape_label(self.shape)).unwrap_or_default();
+        if self.n() > 1 || self.shape >= self.n() {
+            format!("MemRBCV \u{2013} {name} \u{2013} {lab}")
+        } else if name.is_empty() {
+            "MemRBCV viewer".to_string()
+        } else {
+            format!("MemRBCV \u{2013} {name}")
+        }
+    }
+
+    /// open another file in this view
+    pub fn open_path(&mut self, p: PathBuf) -> Resp {
+        let doc = Doc::from_path(&p).map(Arc::new);
+        if let Ok(d) = &doc {
+            println!("\n{}", d.info_text());
+        }
+        let mut v = View::new(doc, self.field, 0, self.init_theta, self.init_phi, Some(p), self.top_level);
+        v.bg = self.bg;
+        v.show_profile = self.show_profile;
+        v.quantity = self.quantity;
+        let nf = self.notifier.clone();
+        *self = v; // dropping the old state cancels its prefetch
+        if let Some(f) = nf {
+            self.start(f);
+        }
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    // ---- background work ----------------------------------------------------------------------------
+
+    /// compute all members of a chain in the background (energy plot)
+    fn start_prefetch(&mut self) {
+        let Some(doc) = self.doc.clone() else { return };
+        if doc.n_shapes() < 2 || self.prefetch.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.prefetch = Some(cancel.clone());
+        let start = self.shape;
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let n = doc.n_shapes();
+            for k in 0..n {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let j = (start + k) % n;
+                if doc.cached_view(j).is_none() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        doc.view(j);
+                        doc.spicules(j);
+                    }));
+                    if let Some(f) = &nf {
+                        f(Notify::Prefetch(j));
+                    }
+                }
+            }
+        });
+    }
+
+    fn ensure_grad(&mut self) {
+        let Some(doc) = self.doc.clone() else { return };
+        let j = self.shape;
+        if doc.n_shapes() == 0 || (doc.cached_grad(j).is_some() && doc.cached_spicules(j).is_some()) || self.pending.contains(&j) {
+            return;
+        }
+        self.pending.push(j);
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.spicules(j)));
+            if let Some(f) = &nf {
+                f(Notify::Prefetch(j));
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.grad(j)));
+            if let Some(f) = &nf {
+                f(Notify::Grad(j));
+            }
+        });
+    }
+
+    /// copy the minimisation trace of the current shape for drawing
+    fn refresh_trace(&mut self) {
+        self.trace_cache = None;
+        let Some(doc) = &self.doc else { return };
+        if !doc.has_session(self.shape) {
+            return;
+        }
+        if let Some(ses) = doc.session(self.shape) {
+            if let Ok(g) = ses.try_lock() {
+                self.trace_cache = Some((self.shape, g.trace.clone()));
+            }
+        }
+    }
+
+    /// background notification arrived on the UI thread
+    pub fn notify(&mut self, n: Notify) -> Resp {
+        match n {
+            Notify::Status => Resp::redraw(),
+            Notify::MinDone(_) => {
+                self.min_busy = false;
+                *self.min_status.lock().unwrap() = None;
+                self.refresh_trace();
+                self.ensure_grad();
+                Resp { redraw: true, title: true, ..Default::default() }
+            }
+            Notify::Prefetch(j) => Resp { redraw: self.show_profile || j == self.shape, ..Default::default() },
+            Notify::Grad(j) => {
+                self.pending.retain(|&x| x != j);
+                Resp { redraw: j == self.shape, ..Default::default() }
+            }
+        }
+    }
+
+    /// animation step (call every [PLAY_MS] while [View::playing])
+    pub fn tick(&mut self) -> Resp {
+        if self.playing {
+            self.set_shape(self.main as isize + 1)
+        } else {
+            Resp::none()
+        }
+    }
+
+    // ---- actions ------------------------------------------------------------------------------------
+
+    fn set_shape(&mut self, j: isize) -> Resp {
+        let n = self.n() as isize;
+        if n == 0 {
+            return Resp::none();
+        }
+        self.shape = j.rem_euclid(n) as usize;
+        self.main = self.shape;
+        self.refresh_trace();
+        self.ensure_grad();
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    fn step_la(&mut self, d: isize) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        let (n, m) = (doc.n_shapes() as isize, doc.n_la() as isize);
+        if m == 0 {
+            return Resp::none();
+        }
+        let cur = self.shape as isize - n;
+        let k = if cur >= 0 { (cur + d).rem_euclid(m) } else if d > 0 { 0 } else { m - 1 };
+        self.shape = (n + k) as usize;
+        self.refresh_trace();
+        self.ensure_grad();
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    fn profile_select(&mut self, x: i32) -> Resp {
+        if self.profile.is_none() || self.profile_x.len() < 2 {
+            return Resp::none();
+        }
+        let j = (0..self.profile_x.len()).min_by_key(|&j| (self.profile_x[j] - x).abs()).unwrap_or(0);
+        if j != self.shape {
+            self.set_shape(j as isize)
+        } else {
+            Resp::none()
+        }
+    }
+
+    /// one minimisation step on the current shape in the background:
+    /// 's' PRSD step, 'S' PRSD_BB (10 steps), 'n' Newton (finite-difference Hessian), 'N' Newton (exact Hessian)
+    fn run_min(&mut self, kind: char) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        if kind == 'N' {
+            self.message = Some("N: Newton with exact Hessian-vector products comes in the next version; n uses finite differences".into());
+            return Resp::redraw();
+        }
+        if doc.min_model().is_none() {
+            return Resp::none();
+        }
+        let j = self.shape;
+        self.min_busy = true;
+        self.message = None;
+        *self.min_status.lock().unwrap() = Some(match kind {
+            's' => "PRSD step ...".to_string(),
+            'S' => "PRSD_BB 10 steps ...".to_string(),
+            _ => "Newton (FD) ...".to_string(),
+        });
+        let status = self.min_status.clone();
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mm = doc.min_model()?;
+                let ses = doc.session(j)?;
+                let mut ses = ses.lock().unwrap();
+                let progress = |t: &str| {
+                    *status.lock().unwrap() = Some(t.to_string());
+                    if let Some(f) = &nf {
+                        f(Notify::Status);
+                    }
+                };
+                let row = match kind {
+                    's' => ses.prsd_step(mm, &progress),
+                    'S' => ses.prsd_bb(mm, &progress),
+                    _ => ses.newton_fd(mm, &progress),
+                };
+                doc.set_coef(j, Some(ses.a.clone()));
+                println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
+                Some(())
+            }));
+            if r.is_err() {
+                *status.lock().unwrap() = Some("minimisation step failed (internal error)".into());
+            }
+            if let Some(f) = &nf {
+                f(Notify::MinDone(j));
+            }
+        });
+        Resp::redraw()
+    }
+
+    fn min_undo(&mut self) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy || !doc.has_session(self.shape) {
+            return Resp::none();
+        }
+        if let Some(ses) = doc.session(self.shape) {
+            let mut g = ses.lock().unwrap();
+            if g.undo() {
+                doc.set_coef(self.shape, Some(g.a.clone()));
+                println!("{}: undo -> step {}", doc.shape_label(self.shape), g.trace.len().saturating_sub(1));
+            } else {
+                self.message = Some("nothing to undo".into());
+            }
+        }
+        self.refresh_trace();
+        self.ensure_grad();
+        Resp::redraw()
+    }
+
+    /// write the whole object (as in the file, with the edited coefficients) next to the file
+    fn save_object(&mut self) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        let base = self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name));
+        let out = crate::modified_path(&base, doc.object_ext());
+        self.message = Some(match doc.save_object(&out) {
+            Ok(0) => format!("saved {} (unchanged: no shape was minimised)", out.display()),
+            Ok(k) => format!("saved {} ({k} shape(s) with new coefficients)", out.display()),
+            Err(e) => format!("not saved: {e}"),
+        });
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp::redraw()
+    }
+
+    /// write the current coefficients of the shape as .rds (matrix [K, 3], attribute C0) next to the file
+    fn export_coef(&mut self) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        let Some(a) = doc.coef(self.shape) else { return Resp::none() };
+        let base = self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name));
+        let stem = base.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+        let k = self.trace_cache.as_ref().map(|t| t.1.len().saturating_sub(1)).unwrap_or(0);
+        let out = base.with_file_name(format!("{stem}_shape{}_step{k}.rds", self.shape + 1));
+        let comment = format!("MemRBCV viewer: {} of {}, {} minimisation steps", doc.shape_label(self.shape), doc.name, k);
+        self.message = Some(match crate::rser::write_coef_rds(&out, &a, a.len() / 3, doc.c0(self.shape), &comment) {
+            Ok(_) => format!("saved {}", out.display()),
+            Err(e) => format!("cannot save {}: {e}", out.display()),
+        });
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp::redraw()
+    }
+
+    fn save_png(&mut self) -> Resp {
+        let (Some(doc), Some(p)) = (self.doc.clone(), self.path.clone()) else { return Resp::none() };
+        let (w, h) = (self.last_size.0.max(64), self.last_size.1.max(64));
+        let r = self.radius as f64;
+        if let Some((img, _)) = doc.render_ex(self.shape, self.field, w, h, self.rot, self.zoom, self.pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &[]) {
+            let out = p.with_file_name(format!("{}_shape{}.png", p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), self.shape + 1));
+            self.message = Some(match std::fs::write(&out, crate::render::png_bytes(&img)) {
+                Ok(_) => format!("saved {}", out.display()),
+                Err(e) => format!("cannot save {}: {e}", out.display()),
+            });
+            println!("{}", self.message.as_deref().unwrap_or(""));
+        }
+        Resp::redraw()
+    }
+
+    /// object information, current shape row and structure (clipboard)
+    pub fn full_info(&self) -> String {
+        match &self.doc {
+            Some(d) => {
+                let mut t = d.info_text();
+                if d.n_shapes() > 0 {
+                    t += "\n";
+                    t += &Doc::table_header();
+                    t += "\n";
+                    if let Some(r) = d.table_row(self.shape, false) {
+                        t += &r;
+                        t += "\n";
+                    }
+                }
+                t += "\nStructure:\n";
+                t += d.structure_depth(3);
+                t
+            }
+            None => self.error.clone().unwrap_or_default(),
+        }
+    }
+
+    // ---- input ----------------------------------------------------------------------------------------
+
+    pub fn mouse_down(&mut self, b: Button, x: i32, y: i32, m: Mods) -> Resp {
+        if b == Button::Left {
+            if let Some((px0, py0, px1, py1)) = self.profile {
+                if y >= py0 - 20 && y <= py1 + 20 && x >= px0 - 20 && x <= px1 + 20 {
+                    self.scrub = true;
+                    return self.profile_select(x);
+                }
+            }
+        }
+        let pan = b != Button::Left || m.shift;
+        self.drag = Some((x, y, pan));
+        Resp::none()
+    }
+
+    pub fn mouse_up(&mut self) -> Resp {
+        self.drag = None;
+        self.scrub = false;
+        Resp::none()
+    }
+
+    pub fn double_click(&mut self) -> Resp {
+        self.reset_view();
+        Resp::redraw()
+    }
+
+    /// mouse moved; `left`, `middle`: buttons held
+    pub fn mouse_move(&mut self, x: i32, y: i32, left: bool, middle: bool) -> Resp {
+        if self.scrub {
+            return self.profile_select(x);
+        }
+        let Some((x0, y0, pan)) = self.drag else { return Resp::none() };
+        let (dx, dy) = ((x - x0) as f64, (y - y0) as f64);
+        self.drag = Some((x, y, pan));
+        if left && middle {
+            // left + middle button: shift the cross-section plane in screen depth (drag up = deeper);
+            // starts in front of the shape
+            let r = (self.radius as f64).max(1e-9);
+            let f = self.section.unwrap_or(1.05) + dy / (self.px_per_unit * r).max(1e-9);
+            self.section = Some(f.clamp(-1.1, 1.1));
+            return Resp::redraw();
+        }
+        if pan {
+            self.pan.0 += dx;
+            self.pan.1 += dy;
+        } else {
+            // trackball: horizontal drag about the screen y axis, vertical drag about the screen x axis
+            self.rot = crate::render::rotate_screen(&self.rot, 1, dx * 0.5);
+            self.rot = crate::render::rotate_screen(&self.rot, 0, dy * 0.5);
+        }
+        Resp::redraw()
+    }
+
+    /// wheel in notches (+1 = away from the user)
+    pub fn wheel(&mut self, d: f64) -> Resp {
+        self.zoom = (self.zoom * 1.12f64.powf(d)).clamp(0.05, 40.0);
+        Resp::redraw()
+    }
+
+    pub fn key(&mut self, k: Key, m: Mods) -> Resp {
+        match k {
+            Key::Left if m.shift => self.step_la(-1),
+            Key::Right if m.shift => self.step_la(1),
+            Key::Left | Key::PageUp => self.set_shape(self.main as isize - if self.shape >= self.n() { 0 } else { 1 }),
+            Key::Right | Key::PageDown => self.set_shape(self.main as isize + if self.shape >= self.n() { 0 } else { 1 }),
+            Key::Home => self.set_shape(0),
+            Key::End => self.set_shape(self.n() as isize - 1),
+            Key::Up => {
+                self.rot = crate::render::rotate_screen(&self.rot, 0, 5.0);
+                Resp::redraw()
+            }
+            Key::Down => {
+                self.rot = crate::render::rotate_screen(&self.rot, 0, -5.0);
+                Resp::redraw()
+            }
+            Key::Space => {
+                if self.n() > 1 {
+                    self.playing = !self.playing;
+                }
+                Resp::redraw()
+            }
+            Key::Plus => self.wheel(1.0),
+            Key::Minus => self.wheel(-1.0),
+            Key::Escape if self.top_level => Resp { close: true, ..Default::default() },
+            Key::Escape => Resp::none(),
+            Key::Char(c) => match c {
+                'F' => {
+                    self.field = self.field.next();
+                    Resp::redraw()
+                }
+                'I' => {
+                    self.show_info = !self.show_info;
+                    Resp::redraw()
+                }
+                'P' if self.n() > 1 || self.trace_cache.is_some() => {
+                    self.show_profile = !self.show_profile;
+                    Resp::redraw()
+                }
+                'T' => {
+                    self.show_tips = !self.show_tips;
+                    Resp::redraw()
+                }
+                'Z' if m.ctrl => self.min_undo(),
+                'E' if m.ctrl => self.export_coef(),
+                'S' if m.ctrl => self.save_png(),
+                'V' => self.save_object(),
+                'S' => self.run_min(if m.shift { 'S' } else { 's' }),
+                'N' => self.run_min(if m.shift { 'N' } else { 'n' }),
+                'X' => {
+                    self.section = if self.section.is_some() { None } else { Some(0.0) };
+                    Resp::redraw()
+                }
+                'E' => {
+                    self.quantity = (self.quantity + 1) % QUANTITIES.len();
+                    Resp::redraw()
+                }
+                'R' => {
+                    self.reset_view();
+                    Resp::redraw()
+                }
+                'C' => Resp { copy: Some(self.full_info()), ..Default::default() },
+                'O' if self.top_level => Resp { open_dialog: true, ..Default::default() },
+                _ => Resp::none(),
+            },
+        }
+    }
+
+    // ---- drawing ----------------------------------------------------------------------------------------
+
+    /// draw the view into a w x h image
+    pub fn paint(&mut self, w: usize, h: usize) -> Image {
+        let (w, h) = (w.max(1), h.max(1));
+        self.last_size = (w, h);
+        let (wi, hi) = (w as i32, h as i32);
+        let mut g = Image::new(w, h, [1.0; 3]);
+        let dark = self.bg.map(|c| luminance(c) < 0.45).unwrap_or(false);
+        let fg: u32 = if dark { 0xF0F0F0 } else { 0x202020 };
+        let panel = if dark { 0x202020u32 } else { 0xFFFFFFu32 };
+        let small = wi < 420 || hi < 320;
+        let fh = if small { 13 } else { 15 };
+        let fsize = fh as f32;
+        let ssize = (fh - 3).max(11) as f32;
+
+        let doc = self.doc.clone();
+        let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
+        let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && t.1.len() > 1);
+        // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones)
+        let plot_rect: Option<(i32, i32, i32, i32)> = if self.show_profile && (n > 1 || has_trace) {
+            if wi >= 520 && hi >= 220 {
+                let pw = ((wi as f32 * 0.38) as i32).clamp(260, 560);
+                Some((wi - pw, 0, pw, hi))
+            } else if hi >= 320 {
+                let ph = ((hi as f32 * 0.36) as i32).clamp(150, 300);
+                Some((0, hi - ph, wi, ph))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (vw, vh) = match plot_rect {
+            Some((px, 0, _, _)) => (px, hi),
+            Some((_, py, _, _)) => (wi, py),
+            None => (wi, hi),
+        };
+        let bgc = self.bg.unwrap_or([0.96, 0.96, 0.97]);
+        let rendered = doc.as_ref().and_then(|d| {
+            if d.n_shapes() == 0 {
+                return None;
+            }
+            let v = d.view(self.shape)?;
+            self.radius = self.radius.max(v.radius);
+            // keep the shape clear of the info panel
+            let (zoom, pan) = if self.show_info && vh > 260 {
+                let est = (if vw < 560 { 6 } else { 9 }) as f64 * (fh + 3) as f64;
+                (self.zoom * 0.9, (self.pan.0, self.pan.1 + 0.35 * est))
+            } else {
+                (self.zoom, self.pan)
+            };
+            let marks: Vec<[f32; 3]> = if self.show_tips { d.cached_spicules(self.shape).map(|sp| sp.tips.clone()).unwrap_or_default() } else { Vec::new() };
+            let r = self.radius as f64;
+            let usable = (vw.min(vh) as f64) * if vw > 200 { 0.42 } else { 0.46 };
+            self.px_per_unit = usable / r.max(1e-9) * zoom;
+            d.render_ex(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks)
+        });
+        if let Some((px, py, pw, ph)) = plot_rect {
+            let c = crate::render::rgb(if dark { [0.12, 0.12, 0.13] } else { [0.995, 0.995, 0.995] });
+            g.rect(px as i64, py as i64, (px + pw) as i64, (py + ph) as i64, c);
+        }
+        match &rendered {
+            Some((img, zl)) => {
+                for y in 0..(vh as usize).min(img.h) {
+                    let n = img.w.min(vw as usize);
+                    g.px[y * w..y * w + n].copy_from_slice(&img.px[y * img.w..y * img.w + n]);
+                }
+                if let Some((a, b)) = zl {
+                    // colour bar labels (geometry as render::colorbar)
+                    let margin = (vw as usize / 30).max(10) as i32;
+                    let bw = (vw as usize / 40).clamp(8, 18) as i32;
+                    let x0 = vw - margin - bw;
+                    let (y0, y1) = (vh / 5, vh - vh / 5);
+                    text(&mut g, x0 - 4, y0 - fh / 2, &crate::rser::fmt_g(*b as f64), fsize, FontKind::Normal, fg, Align::Right);
+                    text(&mut g, x0 - 4, y1 - fh / 2, &crate::rser::fmt_g(*a as f64), fsize, FontKind::Normal, fg, Align::Right);
+                    let lab = match self.field {
+                        Field::H => "H",
+                        Field::Alpha => "\u{3b1}",
+                        Field::Beta => "\u{3b2}",
+                        Field::None => "",
+                    };
+                    text(&mut g, x0, y0 - 2 * fh - 2, lab, fsize, FontKind::Normal, fg, Align::Left);
+                }
+            }
+            None => g.rect(0, 0, vw as i64, vh as i64, crate::render::rgb(bgc)),
+        }
+        self.profile = None;
+        if let (Some(r), Some(d)) = (plot_rect, &doc) {
+            if has_trace {
+                self.draw_trace(&mut g, r, fh, dark);
+            } else {
+                self.draw_profile(&mut g, d, r, fh, dark);
+            }
+        }
+
+        // info panel
+        let mut lines: Vec<String> = Vec::new();
+        let mut mono: Vec<String> = Vec::new();
+        match (&doc, &self.error) {
+            (Some(d), _) => {
+                if self.show_info {
+                    lines.push(d.name.clone());
+                    match &d.set {
+                        Ok(set) => {
+                            lines.push(format!("{}  \u{2013}  L = {}{}, N = {}", set.info.class, set.l, if set.pointsym { " (point-sym.)" } else { "" }, set.n));
+                            if wi < 560 {
+                                if let Some(v) = d.view(self.shape) {
+                                    let e = &v.energy;
+                                    lines.push(format!("{}   C0 = {}", d.shape_label(self.shape), crate::rser::fmt_g(set.c0[self.shape])));
+                                    lines.push(format!("E/Es = {}   v = {}", crate::rser::fmt_g(e.e_es), crate::rser::fmt_g(e.v_red)));
+                                    if let Some(gn) = d.cached_grad(self.shape) {
+                                        lines.push(format!("|Gp| = {}", crate::rser::fmt_g(gn.gp)));
+                                    }
+                                    if let Some(sp) = d.cached_spicules(self.shape) {
+                                        lines.push(format!("spicules: {}", sp.n));
+                                    }
+                                }
+                            } else {
+                                lines.extend(d.shape_lines(self.shape));
+                                lines.push(format!("colour: {}", self.field.label()));
+                                if set.n_la > 0 {
+                                    lines.push(format!("Shift+\u{2190}\u{2192}: {} coefficient snapshots in $LA", set.n_la));
+                                }
+                                if d.fix_c(self.shape) {
+                                    lines.push("minimisation constraints: Area, Volume and C (inner frame, equal C0)".into());
+                                }
+                                if let Some((_, tr)) = self.trace_cache.as_ref().filter(|t| t.0 == self.shape) {
+                                    if let Some(r) = tr.last() {
+                                        lines.push(format!("min. step {} ({}): E/Es {:.10}  |Gp| {:.3e}  max|c| {:.1e}", r.step, r.method, r.e_es, r.gpn, r.cmax));
+                                    }
+                                }
+                            }
+                            if let Some(t) = self.min_status.lock().unwrap().clone() {
+                                lines.push(format!("running: {t}"));
+                            }
+                            if let Some(m) = &self.message {
+                                lines.push(m.clone());
+                            }
+                            if let Some(f) = self.section {
+                                lines.push(format!("cross-section at depth {:+.2} R   (left+middle drag, X: off)", f));
+                            }
+                        }
+                        Err(e) => {
+                            lines.push(format!("no MemRBC shape: {e}"));
+                            lines.push(d.format.clone());
+                            mono.extend(d.structure_depth(2).lines().take(40).map(|l| l.to_string()));
+                        }
+                    }
+                } else if d.n_shapes() > 1 || self.shape >= d.n_shapes() {
+                    lines.push(d.shape_label(self.shape));
+                }
+            }
+            (None, Some(e)) => {
+                lines.push("MemRBCV viewer".into());
+                for l in e.lines() {
+                    lines.push(l.to_string());
+                }
+            }
+            _ => {}
+        }
+        if !lines.is_empty() || !mono.is_empty() {
+            let lh = fh + 4;
+            let mut tw = 0;
+            for (i, l) in lines.iter().enumerate() {
+                tw = tw.max(text_width(l, fsize, if i == 0 { FontKind::Bold } else { FontKind::Normal }));
+            }
+            for l in &mono {
+                tw = tw.max(text_width(l, fsize - 1.0, FontKind::Mono));
+            }
+            let th = lh * (lines.len() + mono.len()) as i32;
+            if rendered.is_some() {
+                blend_rect(&mut g, 6, 6, 6 + tw + 16, 6 + th + 10, panel, 0.72);
+            }
+            let mut y = 11;
+            for (i, l) in lines.iter().enumerate() {
+                text(&mut g, 14, y, l, fsize, if i == 0 { FontKind::Bold } else { FontKind::Normal }, fg, Align::Left);
+                y += lh;
+            }
+            for l in &mono {
+                text(&mut g, 14, y, l, fsize - 1.0, FontKind::Mono, fg, Align::Left);
+                y += lh;
+            }
+        }
+        if rendered.is_some() && hi > 200 && self.show_info {
+            let chain = n > 1;
+            let long = if chain {
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+            } else {
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+            };
+            let short = if chain {
+                "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} I info"
+            } else {
+                "drag \u{b7} wheel \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} I info"
+            };
+            let hint = if text_width(long, ssize, FontKind::Normal) + 20 > vw { short } else { long };
+            text(&mut g, 10, vh - fh - 4, hint, ssize, FontKind::Normal, if dark { 0xA0A0A0 } else { 0x707070 }, Align::Left);
+        }
+        self.ensure_grad();
+        g
+    }
+
+    fn draw_profile(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
+        let n = d.n_shapes();
+        let (rx, ry, rw, rh) = r;
+        let (fg, grid, line_c, accent) = if dark { (0xF0F0F0u32, 0x404048u32, 0x90C0FFu32, 0xFF7050u32) } else { (0x202020u32, 0xD8D8DCu32, 0x305090u32, 0xD03020u32) };
+        let (fsize, ssize) = (fh as f32, (fh - 3).max(11) as f32);
+        // compact layout (no help line, no axis title) in short panels
+        let compact = rh < 300;
+        let x0 = rx + 72;
+        let x1 = rx + rw - 22;
+        let y0 = ry + if compact { 2 * (fh + 5) + 16 } else { 3 * fh + 40 };
+        let y1 = ry + rh - if compact { fh + 14 } else { 3 * fh + 14 };
+        if x1 - x0 < 40 || y1 - y0 < 30 || n < 2 {
+            return;
+        }
+        self.profile = Some((x0, y0, x1, y1));
+        if rx > 0 {
+            frame(g, rx, ry, rx, ry + rh - 1, grid, 1);
+        } else {
+            frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
+        }
+        let q = self.quantity;
+        let vals: Vec<Option<f64>> = (0..n).map(|j| if q == 5 { d.cached_spicules(j).map(|sp| sp.n as f64) } else { d.cached_view(j).map(|v| quantity(&v.energy, q)) }).collect();
+        let fin: Vec<f64> = vals.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+        let (mut lo, mut hi) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        if !lo.is_finite() {
+            lo = 0.0;
+            hi = 1.0;
+        }
+        if hi - lo < 1e-12 * hi.abs().max(1.0) {
+            lo -= 0.5 * lo.abs().max(1e-6);
+            hi += 0.5 * hi.abs().max(1e-6);
+        }
+        let pad = 0.06 * (hi - lo);
+        let (lo, hi) = (lo - pad, hi + pad);
+        // horizontal grid lines: integer values for the spicule count, otherwise 5 evenly spaced levels
+        let levels: Vec<f64> = if q == 5 {
+            let raw = (hi - lo) / 12.0;
+            let mut step = 1.0;
+            for k in 0.. {
+                let st = [1.0, 2.0, 5.0][k % 3] * 10f64.powi((k / 3) as i32);
+                if st >= raw {
+                    step = st;
+                    break;
+                }
+            }
+            let first = (lo / step).ceil() * step;
+            (0..).map(|k| first + k as f64 * step).take_while(|&v| v <= hi).collect()
+        } else {
+            let nl = if compact { 2 } else { 4 };
+            (0..=nl).map(|k| hi - (hi - lo) * k as f64 / nl as f64).collect()
+        };
+        // x axis: C0 when it changes monotonically along the chain (C0 series), otherwise the member index
+        let c0: Vec<f64> = d.set.as_ref().map(|st| st.c0.iter().take(n).copied().collect()).unwrap_or_default();
+        let mono = c0.len() == n && (c0.windows(2).all(|p| p[1] > p[0]) || c0.windows(2).all(|p| p[1] < p[0]));
+        let xs: Vec<f64> = if mono { c0.clone() } else { (1..=n).map(|j| j as f64).collect() };
+        let (xlo, xhi) = (xs[0].min(xs[n - 1]), xs[0].max(xs[n - 1]));
+        let xpos = |t: f64| x0 + ((x1 - x0) as f64 * (t - xlo) / (xhi - xlo)).round() as i32;
+        self.profile_x = xs.iter().map(|&t| xpos(t)).collect();
+        let pxs = self.profile_x.clone();
+        let py = |v: f64| y1 - ((y1 - y0) as f64 * (v - lo) / (hi - lo)).round() as i32;
+        for &v in &levels {
+            let y = py(v);
+            for x in x0..=x1 {
+                put(g, x, y, grid);
+            }
+        }
+        let mut last: Option<(i32, i32)> = None;
+        for (j, v) in vals.iter().enumerate() {
+            match v {
+                Some(v) if v.is_finite() => {
+                    let p = (pxs[j], py(*v));
+                    if let Some(qq) = last {
+                        line(g, qq.0, qq.1, p.0, p.1, line_c, true);
+                    }
+                    dot(g, p.0, p.1, 2, line_c);
+                    last = Some(p);
+                }
+                _ => last = None,
+            }
+        }
+        let cur_m = self.main.min(n - 1);
+        let xc = pxs[cur_m];
+        for y in y0..=y1 {
+            if (y / 3) % 2 == 0 {
+                put(g, xc, y, accent);
+            }
+        }
+        if let Some(Some(v)) = vals.get(cur_m) {
+            disc(g, xc, py(*v), 4, accent);
+        }
+        let comp = d.n_computed();
+        let qname = match q {
+            0 => "energy E/Es",
+            1 => "bending energy Wb (aJ)",
+            2 => "SEN energy Ws (aJ)",
+            3 => "integrated curvature C",
+            4 => "reduced volume v",
+            _ => "number of spicules",
+        };
+        let title = format!("{qname} along the chain{}", if comp < n { format!("  ({comp} / {n})") } else { String::new() });
+        text(g, rx + 14, ry + 8, &title, fsize, FontKind::Normal, fg, Align::Left);
+        if !compact {
+            text(g, rx + 14, ry + 8 + fh + 5, "click / drag: member \u{b7} E: quantity \u{b7} P: hide", ssize, FontKind::Normal, fg, Align::Left);
+        }
+        let cur = match vals.get(cur_m) {
+            Some(Some(v)) => format!("member {}{}:  {} = {}", cur_m + 1, if c0.len() == n { format!(" (C0 {})", crate::rser::fmt_g(c0[cur_m])) } else { String::new() }, QUANTITIES[q], crate::rser::fmt_g(*v)),
+            _ => format!("member {}", cur_m + 1),
+        };
+        text(g, rx + 14, ry + 8 + if compact { fh + 5 } else { 2 * (fh + 5) }, &cur, fsize, FontKind::Normal, accent, Align::Left);
+        for &v in &levels {
+            let y = py(v);
+            let l = if q == 5 { format!("{}", v.round() as i64) } else { crate::rser::fmt_g(v) };
+            for x in x0 - 4..x0 {
+                put(g, x, y, fg);
+            }
+            text(g, x0 - 8, y - fh / 2 + 1, &l, ssize, FontKind::Normal, fg, Align::Right);
+        }
+        for k in 0..=4 {
+            let t = xlo + (xhi - xlo) * k as f64 / 4.0;
+            let x = xpos(t);
+            for y in y1..y1 + 4 {
+                put(g, x, y, fg);
+            }
+            let l = if mono { crate::rser::fmt_g((t * 1e4).round() / 1e4) } else { format!("{}", t.round() as i64) };
+            text(g, x, y1 + 6, &l, ssize, FontKind::Normal, fg, Align::Center);
+        }
+        if !compact {
+            text(g, (x0 + x1) / 2, y1 + fh + 10, if mono { "C0" } else { "member" }, ssize, FontKind::Normal, fg, Align::Center);
+        }
+    }
+
+    /// minimisation trace of the current shape: log10 |Gp| per step (points coloured by method)
+    fn draw_trace(&mut self, g: &mut Image, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
+        let Some((_, tr)) = self.trace_cache.clone() else { return };
+        let (rx, ry, rw, rh) = r;
+        let (fg, grid) = if dark { (0xF0F0F0u32, 0x404048u32) } else { (0x202020u32, 0xD8D8DCu32) };
+        let (fsize, ssize) = (fh as f32, (fh - 3).max(11) as f32);
+        let col = |m: &str| -> u32 {
+            match m {
+                "PRSD" => 0x3060C0,
+                "PRSD_BB" => 0x209050,
+                "Newton-FD" => 0xD03020,
+                _ => 0x808080,
+            }
+        };
+        // compact layout (no help line, no axis title) in short panels
+        let compact = rh < 300;
+        let x0 = rx + 72;
+        let x1 = rx + rw - 22;
+        let y0 = ry + if compact { 2 * (fh + 5) + 16 } else { 3 * fh + 40 };
+        let y1 = ry + rh - if compact { fh + 14 } else { 3 * fh + 14 };
+        if x1 - x0 < 40 || y1 - y0 < 30 {
+            return;
+        }
+        if rx > 0 {
+            frame(g, rx, ry, rx, ry + rh - 1, grid, 1);
+        } else {
+            frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
+        }
+        let lg: Vec<f64> = tr.iter().map(|t| t.gpn.max(1e-300).log10()).collect();
+        let (mut lo, mut hi) = lg.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        lo = lo.floor();
+        hi = hi.ceil().max(lo + 1.0);
+        let n = tr.len();
+        let px = |k: usize| x0 + ((x1 - x0) as f64 * k as f64 / (n - 1).max(1) as f64).round() as i32;
+        let py = |v: f64| y1 - ((y1 - y0) as f64 * (v - lo) / (hi - lo)).round() as i32;
+        let step = ((hi - lo) / 8.0).ceil().max(1.0);
+        let mut e = lo;
+        while e <= hi + 1e-9 {
+            let y = py(e);
+            for x in x0..=x1 {
+                put(g, x, y, grid);
+            }
+            text(g, x0 - 6, y - fh / 2 + 1, &format!("1e{}", e as i64), ssize, FontKind::Normal, fg, Align::Right);
+            e += step;
+        }
+        let mut last: Option<(i32, i32)> = None;
+        for (k, t) in tr.iter().enumerate() {
+            let p = (px(k), py(lg[k]));
+            if let Some(q) = last {
+                line(g, q.0, q.1, p.0, p.1, if dark { 0x909090 } else { 0xA0A0A0 }, false);
+            }
+            disc(g, p.0, p.1, 3, col(t.method));
+            last = Some(p);
+        }
+        text(g, rx + 14, ry + 8, "minimisation: |Gp| per step", fsize, FontKind::Normal, fg, Align::Left);
+        if !compact {
+            text(g, rx + 14, ry + 8 + fh + 5, "s PRSD (blue) \u{b7} S BB (green) \u{b7} n Newton (red) \u{b7} Ctrl+Z undo \u{b7} V save", ssize, FontKind::Normal, fg, Align::Left);
+        }
+        if let Some(t) = tr.last() {
+            let first = &tr[0];
+            text(g, rx + 14, ry + 8 + if compact { fh + 5 } else { 2 * (fh + 5) }, &format!("step {}: E/Es {:.10} ({:+.3e})", t.step, t.e_es, t.e_es - first.e_es), fsize, FontKind::Normal, 0xD03020, Align::Left);
+        }
+        text(g, x0, y1 + 6, "0", ssize, FontKind::Normal, fg, Align::Center);
+        text(g, x1, y1 + 6, &format!("{}", n - 1), ssize, FontKind::Normal, fg, Align::Center);
+        if !compact {
+            text(g, (x0 + x1) / 2, y1 + fh + 10, "step", ssize, FontKind::Normal, fg, Align::Center);
+        }
+    }
+}
+
+/// thumbnail image (shape 0, white background)
+pub fn thumbnail_image(doc: &Doc, size: u32) -> Option<Image> {
+    let n = size.clamp(16, 2048) as usize;
+    doc.render_ex(0, Field::H, n, n, crate::render::view_matrix(0.0, DEFAULT_PHI), 1.08, (0.0, 0.0), Some([1.0, 1.0, 1.0]), None, false, None, &[]).map(|x| x.0)
+}
+
+// ------------------------------------------------------------------------------------------------
+// pixel helpers
+
+fn luminance(c: [f32; 3]) -> f32 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+#[inline]
+fn put(g: &mut Image, x: i32, y: i32, c: u32) {
+    if x >= 0 && y >= 0 && (x as usize) < g.w && (y as usize) < g.h {
+        g.px[y as usize * g.w + x as usize] = c;
+    }
+}
+
+fn frame(g: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32, c: u32, t: i32) {
+    for k in 0..t {
+        for x in x0..=x1 {
+            put(g, x, y0 + k, c);
+            put(g, x, y1 - k, c);
+        }
+        for y in y0..=y1 {
+            put(g, x0 + k, y, c);
+            put(g, x1 - k, y, c);
+        }
+    }
+}
+
+fn dot(g: &mut Image, x: i32, y: i32, r: i32, c: u32) {
+    for dy in -r..=r {
+        for dx in -r..=r {
+            put(g, x + dx, y + dy, c);
+        }
+    }
+}
+
+fn disc(g: &mut Image, x: i32, y: i32, r: i32, c: u32) {
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r * r + 1 {
+                put(g, x + dx, y + dy, c);
+            }
+        }
+    }
+}
+
+fn line(g: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32, c: u32, thick: bool) {
+    let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+    let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+    let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+    loop {
+        put(g, x, y, c);
+        if thick {
+            put(g, x, y + 1, c);
+            put(g, x + 1, y, c);
+        }
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+fn blend_rect(g: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32, c: u32, a: f32) {
+    let (cr, cg, cb) = (((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32);
+    for y in y0.max(0)..y1.min(g.h as i32) {
+        for x in x0.max(0)..x1.min(g.w as i32) {
+            let p = &mut g.px[y as usize * g.w + x as usize];
+            let v = *p;
+            let (r, gg, b) = (((v >> 16) & 255) as f32, ((v >> 8) & 255) as f32, (v & 255) as f32);
+            let m = |o: f32, n: f32| (o * (1.0 - a) + n * a) as u32;
+            *p = (m(r, cr) << 16) | (m(gg, cg) << 8) | m(b, cb);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// text (DejaVu fonts embedded; Bitstream Vera / DejaVu licence in fonts/LICENSE-DejaVu.txt)
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FontKind {
+    Normal,
+    Bold,
+    Mono,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+struct Fonts {
+    f: [fontdue::Font; 3],
+}
+
+fn fonts() -> &'static Fonts {
+    static F: OnceLock<Fonts> = OnceLock::new();
+    F.get_or_init(|| {
+        let load = |b: &[u8]| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).expect("embedded font");
+        Fonts {
+            f: [
+                load(include_bytes!("../fonts/DejaVuSans.ttf")),
+                load(include_bytes!("../fonts/DejaVuSans-Bold.ttf")),
+                load(include_bytes!("../fonts/DejaVuSansMono.ttf")),
+            ],
+        }
+    })
+}
+
+type GlyphKey = (char, u32, u8);
+type Glyph = (fontdue::Metrics, Vec<u8>);
+
+fn glyph_cache() -> &'static Mutex<HashMap<GlyphKey, Arc<Glyph>>> {
+    static C: OnceLock<Mutex<HashMap<GlyphKey, Arc<Glyph>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn glyph(c: char, size: f32, kind: FontKind) -> Arc<Glyph> {
+    let key = (c, (size * 4.0) as u32, kind as u8);
+    if let Some(g) = glyph_cache().lock().unwrap().get(&key) {
+        return g.clone();
+    }
+    let g = Arc::new(fonts().f[kind as usize].rasterize(c, size));
+    let mut cache = glyph_cache().lock().unwrap();
+    if cache.len() > 20000 {
+        cache.clear();
+    }
+    cache.insert(key, g.clone());
+    g
+}
+
+/// width of a text in pixels
+pub fn text_width(s: &str, size: f32, kind: FontKind) -> i32 {
+    s.chars().map(|c| glyph(c, size, kind).0.advance_width).sum::<f32>().round() as i32
+}
+
+/// draw text; (x, y) = anchor at the top of the text line
+pub fn text(g: &mut Image, x: i32, y: i32, s: &str, size: f32, kind: FontKind, color: u32, align: Align) -> i32 {
+    let wdt = text_width(s, size, kind);
+    let mut pen = match align {
+        Align::Left => x as f32,
+        Align::Center => x as f32 - wdt as f32 / 2.0,
+        Align::Right => (x - wdt) as f32,
+    };
+    let ascent = fonts().f[kind as usize].horizontal_line_metrics(size).map(|m| m.ascent).unwrap_or(size * 0.8);
+    let base = y as f32 + ascent;
+    let (cr, cg, cb) = (((color >> 16) & 255) as f32, ((color >> 8) & 255) as f32, (color & 255) as f32);
+    for c in s.chars() {
+        let gl = glyph(c, size, kind);
+        let (m, bmp) = (&gl.0, &gl.1);
+        let gx = (pen + m.xmin as f32).round() as i32;
+        let gy = (base - m.ymin as f32 - m.height as f32).round() as i32;
+        for row in 0..m.height {
+            let yy = gy + row as i32;
+            if yy < 0 || yy as usize >= g.h {
+                continue;
+            }
+            for col in 0..m.width {
+                let a = bmp[row * m.width + col] as f32 / 255.0;
+                if a <= 0.0 {
+                    continue;
+                }
+                let xx = gx + col as i32;
+                if xx < 0 || xx as usize >= g.w {
+                    continue;
+                }
+                let p = &mut g.px[yy as usize * g.w + xx as usize];
+                let v = *p;
+                let (r, gg, b) = (((v >> 16) & 255) as f32, ((v >> 8) & 255) as f32, (v & 255) as f32);
+                let mix = |o: f32, n: f32| (o * (1.0 - a) + n * a).round().clamp(0.0, 255.0) as u32;
+                *p = (mix(r, cr) << 16) | (mix(gg, cg) << 8) | mix(b, cb);
+            }
+        }
+        pen += m.advance_width;
+    }
+    wdt
+}

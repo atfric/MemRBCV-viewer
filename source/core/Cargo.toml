@@ -9,7 +9,11 @@ description = "Reader (rds/RData/qs2), spectral RBC geometry, energy and softwar
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzma-rs = "0.3"
 bzip2-rs = "0.1"
-ruzstd = "0.7"
+ruzstd = "0.8"
+fontdue = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+minifb = { version = "0.27", default-features = false, features = ["x11"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

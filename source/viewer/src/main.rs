@@ -13,7 +13,7 @@ const HELP: &str = "memrbcv-view -- MemRBC shape viewer (no R needed)
 usage: memrbcv-view [options] [file]
 
   file               .qs2 / .qdata (qs2::qs_save / qd_save), .rds (saveRDS), .RData / .rda (save)
-                     (without a file on Windows: file dialog)
+                     (without a file: file dialog; on Linux via zenity / kdialog)
 options
   --no-window        text output only
   --no-table         no per-shape energy table
@@ -26,6 +26,12 @@ options
   --theta DEG        azimuth (default 0)
   --phi DEG          elevation in view_matrix() convention (default -60)
   --plot Q           quantity of the chain plot: ees (E/Es, default), wb, ws, c, v, nsp (spicules)
+  --steps SEQ        minimisation steps on --shape without window, e.g. s,s,S,n,n (s PRSD step, S PRSD_BB
+                     10 steps, n Newton with finite-difference Hessian), prints the trace
+  --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
+  --show             with --steps: open the window afterwards (with the trace)
+  --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
+  --thumb SIZE OUT   thumbnail PNG (first shape, transparent background, no text) -- for file managers
   --tips             mark the spicule tips in the PNG
   --la K             render the K-th coefficient snapshot of $LA instead of a main shape
   --section FRAC     cross-section plane at screen depth FRAC x radius (1 = front, 0 = centre, -1 = back)
@@ -36,6 +42,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   E: plotted quantity (E/Es, Wb, Ws, C, v) | P: plot on/off
   left+middle drag: move a cross-section plane in screen depth (drag up = deeper) | X: section on/off
   Shift+Left/Right: coefficient snapshots in $LA (if present)
+  s / S / n: minimisation step (PRSD, PRSD_BB, Newton) | Ctrl+Z undo | V: save the object | Ctrl+E: save .rds
   Left/Right, PgUp/PgDn, Home/End: member | Space: play chain | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
@@ -56,10 +63,15 @@ pub struct Opts {
     pub la: Option<usize>,
     pub tips: bool,
     pub plot: usize,
+    pub steps: Option<String>,
+    pub save_rds: Option<PathBuf>,
+    pub show: bool,
+    pub save_object: Option<PathBuf>,
+    pub thumb: Option<(usize, PathBuf)>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0 };
+    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -93,6 +105,16 @@ fn parse_args() -> Result<Opts, String> {
             "--theta" => o.theta = val(&mut i)?.parse().map_err(|_| "--theta DEG")?,
             "--phi" => o.phi = val(&mut i)?.parse().map_err(|_| "--phi DEG")?,
             "--tips" => o.tips = true,
+            "--thumb" => {
+                let n: usize = val(&mut i)?.parse().map_err(|_| "--thumb SIZE OUT.png")?;
+                let p = PathBuf::from(val(&mut i)?);
+                o.thumb = Some((n, p));
+                o.window = false;
+            }
+            "--steps" => o.steps = Some(val(&mut i)?),
+            "--show" => o.show = true,
+            "--save-object" => o.save_object = Some(PathBuf::from(val(&mut i)?)),
+            "--save-rds" => o.save_rds = Some(PathBuf::from(val(&mut i)?)),
             "--plot" => {
                 let q = val(&mut i)?.to_ascii_lowercase();
                 o.plot = ["ees", "wb", "ws", "c", "v", "nsp"].iter().position(|x| *x == q).ok_or("--plot ees|wb|ws|c|v|nsp")?;
@@ -176,6 +198,11 @@ fn main() {
     std::process::exit(rc);
 }
 
+#[cfg(windows)]
+use memrbcv_core::winview as gui;
+#[cfg(target_os = "linux")]
+use memrbcv_core::linview as gui;
+
 fn run() -> i32 {
     let o = match parse_args() {
         Ok(o) => o,
@@ -184,15 +211,15 @@ fn run() -> i32 {
             return 2;
         }
     };
-    #[cfg(windows)]
-    let file = o.file.clone().or_else(|| if o.window && o.png.is_none() { memrbcv_core::winview::open_file_dialog(None) } else { None });
-    #[cfg(not(windows))]
+    #[cfg(any(windows, target_os = "linux"))]
+    let file = o.file.clone().or_else(|| if o.window && o.png.is_none() && o.steps.is_none() { gui::pick_file() } else { None });
+    #[cfg(not(any(windows, target_os = "linux")))]
     let file = o.file.clone();
     let Some(file) = file else {
         if o.window && o.png.is_none() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
-                memrbcv_core::winview::run_window(None, o.field, o.shape.saturating_sub(1), o.theta, o.phi, None, o.plot);
+                gui::run_window(None, o.field, o.shape.saturating_sub(1), o.theta, o.phi, None, o.plot);
                 return 0;
             }
         }
@@ -204,13 +231,76 @@ fn run() -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             log(&format!("error: {}: {e}", file.display()));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if o.window && o.png.is_none() {
-                memrbcv_core::winview::message_box("MemRBCV viewer", &format!("{}\n\n{e}", file.display()));
+                gui::message_box("MemRBCV viewer", &format!("{}\n\n{e}", file.display()));
             }
             return 1;
         }
     };
+    if let Some(seq) = &o.steps {
+        let j = o.shape.clamp(1, doc.n_shapes().max(1)) - 1;
+        let Some(mm) = doc.min_model() else {
+            eprintln!("error: no shape to minimise");
+            return 1;
+        };
+        println!("minimising {} on {}", doc.shape_label(j), mm.info);
+        let Some(ses_arc) = doc.session(j) else { return 1 };
+        let mut ses = ses_arc.lock().unwrap();
+        println!("target Area {} Volume {} ({})", ses.target[0], ses.target[1], if ses.target_from_file { "$target" } else { "current values" });
+        if let Some(c) = ses.target_c {
+            println!("third constraint: C = {c} (inner frame {} of a chain with equal C0)", j + 1);
+        }
+        let pr = |r: &memrbcv_core::minimize::TraceRow| println!("{:>4} {:<10} E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:>7.2}s  {}", r.step, r.method, r.e_es, r.gpn, r.cmax, r.seconds, r.info);
+        pr(&ses.trace[0].clone());
+        for c in seq.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+            let quiet = |_: &str| {};
+            let r = match c {
+                "s" => ses.prsd_step(mm, &quiet),
+                "S" => ses.prsd_bb(mm, &quiet),
+                "n" => ses.newton_fd(mm, &quiet),
+                _ => {
+                    eprintln!("unknown step '{c}' (s, S, n)");
+                    continue;
+                }
+            };
+            pr(&r);
+        }
+        doc.set_coef(j, Some(ses.a.clone()));
+        drop(ses);
+        #[cfg(any(windows, target_os = "linux"))]
+        if o.show {
+            gui::run_window(Some(doc.clone()), o.field, j, o.theta, o.phi, Some(file.clone()), o.plot);
+            return 0;
+        }
+        if let Some(f) = &o.save_object {
+            match doc.save_object(f) {
+                Ok(k) => println!("written {} ({k} shape(s) with new coefficients)", f.display()),
+                Err(e) => eprintln!("error: {e}"),
+            }
+        }
+        let ses = ses_arc.lock().unwrap();
+        if let Some(f) = &o.save_rds {
+            let k = ses.a.len() / 3;
+            match memrbcv_core::rser::write_coef_rds(f, &ses.a, k, ses.c0, &format!("MemRBCV viewer: {} of {}, steps {}", doc.shape_label(j), doc.name, seq)) {
+                Ok(_) => println!("written {}", f.display()),
+                Err(e) => eprintln!("error: {}: {e}", f.display()),
+            }
+        }
+        return 0;
+    }
+    if let Some((n, out)) = &o.thumb {
+        return match memrbcv_core::ui::thumbnail_image(&doc, *n as u32) {
+            Some(img) => match std::fs::write(out, memrbcv_core::render::png_bytes_alpha(&img, 0x00FFFFFF)) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("error: {}: {e}", out.display());
+                    1
+                }
+            },
+            None => 1,
+        };
+    }
     if let Some(png) = &o.png {
         print_doc(&doc, &o);
         let j = match o.la {
@@ -238,7 +328,7 @@ fn run() -> i32 {
         print_doc(&doc, &o);
         return 0;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         // header immediately, the (possibly slow) table in the background while the window is open
         println!("{}", doc.info_text());
@@ -258,12 +348,12 @@ fn run() -> i32 {
                 println!("(E in aJ; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
             }
         });
-        memrbcv_core::winview::run_window(Some(doc), o.field, o.shape.saturating_sub(1), o.theta, o.phi, Some(file), o.plot);
+        gui::run_window(Some(doc), o.field, o.shape.saturating_sub(1), o.theta, o.phi, Some(file), o.plot);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         print_doc(&doc, &o);
-        eprintln!("(the 3D window is available on Windows only; use --png here)");
+        eprintln!("(no 3D window on this platform; use --png)");
     }
     0
 }

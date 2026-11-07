@@ -241,10 +241,12 @@ pub fn fmt_g(x: f64) -> String {
 pub struct Unserializer<'a> {
     d: &'a [u8],
     p: usize,
-    xdr: bool,
+    pub xdr: bool,
     refs: Vec<RObj>,
     n_env: usize,
     depth: usize,
+    /// byte offset (in the stream) of the data of every double vector read, keyed by its node address
+    pub reals: std::collections::HashMap<usize, usize>,
     pub version: i32,
     pub writer_version: String,
     pub encoding: String,
@@ -266,7 +268,7 @@ impl<'a> Unserializer<'a> {
             b"A\n" => return Err("ASCII serialization (ascii = TRUE) is not supported".into()),
             _ => return Err("not an R serialization stream".into()),
         };
-        let mut u = Unserializer { d, p: 2, xdr, refs: Vec::new(), n_env: 0, depth: 0, version: 0, writer_version: String::new(), encoding: String::new() };
+        let mut u = Unserializer { d, p: 2, xdr, refs: Vec::new(), n_env: 0, depth: 0, reals: std::collections::HashMap::new(), version: 0, writer_version: String::new(), encoding: String::new() };
         u.version = u.int()?;
         let wv = u.int()?;
         let _minv = u.int()?;
@@ -413,6 +415,7 @@ impl<'a> Unserializer<'a> {
             2 | 6 | 3 | 5 | 17 => return self.pairlist(flags, depth),
             _ => {}
         }
+        let mut real_off: Option<usize> = None;
         let mut node = match ty {
             22 => {
                 let o = RNode::new(RVal::Other("externalptr"));
@@ -443,6 +446,7 @@ impl<'a> Unserializer<'a> {
             }
             14 => {
                 let n = self.length()?;
+                real_off = Some(self.p);
                 RNode { val: RVal::Real(self.dbls(n)?), attr: vec![] }
             }
             15 => {
@@ -492,7 +496,11 @@ impl<'a> Unserializer<'a> {
             node.attr = pairlist_to_attr(&a);
         }
         let _ = hastag;
-        Ok(Rc::new(node))
+        let rc = Rc::new(node);
+        if let Some(o) = real_off {
+            self.reals.insert(Rc::as_ptr(&rc) as usize, o);
+        }
+        Ok(rc)
     }
 
     /// pairlist-like cells, read iteratively along the CDR chain
@@ -651,10 +659,93 @@ fn fmt_r_num(d: f64) -> String {
 #[derive(Debug, Clone)]
 pub struct Loaded {
     pub obj: RObj,
+    /// the decompressed R serialization stream and its container, to write the object back with changed
+    /// coefficients (None for qdata)
+    pub source: Option<Source>,
     /// for save() files: object name; others in the file
     pub obj_name: Option<String>,
     pub other_names: Vec<String>,
     pub format: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Container {
+    /// qs2: original 24 byte header
+    Qs2([u8; 24]),
+    /// saveRDS with compression gzip / bzip2 / xz / zstd / none
+    Rds(&'static str),
+    /// save(): compression; the stream starts after the 5 byte RDX2/RDX3 magic
+    RData(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub struct Source {
+    /// decompressed payload (for RData including the RDX magic)
+    pub payload: Vec<u8>,
+    pub xdr: bool,
+    pub container: Container,
+    /// node address -> byte offset of its double data in `payload` (valid while the parsed object lives)
+    pub reals: std::collections::HashMap<usize, usize>,
+}
+
+impl Source {
+    /// overwrite doubles in the payload: `elem` = index into the double vector whose data start at `off`
+    pub fn put_f64(payload: &mut [u8], off: usize, elem: usize, v: f64, xdr: bool) {
+        let p = off + 8 * elem;
+        let b = if xdr { v.to_be_bytes() } else { v.to_le_bytes() };
+        payload[p..p + 8].copy_from_slice(&b);
+    }
+
+    /// file bytes of the (patched) payload in the original container; bzip2 is written as gzip (R detects it)
+    pub fn encode(&self, payload: &[u8]) -> Res<Vec<u8>> {
+        use std::io::Write;
+        let compress = |comp: &str, data: &[u8]| -> Res<Vec<u8>> {
+            Ok(match comp {
+                "xz" => {
+                    let mut out = Vec::new();
+                    lzma_rs::xz_compress(&mut std::io::BufReader::new(data), &mut out).map_err(|e| e.to_string())?;
+                    out
+                }
+                "zstd" => ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest),
+                "none" => data.to_vec(),
+                _ => {
+                    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+                    z.write_all(data).map_err(|e| e.to_string())?;
+                    z.finish().map_err(|e| e.to_string())?
+                }
+            })
+        };
+        match &self.container {
+            Container::Rds(c) | Container::RData(c) => compress(c, payload),
+            Container::Qs2(h) => Ok(Self::qs2_bytes(payload, Some(h))),
+        }
+    }
+
+    /// qs2 file (as qs2::qs_save, format version 1, zstd blocks of at most 1 MiB, no byte shuffle, no checksum) of an
+    /// R serialization stream; `header`: header of the original qs2 file to keep its version bytes
+    pub fn qs2_bytes(payload: &[u8], header: Option<&[u8; 24]>) -> Vec<u8> {
+        let mut hdr = match header {
+            Some(h) => *h,
+            None => {
+                let mut h = [0u8; 24];
+                h[..8].copy_from_slice(&[0x0B, 0x0E, 0x0A, 0xC1, 1, 1, 2, 0]);
+                h
+            }
+        };
+        {
+            {
+                hdr[7] = 0; // no byte shuffle
+                hdr[16..24].fill(0); // no stored checksum (qs_read validates only when asked to)
+                let mut out = hdr.to_vec();
+                for chunk in payload.chunks(1 << 20) {
+                    let z = ruzstd::encoding::compress_to_vec(chunk, ruzstd::encoding::CompressionLevel::Fastest);
+                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&z);
+                }
+                out
+            }
+        }
+    }
 }
 
 fn decompress(d: &[u8]) -> Res<(Vec<u8>, &'static str)> {
@@ -676,7 +767,7 @@ fn decompress(d: &[u8]) -> Res<(Vec<u8>, &'static str)> {
     }
     if d.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
         let mut out = Vec::new();
-        let mut dec = ruzstd::StreamingDecoder::new(d).map_err(|e| format!("zstd: {e}"))?;
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(d).map_err(|e| format!("zstd: {e}"))?;
         dec.read_to_end(&mut out).map_err(|e| format!("zstd: {e}"))?;
         return Ok((out, "zstd"));
     }
@@ -721,7 +812,7 @@ pub fn qs2_payload(d: &[u8]) -> Res<Vec<u8>> {
 fn zstd_block(z: &[u8]) -> Res<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    let mut dec = ruzstd::StreamingDecoder::new(z).map_err(|e| format!("qs2 zstd: {e}"))?;
+    let mut dec = ruzstd::decoding::StreamingDecoder::new(z).map_err(|e| format!("qs2 zstd: {e}"))?;
     dec.read_to_end(&mut out).map_err(|e| format!("qs2 zstd: {e}"))?;
     Ok(out)
 }
@@ -749,7 +840,13 @@ pub fn load_bytes(d: &[u8]) -> Res<Loaded> {
                 let s = qs2_payload(d)?;
                 let mut u = Unserializer::new(&s)?;
                 let obj = u.read()?;
-                return Ok(Loaded { obj, obj_name: None, other_names: vec![], format: format!("qs2 v{} (zstd{}), R serialization v{} by R {}", d[4], if d[7] != 0 { ", shuffle" } else { "" }, u.version, u.writer_version) });
+                let mut hdr = [0u8; 24];
+                hdr.copy_from_slice(&d[..24]);
+                let reals = std::mem::take(&mut u.reals);
+                let xdr = u.xdr;
+                let fmt = format!("qs2 v{} (zstd{}), R serialization v{} by R {}", d[4], if d[7] != 0 { ", shuffle" } else { "" }, u.version, u.writer_version);
+                drop(u);
+                return Ok(Loaded { obj, source: Some(Source { payload: s, xdr, container: Container::Qs2(hdr), reals }), obj_name: None, other_names: vec![], format: fmt });
             }
             0xCD => return crate::qdata::load_qdata(d),
             0x0C => return Err("legacy 'qs' format (qs::qsave) is not supported; re-save with qs2::qs_save or saveRDS".into()),
@@ -772,12 +869,71 @@ pub fn load_bytes(d: &[u8]) -> Res<Loaded> {
             .or_else(|| objs.iter().position(|x| x.is_numeric() || x.is_list()))
             .ok_or("RData: no shape object in the file")?;
         let others = names.iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, n)| n.clone()).collect();
-        return Ok(Loaded { obj: objs[idx].clone(), obj_name: Some(names[idx].clone()), other_names: others, format: fmt });
+        let reals = u.reals.iter().map(|(k, v)| (*k, v + 5)).collect();
+        let xdr = u.xdr;
+        let src = Source { payload: raw.clone(), xdr, container: Container::RData(comp), reals };
+        return Ok(Loaded { obj: objs[idx].clone(), source: Some(src), obj_name: Some(names[idx].clone()), other_names: others, format: fmt });
     }
     if raw.starts_with(b"RDA") {
         return Err("ASCII RData files are not supported".into());
     }
     let mut u = Unserializer::new(&raw)?;
     let obj = u.read()?;
-    Ok(Loaded { obj, obj_name: None, other_names: vec![], format: format!("RDS ({}), R serialization v{} by R {}", comp, u.version, u.writer_version) })
+    let fmt = format!("RDS ({}), R serialization v{} by R {}", comp, u.version, u.writer_version);
+    let reals = std::mem::take(&mut u.reals);
+    let xdr = u.xdr;
+    drop(u);
+    Ok(Loaded { obj, source: Some(Source { payload: raw, xdr, container: Container::Rds(comp), reals }), obj_name: None, other_names: vec![], format: fmt })
+}
+
+// ------------------------------------------------------------------------------------------------
+// writing
+
+/// Write coefficients as an .rds file readable by R (readRDS) and by the viewer: a double matrix [nrow, 3]
+/// (column-major) with attributes C0 and comment; XDR, serialization version 2, gzip.
+pub fn write_coef_rds(path: &std::path::Path, data: &[f64], nrow: usize, c0: f64, comment: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut b: Vec<u8> = Vec::new();
+    let int = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_be_bytes());
+    b.extend_from_slice(b"X\n");
+    int(&mut b, 2);
+    int(&mut b, 0x0004_0601); // written "as" R 4.6.1
+    int(&mut b, 0x0002_0300);
+    let sym = |b: &mut Vec<u8>, s: &str| {
+        int(b, 1); // SYMSXP
+        int(b, 9 | (1 << 15)); // CHARSXP, ASCII
+        int(b, s.len() as i32);
+        b.extend_from_slice(s.as_bytes());
+    };
+    // REALSXP with attributes
+    int(&mut b, 14 | (1 << 9));
+    int(&mut b, data.len() as i32);
+    for v in data {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    // attribute pairlist: dim, C0, comment
+    int(&mut b, 2 | (1 << 10));
+    sym(&mut b, "dim");
+    int(&mut b, 13);
+    int(&mut b, 2);
+    int(&mut b, nrow as i32);
+    int(&mut b, (data.len() / nrow.max(1)) as i32);
+    int(&mut b, 2 | (1 << 10));
+    sym(&mut b, "C0");
+    int(&mut b, 14);
+    int(&mut b, 1);
+    b.extend_from_slice(&c0.to_be_bytes());
+    int(&mut b, 2 | (1 << 10));
+    sym(&mut b, "comment");
+    int(&mut b, 16);
+    int(&mut b, 1);
+    int(&mut b, 9 | (1 << 15));
+    int(&mut b, comment.len() as i32);
+    b.extend_from_slice(comment.as_bytes());
+    int(&mut b, 254); // end of pairlist
+    let f = std::fs::File::create(path)?;
+    let mut z = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+    z.write_all(&b)?;
+    z.finish()?;
+    Ok(())
 }

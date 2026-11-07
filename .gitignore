@@ -9,3 +9,4 @@ target/
 .vscode/
 Thumbs.db
 desktop.ini
+bin/*.new.exe

@@ -1,2 +1,13 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# shell scripts must keep LF (also when checked out on Windows), Windows scripts CRLF
+*.sh text eol=lf
+linux/*.xml text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.ttf binary
+*.png binary
+*.ico binary
+*.res binary
+*.o binary

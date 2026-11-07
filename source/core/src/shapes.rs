@@ -58,6 +58,20 @@ pub struct Phi {
     pub n: usize,
 }
 
+/// the numeric node that holds the coefficients of x (following $phi / $A as [as_phi] does)
+pub fn phi_node(x: &RObj) -> Option<RObj> {
+    if x.is_list() {
+        if let Some(p) = x.get("phi") {
+            return phi_node(&p);
+        }
+        if let Some(a) = x.get("A") {
+            return phi_node(&a);
+        }
+        return None;
+    }
+    x.num().map(|_| x.clone())
+}
+
 pub fn as_phi(x: &RObj) -> Res<Phi> {
     if x.inherits(&["torch_tensor"]) {
         return Err("torch tensors cannot be read without R (convert with as.array() before saving)".into());
@@ -127,6 +141,51 @@ pub struct ShapeSet {
     /// grid stored in the object with its triangulation ($grid of MemChain: U, V, faces), used for the
     /// spicule count as in MemRBC.CUDA Chain_spicules()
     pub sp_grid: Option<StoredGrid>,
+    /// constraint targets (Area, Volume) per shape from $target (MemChain); None: keep the current values
+    pub targets: Vec<Option<[f64; 2]>>,
+    /// grid, weights, SEN reference and Sobolev weights stored in the object (MemChain), for the minimisation
+    pub min_data: Option<MinData>,
+    /// per shape: (node address of the double vector in the parsed object, index of its first element); resolved to
+    /// byte offsets in the file payload by Doc
+    pub src_nodes: Vec<Option<(usize, usize)>>,
+    /// coefficient rows per coordinate in the file (with the l = 0 row if present)
+    pub k_orig: usize,
+    pub l0: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MinData {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    pub w: Vec<f64>,
+    /// gi11, gi12, gi22, dA of the SEN reference per grid point (None: computed from ARef)
+    pub refs: Option<[Vec<f64>; 4]>,
+    /// Sobolev weights per coefficient row (None: power 1)
+    pub wf: Option<Vec<f64>>,
+    pub kind: String,
+}
+
+fn min_data(obj: &RObj, k: usize) -> Option<MinData> {
+    if !obj.inherits(&["MemChain"]) {
+        return None;
+    }
+    let g = obj.get_exact("grid")?;
+    let u = g.get_exact("U")?.num()?;
+    let v = g.get_exact("V")?.num()?;
+    // MemRBC.CUDA integrates on WGrid with wp = 4 pi / n / sin(U) (.ch_integ), on RGrid with wx x wy = w
+    let kind0 = g.get_exact("type").map(|x| x.strings().join("")).unwrap_or_default();
+    let w = if kind0 == "WGrid" { g.get_exact("wp").or_else(|| g.get_exact("w")) } else { g.get_exact("w") }?.num()?;
+    let n = u.len();
+    if v.len() != n || w.len() != n || n == 0 {
+        return None;
+    }
+    let refs = obj.get_exact("ref").and_then(|r| {
+        let f = |nm: &str| r.get_exact(nm).and_then(|x| x.num()).filter(|x| x.len() == n);
+        Some([f("gi11")?, f("gi12")?, f("gi22")?, f("dA")?])
+    });
+    let wf = obj.path(&["basis", "wf"]).and_then(|x| x.num()).filter(|x| x.len() == k && x.iter().all(|v| v.is_finite() && *v > 0.0));
+    let kind = g.get_exact("type").map(|x| x.strings().join("")).unwrap_or_else(|| "grid".into());
+    Some(MinData { u, v, w, refs, wf, kind })
 }
 
 #[derive(Clone, Debug)]
@@ -201,9 +260,11 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     let mut assumed = Vec::new();
     let phi: Phi;
     let lp: LInfo;
+    let main_node: Option<RObj>;
 
     if obj.inherits(&["MemChain"]) {
         let ph = obj.get("phi").ok_or("MemChain without $phi")?;
+        main_node = Some(ph.clone());
         let v = ph.num().ok_or("MemChain $phi is not numeric")?;
         let k = int_opt(obj.path(&["basis", "Ai"])).ok_or("MemChain without $basis$Ai")?;
         let l = int_opt(obj.path(&["basis", "L"])).ok_or("MemChain without $basis$L")?;
@@ -230,6 +291,10 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
             .collect();
     } else if obj.inherits(&["MemRBC"]) {
         let st = obj.path(&["StringTrans", "phi"]);
+        main_node = match &st {
+            Some(sp) => phi_node(sp),
+            None => obj.get("A").and_then(|a| phi_node(&a)),
+        };
         let pp = if let Some(sp) = st {
             let p = as_phi(&sp)?;
             info.notes.push(format!("0.7.0 string: {} images from $StringTrans$phi", p.n));
@@ -276,11 +341,13 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     } else if obj.inherits(&["MemRBC_Ens"]) {
         let a = obj.get("Aens_save").ok_or("MemRBC_Ens without saved coefficients ($Aens_save)")?;
         phi = as_phi(&a)?;
+        main_node = phi_node(&a);
         lp = infer_l(phi.k, None, None)?;
         c0 = num_opt(obj.get("C0"));
         info.notes.push(format!("ensemble: {} members", phi.n));
     } else {
         phi = as_phi(obj)?;
+        main_node = phi_node(obj);
         lp = infer_l(phi.k, None, None)?;
         info.notes.push("plain coefficients (no parameters in the file)".into());
     }
@@ -336,6 +403,8 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
 
     // coefficient snapshots in $LA (list of [K, 3] matrices, e.g. from MMC / MALA runs); NULL / other entries skipped
     let mut la_index = Vec::new();
+    // where each shape's coefficients sit in the file (node address, first element), for writing back
+    let mut src_nodes: Vec<Option<(usize, usize)>> = (0..n).map(|j| main_node.as_ref().map(|m| (std::rc::Rc::as_ptr(m) as usize, j * 3 * k_orig))).collect();
     if let Some(la) = obj.get_exact("LA") {
         for (i, e) in la.elements().iter().enumerate() {
             let Some(v) = e.num() else { continue };
@@ -348,6 +417,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
             }
             c0.push(e.attr("C0").and_then(|c| c.num1()).filter(|x| x.is_finite()).unwrap_or(c0[0]));
             la_index.push(i + 1);
+            src_nodes.push(Some((std::rc::Rc::as_ptr(e) as usize, 0)));
         }
         let skipped = la.len() - la_index.len();
         info.notes.push(format!("$LA: {} coefficient snapshots{} (Shift+Left/Right)", la_index.len(), if skipped > 0 { format!(", {skipped} empty / other entries skipped") } else { String::new() }));
@@ -384,7 +454,25 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         assumed.push("parameters model_params()".into());
     }
     let sp_grid = stored_grid(obj);
-    Ok(ShapeSet { sp_grid, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    let mut targets: Vec<Option<[f64; 2]>> = vec![None; n + n_la];
+    if obj.inherits(&["MemChain"]) {
+        if let Some(t) = obj.get_exact("target") {
+            if let (Some(tv), Some(d)) = (t.num(), t.dim()) {
+                if d.len() == 2 && d[1] == n && d[0] >= 2 {
+                    // row names Area / Volume if present, else rows 1, 2
+                    let rn: Vec<String> = t.attr("dimnames").map(|dn| dn.elements().first().map(|r| r.strings()).unwrap_or_default()).unwrap_or_default();
+                    let ia = rn.iter().position(|x| x == "Area").unwrap_or(0);
+                    let iv = rn.iter().position(|x| x == "Volume").unwrap_or(1);
+                    for j in 0..n {
+                        targets[j] = Some([tv[j * d[0] + ia], tv[j * d[0] + iv]]);
+                    }
+                }
+            }
+        }
+    }
+    let min_data = min_data(obj, k);
+    let l0 = lp.l0;
+    Ok(ShapeSet { src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

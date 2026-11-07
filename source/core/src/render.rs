@@ -357,13 +357,26 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 pub fn png_bytes(img: &Image) -> Vec<u8> {
+    png_encode(img, None)
+}
+
+/// PNG with alpha: pixels equal to `transparent` become fully transparent (thumbnails)
+pub fn png_bytes_alpha(img: &Image, transparent: u32) -> Vec<u8> {
+    png_encode(img, Some(transparent))
+}
+
+fn png_encode(img: &Image, transparent: Option<u32>) -> Vec<u8> {
     use std::io::Write;
-    let mut raw = Vec::with_capacity((img.w * 3 + 1) * img.h);
+    let bpp = if transparent.is_some() { 4 } else { 3 };
+    let mut raw = Vec::with_capacity((img.w * bpp + 1) * img.h);
     for y in 0..img.h {
         raw.push(0u8);
         for x in 0..img.w {
             let p = img.px[y * img.w + x];
             raw.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            if let Some(t) = transparent {
+                raw.push(if p == t { 0 } else { 255 });
+            }
         }
     }
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -380,7 +393,7 @@ pub fn png_bytes(img: &Image) -> Vec<u8> {
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&(img.w as u32).to_be_bytes());
     ihdr.extend_from_slice(&(img.h as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    ihdr.extend_from_slice(&[8, if bpp == 4 { 6 } else { 2 }, 0, 0, 0]);
     chunk(b"IHDR", &ihdr);
     chunk(b"IDAT", &idat);
     chunk(b"IEND", &[]);

@@ -303,7 +303,7 @@ pub fn load_qdata(d: &[u8]) -> Res<Loaded> {
             Ok(o) if q.p == s.len() => {
                 let o = if mode == Mode::Deferred { fill(&o, &mut q.filled) } else { o };
                 let name = match mode { Mode::Deferred => "deferred", Mode::InlineDataFirst => "inline", Mode::InlineAttrFirst => "inline/attr-first" };
-                return Ok(Loaded { obj: o, obj_name: None, other_names: vec![], format: format!("qdata v{} (zstd{}, {} layout)", d[4], if d[7] != 0 { ", shuffle" } else { "" }, name) });
+                return Ok(Loaded { obj: o, source: None, obj_name: None, other_names: vec![], format: format!("qdata v{} (zstd{}, {} layout)", d[4], if d[7] != 0 { ", shuffle" } else { "" }, name) });
             }
             Ok(_) => last = format!("qdata: {} trailing bytes", s.len() - q.p),
             Err(e) => last = e,

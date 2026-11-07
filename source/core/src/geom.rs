@@ -440,6 +440,16 @@ impl Model {
         Model { basis, grid, par, aref, refs }
     }
 
+    /// as [Model::new] with a SEN reference given per grid point (gi11, gi12 = -2F/D, gi22, dA), e.g. stored in a
+    /// MemRBC.CUDA chain
+    pub fn with_refs(basis: Basis, grid: Grid, par: Params, aref: [[f64; 3]; 3], refs: &[Vec<f64>; 4]) -> Model {
+        let mut m = Model::new(basis, grid, par, aref);
+        for (k, r) in m.refs.iter_mut().enumerate() {
+            *r = RefPt { gi11: refs[0][k], gi12: refs[1][k], gi22: refs[2][k], da: refs[3][k] };
+        }
+        m
+    }
+
     /// energy, fields and (optionally) analytic gradients / gradient norms of one shape
     pub fn evaluate(&self, a: Coef, c0: f64, with_grad: bool) -> ShapeEval {
         let ai = self.basis.ai;
@@ -550,7 +560,9 @@ impl Model {
                                 let z = [0.0; 3];
                                 let coefs: [[[f64; 3]; 6]; 5] = [
                                     [z, cau, cav, z, z, z],
-                                    [nr, z, z, z, z, z],
+                                    // exact derivative of the discrete Volume sum w (X . Xu x Xv) / 3 (the continuum identity
+                                    // dV = int dX . N dA holds only up to the quadrature error; MemRBC.CUDA differentiates the sum)
+                                    [mul(nr, 1.0 / 3.0), mul(cross(xv, x), 1.0 / 3.0), mul(cross(x, xu), 1.0 / 3.0), z, z, z],
                                     [z, ku, kv, kuu, kuv, kvv],
                                     [z, sub(mul(ku, aa), mul(cau, bb)), sub(mul(kv, aa), mul(cav, bb)), mul(kuu, aa), mul(kuv, aa), mul(kvv, aa)],
                                     [z, add(mul(cau, cda), mu_), add(mul(cav, cda), mv_), z, z, z],

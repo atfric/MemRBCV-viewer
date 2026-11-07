@@ -48,6 +48,7 @@ try {
         `$files = if (Test-Path `$p -PathType Container) { Get-ChildItem -Path `$p -Recurse -File } else { Get-Item `$p }
         foreach (`$f in `$files) {
             `$rel = `$f.FullName.Substring(`$src.Length).TrimStart('\')
+            if (`$rel -like 'bin\linux\*') { continue }   # Linux binary not needed on Windows
             `$t = Join-Path `$dst `$rel
             New-Item -ItemType Directory -Force -Path (Split-Path `$t) | Out-Null
             try {
