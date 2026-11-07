@@ -51,6 +51,8 @@ pub enum Notify {
     Grad(usize),
     Prefetch(usize),
     Status,
+    /// one step of a repeated minimisation finished (coefficients updated)
+    MinStep(usize),
     MinDone(usize),
 }
 
@@ -61,6 +63,7 @@ impl Notify {
             Notify::Prefetch(j) => (2, j),
             Notify::Status => (3, 0),
             Notify::MinDone(j) => (4, j),
+            Notify::MinStep(j) => (5, j),
         }
     }
     pub fn decode(k: usize, j: usize) -> Notify {
@@ -68,6 +71,7 @@ impl Notify {
             1 => Notify::Grad(j),
             2 => Notify::Prefetch(j),
             4 => Notify::MinDone(j),
+            5 => Notify::MinStep(j),
             _ => Notify::Status,
         }
     }
@@ -163,6 +167,10 @@ pub struct View {
     pub show_tips: bool,
     min_status: Arc<Mutex<Option<String>>>,
     min_busy: bool,
+    /// repeat count typed as digits before s / S / n (e.g. "9S": 9 x PRSD_BB)
+    repeat: Option<u32>,
+    /// stop a repeated minimisation after the current step (Esc)
+    min_cancel: Arc<AtomicBool>,
     trace_cache: Option<(usize, Vec<crate::minimize::TraceRow>)>,
     message: Option<String>,
     px_per_unit: f64,
@@ -227,6 +235,8 @@ impl View {
             show_tips: true,
             min_status: Arc::new(Mutex::new(None)),
             min_busy: false,
+            repeat: None,
+            min_cancel: Arc::new(AtomicBool::new(false)),
             trace_cache: None,
             message: None,
             px_per_unit: 1.0,
@@ -362,6 +372,12 @@ impl View {
     pub fn notify(&mut self, n: Notify) -> Resp {
         match n {
             Notify::Status => Resp::redraw(),
+            Notify::MinStep(j) => {
+                if j == self.shape {
+                    self.refresh_trace();
+                }
+                Resp::redraw()
+            }
             Notify::MinDone(_) => {
                 self.min_busy = false;
                 *self.min_status.lock().unwrap() = None;
@@ -428,7 +444,7 @@ impl View {
 
     /// one minimisation step on the current shape in the background:
     /// 's' PRSD step, 'S' PRSD_BB (10 steps), 'n' Newton (finite-difference Hessian), 'N' Newton (exact Hessian)
-    fn run_min(&mut self, kind: char) -> Resp {
+    fn run_min(&mut self, kind: char, count: u32) -> Resp {
         let Some(doc) = self.doc.clone() else { return Resp::none() };
         if self.min_busy {
             self.message = Some("a minimisation step is still running".into());
@@ -442,14 +458,18 @@ impl View {
             return Resp::none();
         }
         let j = self.shape;
+        let count = count.max(1);
         self.min_busy = true;
         self.message = None;
-        *self.min_status.lock().unwrap() = Some(match kind {
-            's' => "PRSD step ...".to_string(),
-            'S' => "PRSD_BB 10 steps ...".to_string(),
-            _ => "Newton (FD) ...".to_string(),
-        });
+        self.min_cancel.store(false, Ordering::Relaxed);
+        let name = match kind {
+            's' => "PRSD step",
+            'S' => "PRSD_BB 10 steps",
+            _ => "Newton (FD)",
+        };
+        *self.min_status.lock().unwrap() = Some(if count > 1 { format!("{name} 1 / {count} ...") } else { format!("{name} ...") });
         let status = self.min_status.clone();
+        let cancel = self.min_cancel.clone();
         let nf = self.notifier.clone();
         let guard = BusyGuard::new();
         std::thread::spawn(move || {
@@ -457,20 +477,36 @@ impl View {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mm = doc.min_model()?;
                 let ses = doc.session(j)?;
-                let mut ses = ses.lock().unwrap();
-                let progress = |t: &str| {
-                    *status.lock().unwrap() = Some(t.to_string());
-                    if let Some(f) = &nf {
-                        f(Notify::Status);
+                for k in 1..=count {
+                    if k > 1 && cancel.load(Ordering::Relaxed) {
+                        println!("{}: stopped after {} of {count} steps", doc.shape_label(j), k - 1);
+                        break;
                     }
-                };
-                let row = match kind {
-                    's' => ses.prsd_step(mm, &progress),
-                    'S' => ses.prsd_bb(mm, &progress),
-                    _ => ses.newton_fd(mm, &progress),
-                };
-                doc.set_coef(j, Some(ses.a.clone()));
-                println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
+                    let tag = if count > 1 { format!(" [{k} / {count}]") } else { String::new() };
+                    let progress = |t: &str| {
+                        *status.lock().unwrap() = Some(format!("{t}{tag}"));
+                        if let Some(f) = &nf {
+                            f(Notify::Status);
+                        }
+                    };
+                    // the session is locked per step only, so the window can show the trace in between
+                    let row = {
+                        let mut g = ses.lock().unwrap();
+                        let row = match kind {
+                            's' => g.prsd_step(mm, &progress),
+                            'S' => g.prsd_bb(mm, &progress),
+                            _ => g.newton_fd(mm, &progress),
+                        };
+                        doc.set_coef(j, Some(g.a.clone()));
+                        row
+                    };
+                    println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}{tag}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
+                    if k < count {
+                        if let Some(f) = &nf {
+                            f(Notify::MinStep(j));
+                        }
+                    }
+                }
                 Some(())
             }));
             if r.is_err() {
@@ -635,6 +671,32 @@ impl View {
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> Resp {
+        // repeat count: digits typed before s / S / n
+        if let Key::Char(c) = k {
+            if let Some(d) = c.to_digit(10).filter(|_| !m.ctrl) {
+                let r = (self.repeat.unwrap_or(0) * 10 + d).min(9999);
+                self.repeat = if r == 0 { None } else { Some(r) };
+                return Resp::redraw();
+            }
+        }
+        if let Key::Escape = k {
+            if self.min_busy {
+                self.min_cancel.store(true, Ordering::Relaxed);
+                self.message = Some("stopping after the current step ...".into());
+                return Resp::redraw();
+            }
+            if self.repeat.take().is_some() {
+                return Resp::redraw();
+            }
+        }
+        let rep = self.repeat.take();
+        let count = rep.unwrap_or(1);
+        let had_rep = rep.is_some();
+        let r = self.key_inner(k, m, count);
+        if had_rep { Resp { redraw: true, ..r } } else { r }
+    }
+
+    fn key_inner(&mut self, k: Key, m: Mods, count: u32) -> Resp {
         match k {
             Key::Left if m.shift => self.step_la(-1),
             Key::Right if m.shift => self.step_la(1),
@@ -681,8 +743,8 @@ impl View {
                 'E' if m.ctrl => self.export_coef(),
                 'S' if m.ctrl => self.save_png(),
                 'V' => self.save_object(),
-                'S' => self.run_min(if m.shift { 'S' } else { 's' }),
-                'N' => self.run_min(if m.shift { 'N' } else { 'n' }),
+                'S' => self.run_min(if m.shift { 'S' } else { 's' }, count),
+                'N' => self.run_min(if m.shift { 'N' } else { 'n' }, count),
                 'X' => {
                     self.section = if self.section.is_some() { None } else { Some(0.0) };
                     Resp::redraw()
@@ -836,7 +898,10 @@ impl View {
                                 }
                             }
                             if let Some(t) = self.min_status.lock().unwrap().clone() {
-                                lines.push(format!("running: {t}"));
+                                lines.push(format!("running: {t}   (Esc: stop)"));
+                            }
+                            if let Some(r) = self.repeat {
+                                lines.push(format!("repeat {r} \u{d7}  \u{2013} press s, S or n (Esc: clear)"));
                             }
                             if let Some(m) = &self.message {
                                 lines.push(m.clone());
@@ -889,9 +954,9 @@ impl View {
         if rendered.is_some() && hi > 200 && self.show_info {
             let chain = n > 1;
             let long = if chain {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             } else {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             };
             let short = if chain {
                 "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} I info"

@@ -106,6 +106,7 @@ These work in the preview pane and in the window:
 | S | minimisation: PRSD_BB, 10 Barzilai-Borwein steps |
 | n | minimisation: one Newton iteration (trust-region SQP, finite-difference Hessian) |
 | N | Newton with exact Hessian (next version) |
+| digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
 | Ctrl+Z | undo the last minimisation step |
 | Ctrl+E | save the current coefficients as `.rds` next to the file |
 | V | save the whole object with the minimised coefficients as `<file>-viewer.qs2` |

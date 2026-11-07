@@ -4,7 +4,7 @@
 
 use crate::ui::{Button, Key, Mods, Notify, Resp, View};
 use crate::{Doc, Field};
-use minifb::{Key as K, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{InputCallback, Key as K, MouseButton, MouseMode, Window, WindowOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -27,6 +27,17 @@ fn copy_to_clipboard(text: &str) -> bool {
         }
     }
     false
+}
+
+/// every key press / release in order (a quick tap between two frames is not lost, as it would be with
+/// sampling the key state per frame)
+struct KeyQueue(Arc<Mutex<Vec<(K, bool)>>>);
+
+impl InputCallback for KeyQueue {
+    fn add_char(&mut self, _uni_char: u32) {}
+    fn set_key_state(&mut self, key: K, state: bool) {
+        self.0.lock().unwrap().push((key, state));
+    }
 }
 
 /// file dialog with zenity or kdialog (None if cancelled or no tool installed)
@@ -63,6 +74,16 @@ fn map_key(k: K) -> Option<Key> {
         K::Equal | K::NumPadPlus => Key::Plus,
         K::Minus | K::NumPadMinus => Key::Minus,
         K::Escape => Key::Escape,
+        K::Key0 | K::NumPad0 => Key::Char('0'),
+        K::Key1 | K::NumPad1 => Key::Char('1'),
+        K::Key2 | K::NumPad2 => Key::Char('2'),
+        K::Key3 | K::NumPad3 => Key::Char('3'),
+        K::Key4 | K::NumPad4 => Key::Char('4'),
+        K::Key5 | K::NumPad5 => Key::Char('5'),
+        K::Key6 | K::NumPad6 => Key::Char('6'),
+        K::Key7 | K::NumPad7 => Key::Char('7'),
+        K::Key8 | K::NumPad8 => Key::Char('8'),
+        K::Key9 | K::NumPad9 => Key::Char('9'),
         K::A => Key::Char('A'),
         K::B => Key::Char('B'),
         K::C => Key::Char('C'),
@@ -106,6 +127,9 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
         }
     };
     win.set_target_fps(60);
+    let keyq = Arc::new(Mutex::new(Vec::<(K, bool)>::new()));
+    win.set_input_callback(Box::new(KeyQueue(keyq.clone())));
+    let (mut shift, mut ctrl) = (false, false);
     let (tx, rx) = mpsc::channel::<Notify>();
     let tx = Mutex::new(tx);
     v.start(Arc::new(move |n| {
@@ -161,10 +185,18 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
                 resps.push(v.wheel(dy.signum() as f64));
             }
         }
-        // keys
-        for k in win.get_keys_pressed(KeyRepeat::Yes) {
-            if let Some(key) = map_key(k) {
-                resps.push(v.key(key, m));
+        // keys, in the order pressed (auto-repeat arrives as further presses)
+        let events: Vec<(K, bool)> = std::mem::take(&mut *keyq.lock().unwrap());
+        for (k, down) in events {
+            match k {
+                K::LeftShift | K::RightShift => shift = down,
+                K::LeftCtrl | K::RightCtrl => ctrl = down,
+                _ if down => {
+                    if let Some(key) = map_key(k) {
+                        resps.push(v.key(key, Mods { shift, ctrl }));
+                    }
+                }
+                _ => {}
             }
         }
         // background notifications
