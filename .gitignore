@@ -1,0 +1,11 @@
+# Rust build output (cargo build in source/)
+source/target/
+target/
+
+# editor / OS clutter
+*.swp
+*~
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

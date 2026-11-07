@@ -24,7 +24,7 @@ fn zeroed<T>() -> T {
 const CLASS: PCWSTR = w!("MemRBCV_View3D");
 const WM_APP_GRAD: u32 = WM_APP + 1;
 const WM_APP_PREFETCH: u32 = WM_APP + 2;
-const QUANTITIES: [&str; 5] = ["E/Es", "Wb", "Ws", "C", "v"];
+const QUANTITIES: [&str; 6] = ["E/Es", "Wb", "Ws", "C", "v", "Nsp"];
 const TIMER_PLAY: usize = 1;
 const DEFAULT_PHI: f64 = -60.0;
 
@@ -47,6 +47,8 @@ pub struct ViewState {
     pending: Vec<usize>,
     init_theta: f64,
     init_phi: f64,
+    /// current view rotation (trackball; starts at view_matrix(theta, phi))
+    pub rot: [[f64; 3]; 3],
     /// chain energy plot
     pub show_profile: bool,
     quantity: usize,
@@ -56,6 +58,14 @@ pub struct ViewState {
     scrub: bool,
     prefetch: Option<Arc<std::sync::atomic::AtomicBool>>,
     _busy: BusyGuard,
+    /// cross-section plane: screen depth as a fraction of the shape radius (+1 in front, -1 behind), None = off
+    pub section: Option<f64>,
+    /// last selected main shape (chain member); s.shape >= n shows a $LA snapshot
+    pub main: usize,
+    /// mark the spicule tips
+    pub show_tips: bool,
+    /// pixels per model length unit of the last frame (for dragging the section plane)
+    px_per_unit: f64,
 }
 
 impl Drop for ViewState {
@@ -96,7 +106,10 @@ fn start_prefetch(h: HWND, s: &mut ViewState) {
             }
             let j = (start + k) % n;
             if doc.cached_view(j).is_none() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.view(j)));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    doc.view(j);
+                    doc.spicules(j);
+                }));
                 unsafe {
                     PostMessageW(hv as HWND, WM_APP_PREFETCH, j, 0);
                 }
@@ -169,6 +182,9 @@ fn register_class() {
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = module_instance();
         wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        // icon resource 1 of the executable (memrbcv-view.exe); none in foreign hosts
+        wc.hIcon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as PCWSTR);
+        wc.hIconSm = wc.hIcon;
         wc.lpszClassName = CLASS;
         RegisterClassExW(&wc);
     }
@@ -200,6 +216,7 @@ impl ViewState {
             pending: Vec::new(),
             init_theta: theta,
             init_phi: phi,
+            rot: crate::render::view_matrix(theta, phi),
             show_profile: true,
             quantity: 0,
             profile: None,
@@ -208,6 +225,10 @@ impl ViewState {
             scrub: false,
             prefetch: None,
             _busy: BusyGuard::new(),
+            section: None,
+            main: shape.min(n.saturating_sub(1)),
+            show_tips: true,
+            px_per_unit: 1.0,
         }
     }
     fn n(&self) -> usize {
@@ -216,6 +237,7 @@ impl ViewState {
     fn reset_view(&mut self) {
         self.theta = self.init_theta;
         self.phi = self.init_phi;
+        self.rot = crate::render::view_matrix(self.theta, self.phi);
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
     }
@@ -286,10 +308,12 @@ pub fn open_file_dialog(owner: Option<HWND>) -> Option<PathBuf> {
 }
 
 /// top-level viewer window with message loop (standalone exe)
-pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64, phi: f64, path: Option<PathBuf>) {
+pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64, phi: f64, path: Option<PathBuf>, quantity: usize) {
     register_class();
     let docr = doc.ok_or_else(|| "no file -- press O or drop a file here".to_string());
-    let st = Box::into_raw(Box::new(ViewState::new(docr, field, shape, theta, phi, path, true)));
+    let mut vs = ViewState::new(docr, field, shape, theta, phi, path, true);
+    vs.quantity = quantity.min(QUANTITIES.len() - 1);
+    let st = Box::into_raw(Box::new(vs));
     unsafe {
         let h = CreateWindowExW(
             WS_EX_ACCEPTFILES,
@@ -336,7 +360,8 @@ unsafe fn update_title(h: HWND) {
         return;
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).or_else(|| s.path.as_ref().map(|p| p.display().to_string())).unwrap_or_default();
-    let t = if s.n() > 1 { format!("MemRBCV \u{2013} {name} \u{2013} shape {} / {}", s.shape + 1, s.n()) } else if name.is_empty() { "MemRBCV viewer".to_string() } else { format!("MemRBCV \u{2013} {name}") };
+    let lab = s.doc.as_ref().map(|d| d.shape_label(s.shape)).unwrap_or_default();
+    let t = if s.n() > 1 || s.shape >= s.n() { format!("MemRBCV \u{2013} {name} \u{2013} {lab}") } else if name.is_empty() { "MemRBCV viewer".to_string() } else { format!("MemRBCV \u{2013} {name}") };
     SetWindowTextW(h, wide(&t).as_ptr());
 }
 
@@ -347,7 +372,7 @@ unsafe fn redraw(h: HWND) {
 fn ensure_grad(h: HWND, s: &mut ViewState) {
     let Some(doc) = s.doc.clone() else { return };
     let j = s.shape;
-    if doc.n_shapes() == 0 || doc.cached_grad(j).is_some() || s.pending.contains(&j) {
+    if doc.n_shapes() == 0 || (doc.cached_grad(j).is_some() && doc.cached_spicules(j).is_some()) || s.pending.contains(&j) {
         return;
     }
     s.pending.push(j);
@@ -355,6 +380,10 @@ fn ensure_grad(h: HWND, s: &mut ViewState) {
     let guard = BusyGuard::new();
     std::thread::spawn(move || {
         let _guard = guard;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.spicules(j)));
+        unsafe {
+            PostMessageW(hv as HWND, WM_APP_PREFETCH, j, 0);
+        }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.grad(j)));
         unsafe {
             PostMessageW(hv as HWND, WM_APP_GRAD, j, 0);
@@ -378,6 +407,21 @@ unsafe fn set_shape(h: HWND, s: &mut ViewState, j: isize) {
         return;
     }
     s.shape = j.rem_euclid(n) as usize;
+    s.main = s.shape;
+    update_title(h);
+    redraw(h);
+}
+
+/// step through the $LA coefficient snapshots (shown after the main shapes)
+unsafe fn step_la(h: HWND, s: &mut ViewState, d: isize) {
+    let Some(doc) = s.doc.clone() else { return };
+    let (n, m) = (doc.n_shapes() as isize, doc.n_la() as isize);
+    if m == 0 {
+        return;
+    }
+    let cur = s.shape as isize - n;
+    let k = if cur >= 0 { (cur + d).rem_euclid(m) } else if d > 0 { 0 } else { m - 1 };
+    s.shape = (n + k) as usize;
     update_title(h);
     redraw(h);
 }
@@ -515,12 +559,23 @@ extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 if let Some((x0, y0, pan)) = s.drag {
                     let (x, y) = xy(lp);
                     let (dx, dy) = ((x - x0) as f64, (y - y0) as f64);
+                    if wp & 0x11 == 0x11 { // MK_LBUTTON | MK_MBUTTON
+                        // left + middle button: shift the cross-section plane in screen depth
+                        // (drag up = deeper into the screen); starts in front of the shape
+                        let r = (s.radius as f64).max(1e-9);
+                        let f = s.section.unwrap_or(1.05) + dy / (s.px_per_unit * r).max(1e-9);
+                        s.section = Some(f.clamp(-1.1, 1.1));
+                        s.drag = Some((x, y, pan));
+                        redraw(h);
+                        return 0;
+                    }
                     if pan {
                         s.pan.0 += dx;
                         s.pan.1 += dy;
                     } else {
-                        s.theta -= dx * 0.5;
-                        s.phi = (s.phi - dy * 0.5).clamp(-180.0, 0.0);
+                        // trackball: horizontal drag about the screen y axis, vertical drag about the screen x axis
+                        s.rot = crate::render::rotate_screen(&s.rot, 1, dx * 0.5);
+                        s.rot = crate::render::rotate_screen(&s.rot, 0, dy * 0.5);
                     }
                     s.drag = Some((x, y, pan));
                     redraw(h);
@@ -536,17 +591,20 @@ extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             WM_KEYDOWN => {
                 let k = wp as u16;
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
                 match k {
-                    VK_LEFT | VK_PRIOR => set_shape(h, s, s.shape as isize - 1),
-                    VK_RIGHT | VK_NEXT => set_shape(h, s, s.shape as isize + 1),
+                    VK_LEFT if shift => step_la(h, s, -1),
+                    VK_RIGHT if shift => step_la(h, s, 1),
+                    VK_LEFT | VK_PRIOR => set_shape(h, s, s.main as isize - if s.shape >= s.n() { 0 } else { 1 }),
+                    VK_RIGHT | VK_NEXT => set_shape(h, s, s.main as isize + if s.shape >= s.n() { 0 } else { 1 }),
                     VK_HOME => set_shape(h, s, 0),
                     VK_END => set_shape(h, s, s.n() as isize - 1),
                     VK_UP => {
-                        s.phi = (s.phi + 5.0).clamp(-180.0, 0.0);
+                        s.rot = crate::render::rotate_screen(&s.rot, 0, 5.0);
                         redraw(h)
                     }
                     VK_DOWN => {
-                        s.phi = (s.phi - 5.0).clamp(-180.0, 0.0);
+                        s.rot = crate::render::rotate_screen(&s.rot, 0, -5.0);
                         redraw(h)
                     }
                     VK_SPACE => {
@@ -583,6 +641,14 @@ extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             s.show_profile = !s.show_profile;
                             redraw(h)
                         }
+                        'N' | 'T' => {
+                            s.show_tips = !s.show_tips;
+                            redraw(h)
+                        }
+                        'X' => {
+                            s.section = if s.section.is_some() { None } else { Some(0.0) };
+                            redraw(h)
+                        }
                         'E' => {
                             s.quantity = (s.quantity + 1) % QUANTITIES.len();
                             redraw(h)
@@ -605,12 +671,12 @@ extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
             WM_TIMER => {
                 if wp == TIMER_PLAY {
-                    set_shape(h, s, s.shape as isize + 1);
+                    set_shape(h, s, s.main as isize + 1);
                 }
                 0
             }
             WM_APP_PREFETCH => {
-                if s.show_profile {
+                if s.show_profile || wp == s.shape {
                     redraw(h);
                 }
                 0
@@ -644,7 +710,7 @@ fn save_png(h: HWND, s: &ViewState) {
         GetClientRect(h, &mut rc);
     }
     let (w, hh) = ((rc.right - rc.left).max(64) as usize, (rc.bottom - rc.top).max(64) as usize);
-    if let Some((img, _)) = doc.render(s.shape, s.field, w, hh, s.theta, s.phi, s.zoom, s.pan, s.bg, Some(s.radius)) {
+    if let Some((img, _)) = doc.render_ex(s.shape, s.field, w, hh, s.rot, s.zoom, s.pan, s.bg, Some(s.radius), true, s.section.map(|f| f * s.radius as f64), &[]) {
         let out = p.with_file_name(format!("{}_shape{}.png", p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), s.shape + 1));
         match std::fs::write(&out, crate::render::png_bytes(&img)) {
             Ok(_) => println!("saved {}", out.display()),
@@ -771,7 +837,11 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, s: &mut ViewState) {
         } else {
             (s.zoom, s.pan)
         };
-        d.render(s.shape, s.field, vw as usize, vh as usize, s.theta, s.phi, zoom, pan, s.bg, Some(s.radius))
+        let marks: Vec<[f32; 3]> = if s.show_tips { d.cached_spicules(s.shape).map(|sp| sp.tips.clone()).unwrap_or_default() } else { Vec::new() };
+        let r = s.radius as f64;
+        let usable = (vw.min(vh) as f64) * if vw > 200 { 0.42 } else { 0.46 };
+        s.px_per_unit = usable / r.max(1e-9) * zoom;
+        d.render_ex(s.shape, s.field, vw as usize, vh as usize, s.rot, zoom, pan, s.bg, Some(s.radius), true, s.section.map(|f| f * r), &marks)
     });
     if let Some((px, py, pw, ph)) = plot_rect {
         let c = crate::render::rgb(if dark { [0.12, 0.12, 0.13] } else { [0.995, 0.995, 0.995] });
@@ -829,15 +899,24 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, s: &mut ViewState) {
                         if w < 560 {
                             if let Some(v) = d.view(s.shape) {
                                 let e = &v.energy;
-                                lines.push(format!("shape {} / {}   C0 = {}", s.shape + 1, set.n, crate::rser::fmt_g(set.c0[s.shape])));
+                                lines.push(format!("{}   C0 = {}", d.shape_label(s.shape), crate::rser::fmt_g(set.c0[s.shape])));
                                 lines.push(format!("E/Es = {}   v = {}", crate::rser::fmt_g(e.e_es), crate::rser::fmt_g(e.v_red)));
                                 if let Some(g) = d.cached_grad(s.shape) {
                                     lines.push(format!("|Gp| = {}", crate::rser::fmt_g(g.gp)));
+                                }
+                                if let Some(sp) = d.cached_spicules(s.shape) {
+                                    lines.push(format!("spicules: {}", sp.n));
                                 }
                             }
                         } else {
                             lines.extend(d.shape_lines(s.shape));
                             lines.push(format!("colour: {}", s.field.label()));
+                            if set.n_la > 0 {
+                                lines.push(format!("Shift+\u{2190}\u{2192}: {} coefficient snapshots in $LA", set.n_la));
+                            }
+                            if let Some(f) = s.section {
+                                lines.push(format!("cross-section at depth {:+.2} R   (left+middle drag, X: off)", f));
+                            }
                         }
                     }
                     Err(e) => {
@@ -846,8 +925,8 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, s: &mut ViewState) {
                         mono.extend(d.structure_depth(2).lines().take(40).map(|l| l.to_string()));
                     }
                 }
-            } else if d.n_shapes() > 1 {
-                lines.push(format!("{} / {}", s.shape + 1, d.n_shapes()));
+            } else if d.n_shapes() > 1 || s.shape >= d.n_shapes() {
+                lines.push(d.shape_label(s.shape));
             }
         }
         (None, Some(e)) => {
@@ -890,18 +969,18 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, s: &mut ViewState) {
         let hint = if w < 560 {
             if chain { "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} P plot \u{b7} E quantity \u{b7} F colour \u{b7} I info" } else { "drag \u{b7} wheel \u{b7} F colour \u{b7} I info \u{b7} C copy" }
         } else if chain && s.top_level {
-            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} I: info \u{b7} C: copy \u{b7} S: PNG"
+            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} left+middle drag / X: cross-section \u{b7} T: tips \u{b7} I: info \u{b7} C: copy \u{b7} S: PNG"
         } else if chain {
-            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} I: info"
+            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} left+middle drag / X: cross-section \u{b7} T: tips \u{b7} I: info"
         } else if s.top_level {
-            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} I: info \u{b7} C: copy \u{b7} S: save PNG \u{b7} O: open"
+            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} left+middle drag / X: cross-section \u{b7} T: tips \u{b7} I: info \u{b7} C: copy \u{b7} S: save PNG \u{b7} O: open"
         } else {
-            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} I: info \u{b7} C: copy"
+            "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} left+middle drag / X: cross-section \u{b7} T: tips \u{b7} I: info \u{b7} C: copy"
         };
         SetTextColor(g.mem, if dark { 0x00A0A0A0 } else { 0x00707070 });
         SelectObject(g.mem, f_small);
         let hint = if text_width(g.mem, hint) + 20 > vw {
-            if chain { "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} I info" } else { "drag \u{b7} wheel \u{b7} F colour \u{b7} I info \u{b7} C copy" }
+            if chain { "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} L+M drag / X section \u{b7} I info" } else { "drag \u{b7} wheel \u{b7} F colour \u{b7} L+M drag / X section \u{b7} I info" }
         } else {
             hint
         };
@@ -921,7 +1000,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, s: &mut ViewState) {
 /// render a shape into a 32-bit top-down HBITMAP with premultiplied alpha (thumbnail provider)
 pub fn thumbnail_bitmap(doc: &Doc, size: u32) -> Option<HBITMAP> {
     let n = size.clamp(16, 2048) as usize;
-    let (img, _) = doc.render_ex(0, Field::H, n, n, 0.0, DEFAULT_PHI, 1.08, (0.0, 0.0), Some([1.0, 1.0, 1.0]), None, false)?;
+    let (img, _) = doc.render_ex(0, Field::H, n, n, crate::render::view_matrix(0.0, DEFAULT_PHI), 1.08, (0.0, 0.0), Some([1.0, 1.0, 1.0]), None, false, None, &[])?;
     unsafe {
         let (bmp, bits) = dib_bits(std::ptr::null_mut(), n as i32, n as i32)?;
         let dst = std::slice::from_raw_parts_mut(bits, n * n);
@@ -995,7 +1074,9 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
     } else {
         frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
     }
-    let vals: Vec<Option<f64>> = (0..n).map(|j| d.cached_view(j).map(|v| quantity(&v.energy, s.quantity))).collect();
+    let vals: Vec<Option<f64>> = (0..n)
+        .map(|j| if s.quantity == 5 { d.cached_spicules(j).map(|sp| sp.n as f64) } else { d.cached_view(j).map(|v| quantity(&v.energy, s.quantity)) })
+        .collect();
     let fin: Vec<f64> = vals.iter().flatten().copied().filter(|v| v.is_finite()).collect();
     let (mut lo, mut hi) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
     if !lo.is_finite() {
@@ -1008,8 +1089,25 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
     }
     let pad = 0.06 * (hi - lo);
     let (lo, hi) = (lo - pad, hi + pad);
+    // horizontal grid lines: integer values for the spicule count, otherwise 5 evenly spaced levels
+    let levels: Vec<f64> = if s.quantity == 5 {
+        // integer step 1, 2, 5, 10, 20, 50, ... with at most about 12 lines
+        let raw = (hi - lo) / 12.0;
+        let mut step = 1.0;
+        for k in 0.. {
+            let st = [1.0, 2.0, 5.0][k % 3] * 10f64.powi((k / 3) as i32);
+            if st >= raw {
+                step = st;
+                break;
+            }
+        }
+        let first = (lo / step).ceil() * step;
+        (0..).map(|k| first + k as f64 * step).take_while(|&v| v <= hi).collect()
+    } else {
+        (0..=4).map(|k| hi - (hi - lo) * k as f64 / 4.0).collect()
+    };
     // x axis: C0 when it changes monotonically along the chain (C0 series), otherwise the member index
-    let c0 = d.set.as_ref().map(|st| st.c0.clone()).unwrap_or_default();
+    let c0: Vec<f64> = d.set.as_ref().map(|st| st.c0.iter().take(n).copied().collect()).unwrap_or_default();
     let mono = c0.len() == n && (c0.windows(2).all(|p| p[1] > p[0]) || c0.windows(2).all(|p| p[1] < p[0]));
     let xs: Vec<f64> = if mono { c0.clone() } else { (1..=n).map(|j| j as f64).collect() };
     let (xlo, xhi) = (xs[0].min(xs[n - 1]), xs[0].max(xs[n - 1]));
@@ -1018,8 +1116,8 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
     let pxs = s.profile_x.clone();
     let px = |j: usize| pxs[j];
     let py = |v: f64| y1 - ((y1 - y0) as f64 * (v - lo) / (hi - lo)).round() as i32;
-    for k in 0..=4 {
-        let y = y0 + (y1 - y0) * k / 4;
+    for &v in &levels {
+        let y = py(v);
         for x in x0..=x1 {
             put(g, x, y, grid);
         }
@@ -1042,13 +1140,14 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
             _ => last = None,
         }
     }
-    let xc = px(s.shape);
+    let cur_m = s.main.min(n - 1);
+    let xc = px(cur_m);
     for y in y0..=y1 {
         if (y / 3) % 2 == 0 {
             put(g, xc, y, accent);
         }
     }
-    if let Some(Some(v)) = vals.get(s.shape) {
+    if let Some(Some(v)) = vals.get(cur_m) {
         let yc = py(*v);
         for dy in -4..=4 {
             for dx in -4..=4 {
@@ -1066,7 +1165,8 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
         1 => "bending energy Wb (aJ)",
         2 => "SEN energy Ws (aJ)",
         3 => "integrated curvature C",
-        _ => "reduced volume v",
+        4 => "reduced volume v",
+        _ => "number of spicules",
     };
     let title = format!("{qname} along the chain{}", if comp < n { format!("  ({comp} / {n})") } else { String::new() });
     text_out(g.mem, rx + 14, ry + 8, &title);
@@ -1074,9 +1174,9 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
     text_out(g.mem, rx + 14, ry + 8 + fh + 4, "click / drag: member \u{b7} E: quantity \u{b7} P: hide");
     SelectObject(g.mem, f_norm);
     // current member
-    let cur = match vals.get(s.shape) {
-        Some(Some(v)) => format!("member {}{}:  {} = {}", s.shape + 1, if c0.len() == n { format!(" (C0 {})", crate::rser::fmt_g(c0[s.shape])) } else { String::new() }, QUANTITIES[s.quantity], crate::rser::fmt_g(*v)),
-        _ => format!("member {}", s.shape + 1),
+    let cur = match vals.get(cur_m) {
+        Some(Some(v)) => format!("member {}{}:  {} = {}", cur_m + 1, if c0.len() == n { format!(" (C0 {})", crate::rser::fmt_g(c0[cur_m])) } else { String::new() }, QUANTITIES[s.quantity], crate::rser::fmt_g(*v)),
+        _ => format!("member {}", cur_m + 1),
     };
     SetTextColor(g.mem, accent);
     text_out(g.mem, rx + 14, ry + 8 + 2 * (fh + 4), &cur);
@@ -1084,10 +1184,13 @@ unsafe fn draw_profile(g: &Gdi, d: &Doc, s: &mut ViewState, r: (i32, i32, i32, i
     // axes labels
     SelectObject(g.mem, f_small);
     SetTextAlign(g.mem, TA_RIGHT);
-    for k in 0..=4 {
-        let y = y0 + (y1 - y0) * k / 4;
-        let v = lo + (hi - lo) * (y1 - y) as f64 / (y1 - y0) as f64;
-        text_out(g.mem, x0 - 6, y - fh / 2 + 1, &crate::rser::fmt_g(v));
+    for &v in &levels {
+        let y = py(v);
+        let l = if s.quantity == 5 { format!("{}", v.round() as i64) } else { crate::rser::fmt_g(v) };
+        for x in x0 - 4..x0 {
+            put(g, x, y, fg);
+        }
+        text_out(g.mem, x0 - 8, y - fh / 2 + 1, &l);
     }
     SetTextAlign(g.mem, 6 /* TA_CENTER */);
     for k in 0..=4 {

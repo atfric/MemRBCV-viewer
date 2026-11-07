@@ -22,14 +22,19 @@ It reads MemRBC 0.7.0, MemRBC4 and MemRBC.CUDA objects (`MemRBC`, `MemChain`, `M
 
 ## Install
 
-1.  Keep the folder somewhere permanent and outside OneDrive, for example `C:\Tools\MemRBCV-viewer`.
-2.  Double-click `install.cmd`. It runs `regsvr32` on `bin\memrbcv_preview.dll` and registers everything under HKEY_CURRENT_USER, so it needs no administrator rights. It registers:
-    - the preview handler
-    - the thumbnail provider
-    - a context-menu entry "View with MemRBCV". On Windows 11 it appears under *Show more options*.
-3.  In Explorer, turn on the preview pane with **Alt+P**. If nothing appears, restart Explorer.
+1.  Double-click `install.cmd`. You can start it from any copy of the folder, including this git checkout. It does three things:
+    - **Copies** `bin\`, `samples\`, README, LICENSE and the (un)install scripts to `C:\Program Files\MemRBCV-viewer`. This needs one UAC prompt for administrator permission. Existing files are replaced. Files that Explorer or the preview host still holds are renamed to `*.old`, and the next install removes them.
+    - **Registers** the installed copy for the current user (HKEY_CURRENT_USER, not elevated):
+        - the preview handler
+        - the thumbnail provider
+        - a context-menu entry "View with MemRBCV". On Windows 11 it appears under *Show more options*.
+        - the file type "MemRBC shape file" for `.qs2` / `.qdata`, with the viewer icon. Double click opens the viewer. In medium and larger icon views Explorer shows the rendered shape thumbnail instead. `.rds` / `.RData` stay associated with R.
+    - **Creates** a desktop icon "MemRBCV viewer" with the echinocyte icon and no shortcut arrow. It is a small launcher file of the registered type `.memrbcv`. Double click starts the viewer; drop files on it to open them.
+2.  In Explorer, turn on the preview pane with **Alt+P**. If nothing appears, or old icons persist, restart Explorer.
 
-To remove it, run `uninstall.cmd`. It unregisters the handler and ends the preview host. Then close the Explorer windows and delete the folder. The DLL unloads itself once no preview, thumbnail or background computation uses it.
+To update, pull or rebuild and run `install.cmd` again.
+
+To remove it, run `uninstall.cmd`. It unregisters everything, removes the desktop shortcut and deletes `C:\Program Files\MemRBCV-viewer`. That needs one UAC prompt. Files still in use are deleted at the next reboot.
 
 If you downloaded the folder as a zip, open *Properties* on the zip and tick *Unblock* before you unpack it.
 
@@ -40,6 +45,9 @@ memrbcv-view.exe [file]                 window + console info and energy table
 memrbcv-view.exe --no-window file       text only
 memrbcv-view.exe --png out.png --size 1200x900 --shape 3 --field alpha file
 memrbcv-view.exe --str 3 file           also print the R object structure (str-like)
+memrbcv-view.exe --png cut.png --section 0 file   cross-section through the centre (-1 back .. 1 front)
+memrbcv-view.exe --png la.png --la 300 file       300th coefficient snapshot of $LA
+memrbcv-view.exe --plot nsp file                  start with the spicule count in the chain plot
 memrbcv-view.exe --help
 ```
 
@@ -57,10 +65,14 @@ These work in the preview pane and in the window:
 | double click, R | reset the view |
 | ← → PgUp PgDn Home End | previous / next / first / last member of a chain or ensemble |
 | click / drag in the energy plot | jump to a member |
-| E | plotted quantity: E/Es → Wb → Ws → C → reduced volume v |
+| E | plotted quantity: E/Es → Wb → Ws → C → reduced volume v → number of spicules |
 | P | show or hide the energy plot |
 | ↑ ↓ | elevation |
 | Space | play the chain as an animation |
+| left + middle button drag | cross-section: moves a plane parallel to the screen through the shape (drag up = deeper). The cut-open inside is grey, and the intersection contour is black. |
+| X | cross-section on (at the centre) / off |
+| T (or N) | spicule tip markers on / off |
+| Shift + ← → | coefficient snapshots stored in the list `$LA` (e.g. MMC / MALA runs). Shown after the main shapes; plain ← → returns to the main shapes. |
 | F | colouring: mean curvature H → SEN α → SEN β → none |
 | I | show or hide the info overlay |
 | C | copy the info (parameters, energies, structure) to the clipboard |
@@ -76,6 +88,32 @@ The overlay shows these values for the current shape:
 | Energy    | E (aJ), E/Es, Wb (W_H, W_ADE), Ws                        |
 | Geometry  | Area, Volume, reduced volume v, C                        |
 | Gradients | \|G\|, \|Gp\| and \|Gp\|eucl, computed in the background |
+
+## Spicules
+
+The number of spicules is computed as in MemRBC.CUDA `Chain_spicules()`, with the same defaults: H_crit = 2, ring = 2, merge = 0.5, sign = +1.
+
+- A tip is a strict local maximum of the mean curvature H over its 2-ring neighbourhood on the grid mesh, with H ≥ 2.
+- Maxima closer than 0.5 to a higher tip are merged into it.
+- The mesh is the stored triangulated grid of the object (`$grid` with `U`, `V`, `faces`), as in R. Objects without one use the GLS display mesh.
+
+The viewer shows:
+
+| Where | What |
+|---|---|
+| Info overlay | n, H range at the tips, the highest maximum below H_crit ("next", the threshold margin), and the polarity P |
+| 3D view | visible tips marked with dots (T toggles them) |
+| Energy plot | n along the chain (press E until "number of spicules" appears) |
+| Console table | columns `Nsp H_tipmin H_tipmax H_next P` |
+
+The port is checked against the reference values in `Spicules.R` (D2E22p series):
+
+| C0 | Result |
+|---|---|
+| 8 | discocyte rim maximum 1.465 |
+| 11 | 9 tips, H 2.29 … 2.60 |
+| 14 | 22 tips, H 3.92 … 5.56, next 0.33 |
+| 15 | 24 tips, H 5.46 … 7.13, next 1.51 |
 
 ## File formats
 

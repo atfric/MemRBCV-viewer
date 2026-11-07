@@ -124,6 +124,15 @@ impl RNode {
         }
         None
     }
+    /// list element by exact name (no partial matching)
+    pub fn get_exact(&self, name: &str) -> Option<RObj> {
+        if !self.is_list() {
+            return None;
+        }
+        let i = self.names().iter().position(|n| n == name)?;
+        self.elements().get(i).cloned()
+    }
+
     /// nested access: obj.path(&["basis", "L"])
     pub fn path(&self, p: &[&str]) -> Option<RObj> {
         let mut cur = self.get(p[0])?;

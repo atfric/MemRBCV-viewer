@@ -114,12 +114,50 @@ pub struct ShapeSet {
     pub l: usize,
     pub pointsym: bool,
     pub n: usize,
+    /// additional shapes from the list $LA (coefficient snapshots), stored after the N main shapes in phi / c0
+    pub n_la: usize,
+    /// 1-based position of each LA shape in $LA
+    pub la_index: Vec<usize>,
     pub c0: Vec<f64>,
     pub c0_attr: Option<Vec<f64>>,
     pub par: Params,
     pub aref: [[f64; 3]; 3],
     pub assumed: Vec<String>,
     pub info: Info,
+    /// grid stored in the object with its triangulation ($grid of MemChain: U, V, faces), used for the
+    /// spicule count as in MemRBC.CUDA Chain_spicules()
+    pub sp_grid: Option<StoredGrid>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredGrid {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    pub faces: Vec<[u32; 3]>,
+    pub kind: String,
+}
+
+fn stored_grid(obj: &RObj) -> Option<StoredGrid> {
+    let g = obj.get_exact("grid").or_else(|| obj.get_exact("grd"))?;
+    let u = g.get_exact("U")?.num()?;
+    let v = g.get_exact("V")?.num()?;
+    let f = g.get_exact("faces")?;
+    let fv = f.num()?;
+    let d = f.dim()?;
+    if u.len() != v.len() || u.is_empty() || d.len() != 2 || d[0] != 3 {
+        return None;
+    }
+    let n = u.len();
+    let mut faces = Vec::with_capacity(d[1]);
+    for c in fv.chunks(3) {
+        let t = [c[0] as i64 - 1, c[1] as i64 - 1, c[2] as i64 - 1];
+        if t.iter().any(|&i| i < 0 || i as usize >= n) {
+            return None;
+        }
+        faces.push([t[0] as u32, t[1] as u32, t[2] as u32]);
+    }
+    let kind = g.get_exact("type").or_else(|| g.get_exact("GridType")).map(|x| x.strings().join("")).unwrap_or_else(|| "grid".into());
+    Some(StoredGrid { u, v, faces, kind })
 }
 
 impl ShapeSet {
@@ -232,6 +270,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         });
         if let Some(h) = obj.get("history") {
             let hs: Vec<String> = if h.is_list() { h.elements().iter().map(|e| e.strings().join(" ")).collect() } else { h.strings() };
+            let hs: Vec<String> = hs.into_iter().filter(|x| !x.trim().is_empty()).collect();
             info.history = hs.iter().rev().take(3).rev().cloned().collect();
         }
     } else if obj.inherits(&["MemRBC_Ens"]) {
@@ -246,6 +285,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         info.notes.push("plain coefficients (no parameters in the file)".into());
     }
 
+    let k_orig = phi.k;
     let mut k = phi.k;
     let n = phi.n;
     if phi.data.len() < 3 * k * n || n == 0 {
@@ -292,7 +332,27 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
             vec![0.0]
         }
     };
-    let c0: Vec<f64> = (0..n).map(|j| c0[j % c0.len()]).collect();
+    let mut c0: Vec<f64> = (0..n).map(|j| c0[j % c0.len()]).collect();
+
+    // coefficient snapshots in $LA (list of [K, 3] matrices, e.g. from MMC / MALA runs); NULL / other entries skipped
+    let mut la_index = Vec::new();
+    if let Some(la) = obj.get_exact("LA") {
+        for (i, e) in la.elements().iter().enumerate() {
+            let Some(v) = e.num() else { continue };
+            if v.len() != 3 * k_orig {
+                continue;
+            }
+            for b in 0..3 {
+                let base = b * k_orig + if lp.l0 { 1 } else { 0 };
+                data.extend_from_slice(&v[base..base + k]);
+            }
+            c0.push(e.attr("C0").and_then(|c| c.num1()).filter(|x| x.is_finite()).unwrap_or(c0[0]));
+            la_index.push(i + 1);
+        }
+        let skipped = la.len() - la_index.len();
+        info.notes.push(format!("$LA: {} coefficient snapshots{} (Shift+Left/Right)", la_index.len(), if skipped > 0 { format!(", {skipped} empty / other entries skipped") } else { String::new() }));
+    }
+    let n_la = la_index.len();
 
     let aref = match aref.as_ref().and_then(mat) {
         Some((v, mut nr, nc)) if nc >= 3 => {
@@ -323,7 +383,8 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     if !obj.inherits(&["MemChain", "MemRBC"]) {
         assumed.push("parameters model_params()".into());
     }
-    Ok(ShapeSet { phi: data, k, l: lp.l, pointsym: lp.pointsym, n, c0, c0_attr, par, aref, assumed, info })
+    let sp_grid = stored_grid(obj);
+    Ok(ShapeSet { sp_grid, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

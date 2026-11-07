@@ -45,6 +45,7 @@ mod com {
     const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x80040111u32 as i32;
     const SELFREG_E_CLASS: HRESULT = 0x80040201u32 as i32;
 
+    pub const QS2_EXTENSIONS: [&str; 2] = [".qs2", ".qdata"];
     pub const EXTENSIONS: [&str; 6] = [".qs2", ".qdata", ".rds", ".RData", ".rda", ".rdat"];
 
     fn eq(a: &GUID, b: &GUID) -> bool {
@@ -757,6 +758,30 @@ mod com {
             let app = "Software\\Classes\\Applications\\memrbcv-view.exe";
             ok &= set_value(&format!("{app}\\shell\\open\\command"), None, &format!("\"{}\" \"%1\"", exe.display()));
             ok &= set_value(app, Some("FriendlyAppName"), "MemRBCV viewer");
+            // launcher file type (.memrbcv): a plain desktop file with the viewer icon and no shortcut arrow;
+            // double click starts the viewer, files dropped on it are opened (exe drop handler)
+            let lk = "Software\\Classes\\MemRBCV.Launcher";
+            ok &= set_value("Software\\Classes\\.memrbcv", None, "MemRBCV.Launcher");
+            ok &= set_value(lk, None, "MemRBCV viewer");
+            ok &= set_value(lk, Some("FriendlyTypeName"), "MemRBCV viewer launcher");
+            ok &= set_value(lk, Some("NeverShowExt"), "");
+            ok &= set_value(&format!("{lk}\\DefaultIcon"), None, &format!("{},0", exe.display()));
+            ok &= set_value(&format!("{lk}\\shell\\open\\command"), None, &format!("\"{}\" \"%1\" %*", exe.display()));
+            ok &= set_value(&format!("{lk}\\shellex\\DropHandler"), None, "{86C86720-42A0-1069-A2E8-08002B30309D}");
+            let icon = format!("{},0", exe.display());
+            ok &= set_value(&format!("{app}\\DefaultIcon"), None, &icon);
+            // own file type for the qs2 formats (R's .rds / .RData associations are left alone):
+            // icon of the viewer, double click opens the viewer
+            let progid = "MemRBCV.ShapeFile";
+            let pk = format!("Software\\Classes\\{progid}");
+            ok &= set_value(&pk, None, "MemRBC shape file");
+            ok &= set_value(&pk, Some("FriendlyTypeName"), "MemRBC shape file");
+            ok &= set_value(&format!("{pk}\\DefaultIcon"), None, &icon);
+            ok &= set_value(&format!("{pk}\\shell\\open\\command"), None, &format!("\"{}\" \"%1\"", exe.display()));
+            for ext in QS2_EXTENSIONS {
+                ok &= set_value(&format!("Software\\Classes\\{ext}"), None, progid);
+                ok &= set_value(&format!("Software\\Classes\\{ext}\\OpenWithProgids"), Some(progid), "");
+            }
             for ext in EXTENSIONS {
                 ok &= set_value(&format!("{app}\\SupportedTypes"), Some(ext), "");
                 ok &= set_value(&format!("Software\\Classes\\{ext}\\OpenWithList\\memrbcv-view.exe"), None, "");
@@ -792,6 +817,13 @@ mod com {
         delete_tree(&format!("Software\\Classes\\CLSID\\{t}"));
         delete_value("Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers", &p);
         delete_tree("Software\\Classes\\Applications\\memrbcv-view.exe");
+        delete_tree("Software\\Classes\\MemRBCV.ShapeFile");
+        delete_tree("Software\\Classes\\MemRBCV.Launcher");
+        delete_tree("Software\\Classes\\.memrbcv");
+        for ext in QS2_EXTENSIONS {
+            delete_value(&format!("Software\\Classes\\{ext}"), "");
+            delete_value(&format!("Software\\Classes\\{ext}\\OpenWithProgids"), "MemRBCV.ShapeFile");
+        }
         for ext in EXTENSIONS {
             for root in ext_roots(ext) {
                 delete_tree(&format!("{root}\\shellex\\{SHELLEX_PREVIEW}"));

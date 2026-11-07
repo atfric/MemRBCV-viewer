@@ -6,6 +6,7 @@ pub mod qdata;
 pub mod render;
 pub mod rser;
 pub mod shapes;
+pub mod spicules;
 #[cfg(windows)]
 pub mod winview;
 
@@ -86,6 +87,26 @@ pub struct Doc {
     disp: Option<Model>,
     views: Vec<OnceLock<Arc<ShapeView>>>,
     grads: Vec<OnceLock<GradNorms>>,
+    /// model on the stored grid of the object (spicule count), with the mesh neighbours
+    sp_model: Option<(Model, Vec<Vec<u32>>)>,
+    sp_disp_nb: OnceLock<Vec<Vec<u32>>>,
+    spics: Vec<OnceLock<Arc<spicules::Spicules>>>,
+    pub sp_settings: spicules::SpiculeSettings,
+}
+
+/// one-line spicule summary
+pub fn spicule_line(sp: &spicules::Spicules) -> String {
+    if sp.n == 0 {
+        return format!("spicules: 0   (highest maximum H = {})", if sp.h_next.is_finite() { rser::fmt_g(sp.h_next) } else { "-".into() });
+    }
+    format!(
+        "spicules: {}   H tips {} .. {}, next {}   P = {}",
+        sp.n,
+        rser::fmt_g((sp.h_tip_min * 100.0).round() / 100.0),
+        rser::fmt_g((sp.h_tip_max * 100.0).round() / 100.0),
+        if sp.h_next.is_finite() { rser::fmt_g((sp.h_next * 100.0).round() / 100.0) } else { "-".into() },
+        rser::fmt_g((sp.polarity * 1000.0).round() / 1000.0)
+    )
 }
 
 /// minimum GLS n of the display mesh
@@ -115,7 +136,16 @@ impl Doc {
             }
             Err(_) => (None, None),
         };
-        let nsh = set.as_ref().map(|s| s.n).unwrap_or(0);
+        let nsh = set.as_ref().map(|s| s.n + s.n_la).unwrap_or(0);
+        let sp_model = match &set {
+            Ok(s) => s.sp_grid.as_ref().map(|g| {
+                let n = g.u.len();
+                let grid = Grid { n: 0, nu: 0, nv: 0, u: g.u.clone(), v: g.v.clone(), w: vec![0.0; n], faces: g.faces.clone() };
+                let nb = spicules::neighbours(n, &g.faces);
+                (Model::new(Basis::new(s.l, s.pointsym), grid, s.par.clone(), s.aref), nb)
+            }),
+            Err(_) => None,
+        };
         Ok(Doc {
             name: name.to_string(),
             format: loaded.format,
@@ -128,6 +158,10 @@ impl Doc {
             disp,
             views: (0..nsh).map(|_| OnceLock::new()).collect(),
             grads: (0..nsh).map(|_| OnceLock::new()).collect(),
+            sp_model,
+            sp_disp_nb: OnceLock::new(),
+            spics: (0..nsh).map(|_| OnceLock::new()).collect(),
+            sp_settings: spicules::SpiculeSettings::default(),
         })
     }
 
@@ -141,8 +175,23 @@ impl Doc {
         &self.structures[d.clamp(1, 5) - 1]
     }
 
+    /// number of main shapes (chain members); $LA snapshots come after them (indices n_shapes() ..)
     pub fn n_shapes(&self) -> usize {
         self.set.as_ref().map(|s| s.n).unwrap_or(0)
+    }
+
+    /// number of $LA coefficient snapshots
+    pub fn n_la(&self) -> usize {
+        self.set.as_ref().map(|s| s.n_la).unwrap_or(0)
+    }
+
+    /// label of shape j (main member or $LA snapshot)
+    pub fn shape_label(&self, j: usize) -> String {
+        let n = self.n_shapes();
+        match &self.set {
+            Ok(s) if j >= n && j - n < s.n_la => format!("$LA[[{}]]  (snapshot {} / {})", s.la_index[j - n], j - n + 1, s.n_la),
+            _ => format!("shape {} / {}", j + 1, n),
+        }
     }
 
     fn display_model(&self) -> Option<&Model> {
@@ -179,7 +228,23 @@ impl Doc {
             None => ev,
         };
         let faces = self.faces();
-        let normals = geom::vertex_normals(&ev.x, faces);
+        let mut normals = geom::vertex_normals(&ev.x, faces);
+        // outward normals (the MemRBC parametrisation may be oriented either way); needed to tell the inner
+        // side of the surface in cross-sections
+        let (mut c, mut s) = ([0.0f64; 3], 0.0f64);
+        for p in &ev.x {
+            for k in 0..3 {
+                c[k] += p[k] as f64 / ev.x.len().max(1) as f64;
+            }
+        }
+        for (p, nn) in ev.x.iter().zip(&normals) {
+            s += (0..3).map(|k| (p[k] as f64 - c[k]) * nn[k] as f64).sum::<f64>();
+        }
+        if s < 0.0 {
+            for nn in normals.iter_mut() {
+                *nn = [-nn[0], -nn[1], -nn[2]];
+            }
+        }
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for p in &ev.x {
@@ -203,6 +268,37 @@ impl Doc {
         let s = self.set.as_ref().ok()?;
         let m = self.model.as_ref()?;
         Some(cell.get_or_init(|| m.evaluate(s.coef(j), s.c0[j], true).grad.unwrap_or_default()).clone())
+    }
+
+    pub fn cached_spicules(&self, j: usize) -> Option<Arc<spicules::Spicules>> {
+        self.spics.get(j)?.get().cloned()
+    }
+
+    /// spicules of shape j (computed once): local maxima of H on the stored grid mesh of the object
+    /// (as MemRBC.CUDA Chain_spicules), or on the GLS display mesh when the object has no triangulated grid
+    pub fn spicules(&self, j: usize) -> Option<Arc<spicules::Spicules>> {
+        let cell = self.spics.get(j)?;
+        let s = self.set.as_ref().ok()?;
+        Some(
+            cell.get_or_init(|| {
+                let st = &self.sp_settings;
+                match &self.sp_model {
+                    Some((m, nb)) => {
+                        let ev = m.evaluate(s.coef(j), s.c0[j], false);
+                        let kind = s.sp_grid.as_ref().map(|g| g.kind.clone()).unwrap_or_default();
+                        Arc::new(spicules::count(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len())))
+                    }
+                    None => match self.view(j) {
+                        Some(v) => {
+                            let nb = self.sp_disp_nb.get_or_init(|| spicules::neighbours(v.x.len(), self.faces()));
+                            Arc::new(spicules::count(&v.h, &v.x, nb, st, "GLS display mesh"))
+                        }
+                        None => Arc::new(spicules::Spicules::default()),
+                    },
+                }
+            })
+            .clone(),
+        )
     }
 
     /// number of shapes whose geometry / energy is computed
@@ -262,8 +358,8 @@ impl Doc {
 
     pub fn table_header() -> String {
         format!(
-            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10}",
-            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl"
+            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10} {:>5} {:>8} {:>8} {:>8} {:>6}",
+            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl", "Nsp", "H_tipmin", "H_tipmax", "H_next", "P"
         )
     }
 
@@ -273,8 +369,14 @@ impl Doc {
         let c0 = self.set.as_ref().ok()?.c0[j];
         let g = if with_grad { self.grad(j) } else { self.cached_grad(j) };
         let gs = |x: Option<f64>| x.map(|x| format!("{:>10.4e}", x)).unwrap_or_else(|| format!("{:>10}", "-"));
+        let sp = self.spicules(j);
+        let f8 = |x: f64| if x.is_finite() { format!("{:>8.3}", x) } else { format!("{:>8}", "NA") };
+        let spc = match &sp {
+            Some(s) => format!("{:>5} {} {} {} {}", s.n, f8(s.h_tip_min), f8(s.h_tip_max), f8(s.h_next), if s.polarity.is_finite() { format!("{:>6.3}", s.polarity) } else { format!("{:>6}", "NA") }),
+            None => String::new(),
+        };
         Some(format!(
-            "{:>6} {:>8.4} {:>10.4} {:>10.4} {:>7.4} {:>10.4} {:>10.5} {:>8.5} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {} {} {}",
+            "{:>6} {:>8.4} {:>10.4} {:>10.4} {:>7.4} {:>10.4} {:>10.5} {:>8.5} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {} {} {} {}",
             j + 1,
             c0,
             e.area,
@@ -289,7 +391,8 @@ impl Doc {
             e.ws,
             gs(g.as_ref().map(|g| g.gn)),
             gs(g.as_ref().map(|g| g.gp)),
-            gs(g.as_ref().map(|g| g.gp_euclid))
+            gs(g.as_ref().map(|g| g.gp_euclid)),
+            spc
         ))
     }
 
@@ -299,7 +402,7 @@ impl Doc {
         if let Some(v) = self.view(j) {
             let e = &v.energy;
             let c0 = self.set.as_ref().map(|s| s.c0[j]).unwrap_or(0.0);
-            out.push(format!("shape {} / {}   C0 = {}", j + 1, self.n_shapes(), rser::fmt_g(c0)));
+            out.push(format!("{}   C0 = {}", self.shape_label(j), rser::fmt_g(c0)));
             out.push(format!("E = {} aJ   E/Es = {}", rser::fmt_g(e.e), rser::fmt_g(e.e_es)));
             out.push(format!("Wb = {}  (W_H {}, W_ADE {})   Ws = {}", rser::fmt_g(e.wb), rser::fmt_g(e.w_h), rser::fmt_g(e.w_ade), rser::fmt_g(e.ws)));
             out.push(format!("A = {}   V = {}   v = {}   C = {}", rser::fmt_g(e.area), rser::fmt_g(e.volume), rser::fmt_g(e.v_red), rser::fmt_g(e.curv)));
@@ -307,17 +410,20 @@ impl Doc {
                 Some(g) => out.push(format!("|G| = {}   |Gp| = {}   |Gp|eucl = {}", rser::fmt_g(g.gn), rser::fmt_g(g.gp), rser::fmt_g(g.gp_euclid))),
                 None => out.push("|Gp| ...".into()),
             }
+            if let Some(sp) = self.cached_spicules(j) {
+                out.push(spicule_line(&sp));
+            }
         }
         out
     }
 
     /// render shape j into an image (with a colour bar when a field is shown); returns the image and the zlim
     pub fn render(&self, j: usize, field: Field, w: usize, h: usize, theta: f64, phi: f64, zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>) -> Option<(Image, Option<(f32, f32)>)> {
-        self.render_ex(j, field, w, h, theta, phi, zoom, pan, bg, radius, true)
+        self.render_ex(j, field, w, h, render::view_matrix(theta, phi), zoom, pan, bg, radius, true, None, &[])
     }
 
     /// as [Doc::render], optionally without the colour bar (thumbnails)
-    pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, theta: f64, phi: f64, zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool) -> Option<(Image, Option<(f32, f32)>)> {
+    pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]]) -> Option<(Image, Option<(f32, f32)>)> {
         let v = self.view(j)?;
         let mut img = Image::new(w, h, [1.0; 3]);
         match bg {
@@ -333,7 +439,7 @@ impl Doc {
         let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
         let bar = with_bar && zl.is_some() && w > 200;
         let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
-        let opts = RenderOpts { r: render::view_matrix(theta, phi), center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, ..Default::default() };
+        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), ..Default::default() };
         render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
         if bar {
             render::colorbar(&mut img, (w / 30).max(10));

@@ -25,11 +25,17 @@ options
   --field F          colouring: H (default), alpha, beta, none
   --theta DEG        azimuth (default 0)
   --phi DEG          elevation in view_matrix() convention (default -60)
+  --plot Q           quantity of the chain plot: ees (E/Es, default), wb, ws, c, v, nsp (spicules)
+  --tips             mark the spicule tips in the PNG
+  --la K             render the K-th coefficient snapshot of $LA instead of a main shape
+  --section FRAC     cross-section plane at screen depth FRAC x radius (1 = front, 0 = centre, -1 = back)
   -h, --help         this text
 
 window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | double click reset
   chains: energy plot next to the 3D view (click / drag to select a member)
   E: plotted quantity (E/Es, Wb, Ws, C, v) | P: plot on/off
+  left+middle drag: move a cross-section plane in screen depth (drag up = deeper) | X: section on/off
+  Shift+Left/Right: coefficient snapshots in $LA (if present)
   Left/Right, PgUp/PgDn, Home/End: member | Space: play chain | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
@@ -46,10 +52,14 @@ pub struct Opts {
     pub field: Field,
     pub theta: f64,
     pub phi: f64,
+    pub section: Option<f64>,
+    pub la: Option<usize>,
+    pub tips: bool,
+    pub plot: usize,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0 };
+    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0 };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -82,8 +92,21 @@ fn parse_args() -> Result<Opts, String> {
             "--field" => o.field = Field::parse(&val(&mut i)?).ok_or("--field H|alpha|beta|none")?,
             "--theta" => o.theta = val(&mut i)?.parse().map_err(|_| "--theta DEG")?,
             "--phi" => o.phi = val(&mut i)?.parse().map_err(|_| "--phi DEG")?,
+            "--tips" => o.tips = true,
+            "--plot" => {
+                let q = val(&mut i)?.to_ascii_lowercase();
+                o.plot = ["ees", "wb", "ws", "c", "v", "nsp"].iter().position(|x| *x == q).ok_or("--plot ees|wb|ws|c|v|nsp")?;
+            }
+            "--la" => o.la = Some(val(&mut i)?.parse().map_err(|_| "--la K")?),
+            "--section" => o.section = Some(val(&mut i)?.parse().map_err(|_| "--section FRAC (-1 .. 1)")?),
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s} (see --help)")),
-            s => o.file = Some(PathBuf::from(s)),
+            // the desktop launcher file (.memrbcv) passes itself as first argument: skip it
+            s if s.to_ascii_lowercase().ends_with(".memrbcv") => {}
+            s => {
+                if o.file.is_none() {
+                    o.file = Some(PathBuf::from(s));
+                }
+            }
         }
         i += 1;
     }
@@ -169,7 +192,7 @@ fn run() -> i32 {
         if o.window && o.png.is_none() {
             #[cfg(windows)]
             {
-                memrbcv_core::winview::run_window(None, o.field, o.shape.saturating_sub(1), o.theta, o.phi, None);
+                memrbcv_core::winview::run_window(None, o.field, o.shape.saturating_sub(1), o.theta, o.phi, None, o.plot);
                 return 0;
             }
         }
@@ -190,14 +213,19 @@ fn run() -> i32 {
     };
     if let Some(png) = &o.png {
         print_doc(&doc, &o);
-        let j = o.shape.clamp(1, doc.n_shapes().max(1)) - 1;
-        match doc.render(j, o.field, o.size.0, o.size.1, o.theta, o.phi, 1.0, (0.0, 0.0), None, None) {
+        let j = match o.la {
+            Some(k) if doc.n_la() > 0 => doc.n_shapes() + k.clamp(1, doc.n_la()) - 1,
+            _ => o.shape.clamp(1, doc.n_shapes().max(1)) - 1,
+        };
+        let marks: Vec<[f32; 3]> = if o.tips { doc.spicules(j).map(|s| s.tips.clone()).unwrap_or_default() } else { Vec::new() };
+        let clip = o.section.and_then(|f| doc.view(j).map(|v| f * v.radius as f64));
+        match doc.render_ex(j, o.field, o.size.0, o.size.1, memrbcv_core::render::view_matrix(o.theta, o.phi), 1.0, (0.0, 0.0), None, None, true, clip, &marks) {
             Some((img, _)) => {
                 if let Err(e) = std::fs::write(png, memrbcv_core::render::png_bytes(&img)) {
                     eprintln!("error: {}: {e}", png.display());
                     return 1;
                 }
-                println!("written {} (shape {}, {})", png.display(), j + 1, o.field.label());
+                println!("written {} ({}, {})", png.display(), doc.shape_label(j), o.field.label());
             }
             None => {
                 eprintln!("error: no shape to render");
@@ -230,7 +258,7 @@ fn run() -> i32 {
                 println!("(E in aJ; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
             }
         });
-        memrbcv_core::winview::run_window(Some(doc), o.field, o.shape.saturating_sub(1), o.theta, o.phi, Some(file));
+        memrbcv_core::winview::run_window(Some(doc), o.field, o.shape.saturating_sub(1), o.theta, o.phi, Some(file), o.plot);
     }
     #[cfg(not(windows))]
     {
