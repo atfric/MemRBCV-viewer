@@ -109,6 +109,7 @@ These work in the preview pane and in the window:
 | n | minimisation: one Newton iteration (trust-region SQP, finite-difference Hessian) |
 | N | minimisation: one Newton iteration with exact Hessian-vector products (forward-mode dual numbers; faster and exact) |
 | digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
+| Shift+I | insert a chain member after the current one (C0 and coefficients: means of it and the next member) |
 | Ctrl+Z | undo the last minimisation step |
 | Ctrl+E | save the current coefficients as `.rds` next to the file |
 | V | save the whole object with the minimised coefficients as `<file>-viewer.qs2` |
@@ -119,7 +120,7 @@ The overlay shows these values for the current shape:
 
 | Group     | Values                                                   |
 |-----------|----------------------------------------------------------|
-| Energy    | E (aJ), E/Es, Wb (W_H, W_ADE), Ws                        |
+| Energy    | E in aJ with 15 significant figures (no E/Es), Wb (W_H, W_ADE), Ws |
 | Geometry  | Area, Volume, reduced volume v, C                        |
 | Gradients | \|G\|, \|Gp\| and \|Gp\|eucl, computed in the background |
 
@@ -148,7 +149,7 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 
 **What you see.**
 - The plot panel shows |Gp| per step on a log scale: blue = s, green = S, red = n, violet = N. It appears when a step starts, even if the plot is hidden (P), and is updated after every step, also during a repeated run such as `100S` (one point per S, i.e. per 10 BB iterations).
-- The info panel shows the last step: E/Es, |Gp| and max|c|.
+- The info panel shows the last step: E in aJ (15 significant figures), |Gp| and max|c|.
 - The console prints one line per step.
 
 **Undo and saving.** Ctrl+Z undoes the last step. Ctrl+E writes the coefficients as `<file>_shape<k>_step<m>.rds`: a matrix [K, 3] with attribute `C0`, readable by `readRDS()` and by the viewer.
@@ -159,10 +160,27 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - Everything else stays exactly as in the file: grid, reference, `$history`, `$Newton` / `$PRSD` results, environments. Stored results therefore describe the old coefficients. The minimisation is not added to `$history`.
 - qdata files cannot be written back; use Ctrl+E for the coefficients.
 
-**Without a window.** Run `memrbcv-view.exe --steps s,S,n,n [--save-object out.qs2] [--save-rds out.rds] [--show] file`.
+**Without a window.** Run `memrbcv-view.exe --shape K --steps s,S,n,n [--save-object out.qs2] [--save-rds out.rds] [--show] file`.
+- A count repeats a step, as typed in the window: `--steps 5S,3N`.
+- `I<k>` inserts a member between k and k + 1 from the current coefficients; `I` alone inserts after the member being minimised. The steps after an insertion minimise the new member, e.g. `--shape 3 --steps 2N,I,3N` minimises member 3, inserts member 4 from it and member 5, and minimises that.
+
+**Inserting chain members (Shift+I).** Shift+I inserts a new member between the current member and the next one; plain I still toggles the info panel.
+- C0 is the mean of the two C0 values, the coefficients are the means of their current coefficients (minimised ones if you minimised them), and the Area / Volume targets are the means of theirs.
+- The new member is selected; minimise it with s, S, n, N as any other. Other members keep their edits, trace and cached results.
+- V writes the longer chain: `$phi` gets N + 1 columns, `$C0` N + 1 entries and `$target` N + 1 columns. Everything else is copied from the file unchanged, so stored per-member results such as `$Newton`, `$PRSD` or `$StringTrans` still describe the old chain.
+- This works for MemChain objects whose `$C0` / `$target` are plain vectors without names, and not after the last member.
+- Command line: `--insert-after K` (repeatable, numbered as in the file) inserts before anything else runs, e.g. `--insert-after 3 --overall-process` or `--insert-after 3 --save-object longer.qs2`.
+- In step sequences (`--steps`, `--overall-command`) `I<k>` inserts a member between members k and k + 1, numbered as the chain is at that point of the sequence (see below).
+
+**Keeping part of a chain (`--keep`).** Removes all other chain members before anything else runs; the window, `--steps`, `--insert-after` and `--overall-process` then work on the kept members (numbered 1 … in their new order).
+- `--keep "C0:10.232143,11.23932"` keeps the members with 10.232143 ≤ C0 ≤ 11.23932.
+- `--keep "N:1,32,128"` keeps members 1, 32 and 128 (numbered as in the file); ranges also work: `"N:1-10,20"`.
+- Files saved afterwards carry the selection in their name: V writes `<file>-keep-C0_10.232143_11.23932-viewer.qs2`, `--overall-process` writes `<file>-keep-N_1_32_128-overall-<command>.qs2`. `--save-object FILE` uses the name given.
+- The saved chain has only the kept members in `$phi`, `$C0` and `$target`; `$LA` snapshots and everything else are copied unchanged.
 
 **All members in one run (`--overall-process`).** `memrbcv-view.exe --overall-process --overall-command "9000S,20N" file.qs2` minimises every chain member, one after the other, without a window:
 - The command uses the window's key counts: `9000S` means 9000 × S (PRSD_BB, 10 BB steps each), then `20N` means 20 Newton iterations with exact Hessian. `s`, `S`, `n`, `N` and counts can be combined freely, separated by commas. The default is `1000S`; `--overall-command` alone also starts the run.
+- `I<k>` in the command inserts a member between members k and k + 1 (numbered as the chain is at that point). The step groups before an `I` run on all members first, so the new member is the mean of their results; the groups after it run on all members of the longer chain. Examples: `I10,9000S,20N` inserts first and then minimises everything; `9000S,I10,20N` minimises, inserts from the minimised neighbours, then runs 20 N on all members. `I` needs a number here.
 - Inner frames of a chain with equal C0 keep the third constraint on C, as in the window.
 - At the end the whole object is saved, as with key V, to `<file>-overall-<command>.qs2` next to the input, e.g. `D2E22f-C0-series-overall-9000S_20N.qs2` (`-2`, `-3`, … if it exists; RData input stays `.RData`). The file is also written after each member, so an interrupted run keeps the members already finished.
 - The console prints a progress line about every 5 % of each group, and finally a table per member: E/Es and |Gp| at start and end, and the time.
@@ -195,6 +213,13 @@ The viewer shows:
 | Console table | columns `Nsp H_tipmin H_tipmax H_next P` |
 
 **Spicule tracks (Q).** Q shows how the tips moved, as green lines drawn on the current surface; q hides them. By default the tracks follow the minimisation steps of the current shape (the tips are recorded after every step, and Ctrl+Z removes them with the step). Ctrl+Q switches to tracks over the chain frames 1 … N and back. Tips of successive snapshots are linked closest pair first, up to 0.35 rad on the parameter sphere (u, v); a tip without a partner starts a new track, so spicules that appear, merge or vanish give tracks that start or end. Tips sit on grid vertices, so a tip that moves less than the grid spacing gives no visible line.
+
+**The minimisation history is saved too.** Each saved file also gets `$min_trace`: per chain member NULL or a matrix [r, 7] with columns run, step, method (0 start, 1 PRSD, 2 PRSD_BB, 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c| and spicule count (NA where not recorded). When the minimisation of a member is continued in a later session, the |Gp| plot shows the whole history: the earlier runs, a dashed vertical line labelled "restart" where each new run begins, and an orange tick with the new count ("19 sp") wherever the spicule count changes (the first known count is labelled at the start). The plot title gives the total step and the run number.
+
+**Tracks are saved with the object.** The tips recorded during minimisation are written into the saved file (V, `--overall-process`, `--steps … --save-object`) as a new list element `$spicule_tracks`, so a later session shows them with Q right after opening, and further minimisation appends to them.
+- `$spicule_tracks` is a list with one entry per chain member: `NULL`, or a numeric matrix [m, 3] with columns snapshot, u, v (one row per tip; a snapshot without tips is a row with u = v = NA). In R: `split(as.data.frame(x), x[, 1])` gives the tips per snapshot.
+- The window records the tips after every step. `--steps` does too. `--overall-process` records them every 2nd step of each member (counted over all step groups) and after the last step of each group, so tracks stay continuous also over multi-step Newton runs.
+- Ctrl+Z removes the snapshot with its step. `--keep` and inserted members (Shift+I, `I<k>`) keep the tracks of their members; a new member starts without.
 
 The port is checked against the reference values in `Spicules.R` (D2E22p series):
 

@@ -172,10 +172,10 @@ pub struct View {
     /// (key, number of tracks, snapshots, surface polylines)
     tracks_cache: Option<(u64, usize, usize, Arc<Vec<Vec<[f32; 3]>>>)>,
     /// spicule tip parameters per minimisation step of the current shape (copied with the trace)
-    tips_cache: Vec<Vec<[f64; 2]>>,
+    tips_cache: Vec<Option<Vec<[f64; 2]>>>,
     /// trace and tips copied by the minimisation thread after each step (the session is locked again at once
     /// for the next step, so the window would miss it)
-    min_live: Arc<Mutex<Option<(usize, Vec<crate::minimize::TraceRow>, Vec<Vec<[f64; 2]>>)>>>,
+    min_live: Arc<Mutex<Option<(usize, Vec<crate::minimize::TraceRow>, Vec<Option<Vec<[f64; 2]>>>)>>>,
     min_status: Arc<Mutex<Option<String>>>,
     min_busy: bool,
     /// repeat count typed as digits before s / S / n (e.g. "9S": 9 x PRSD_BB)
@@ -385,7 +385,7 @@ impl View {
             match ses.try_lock() {
                 Ok(g) => {
                     self.trace_cache = Some((self.shape, g.trace.clone()));
-                    self.tips_cache = g.tips.iter().flatten().cloned().collect();
+                    self.tips_cache = g.tips.clone();
                 }
                 // a step is running on this shape: keep the last copy (the monitor stays visible)
                 Err(_) => {
@@ -553,7 +553,7 @@ impl View {
                             g.tips[k - 1] = Some(sp.tips_uv.clone());
                         }
                         // hand the trace to the window (|Gp| monitor and tracks updated every step)
-                        *live.lock().unwrap() = Some((j, g.trace.clone(), g.tips.iter().flatten().cloned().collect()));
+                        *live.lock().unwrap() = Some((j, g.trace.clone(), g.tips.clone()));
                     }
                     println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}{tag}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
                     if let Some(f) = &nf {
@@ -598,15 +598,63 @@ impl View {
             self.message = Some("a minimisation step is still running".into());
             return Resp::redraw();
         }
-        let base = self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name));
+        let base = doc.tagged_path(&self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name)));
         let out = crate::modified_path(&base, doc.object_ext());
         self.message = Some(match doc.save_object(&out) {
             Ok(0) => format!("saved {} (unchanged: no shape was minimised)", out.display()),
+            Ok(k) if doc.restructured() => format!(
+                "saved {} ({} members: {} inserted, {} removed, {k} with new coefficients; stored per-member results such as $Newton refer to the old chain)",
+                out.display(),
+                doc.n_shapes(),
+                doc.n_inserted(),
+                doc.n_removed()
+            ),
             Ok(k) => format!("saved {} ({k} shape(s) with new coefficients)", out.display()),
             Err(e) => format!("not saved: {e}"),
         });
         println!("{}", self.message.as_deref().unwrap_or(""));
         Resp::redraw()
+    }
+
+    /// Shift+I: insert a member between the current one and the next (C0 and coefficients: means of the two)
+    fn insert_frame(&mut self) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        let j = self.shape;
+        match doc.insert_after(j) {
+            Ok(nd) => {
+                if let Some(c) = self.prefetch.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                let nd = Arc::new(nd);
+                let c0 = nd.c0(j + 1);
+                let n = nd.n_shapes();
+                self.doc = Some(nd);
+                self.pending.clear();
+                self.trace_cache = None;
+                self.tips_cache.clear();
+                self.tracks_cache = None;
+                self.playing = false;
+                let r = self.set_shape(j as isize + 1);
+                self.start_prefetch();
+                self.message = Some(format!(
+                    "inserted member {} / {n} (C0 = {}, mean of {} and {}): minimise it, V saves",
+                    j + 2,
+                    crate::rser::fmt_g(c0),
+                    j + 1,
+                    j + 3
+                ));
+                println!("{}", self.message.as_deref().unwrap_or(""));
+                Resp { redraw: true, title: true, ..r }
+            }
+            Err(e) => {
+                self.message = Some(format!("cannot insert: {e}"));
+                Resp::redraw()
+            }
+        }
     }
 
     /// write the current coefficients of the shape as .rds (matrix [K, 3], attribute C0) next to the file
@@ -780,6 +828,7 @@ impl View {
                     self.field = self.field.next();
                     Resp::redraw()
                 }
+                'I' if m.shift => self.insert_frame(),
                 'I' => {
                     self.show_info = !self.show_info;
                     Resp::redraw()
@@ -918,7 +967,7 @@ impl View {
         self.profile = None;
         if let (Some(r), Some(d)) = (plot_rect, &doc) {
             if has_trace {
-                self.draw_trace(&mut g, r, fh, dark);
+                self.draw_trace(&mut g, d, r, fh, dark);
             } else {
                 self.draw_profile(&mut g, d, r, fh, dark);
             }
@@ -938,7 +987,8 @@ impl View {
                                 if let Some(v) = d.view(self.shape) {
                                     let e = &v.energy;
                                     lines.push(format!("{}   C0 = {}", d.shape_label(self.shape), crate::rser::fmt_g(set.c0[self.shape])));
-                                    lines.push(format!("E/Es = {}   v = {}", crate::rser::fmt_g(e.e_es), crate::rser::fmt_g(e.v_red)));
+                                    lines.push(format!("E = {} aJ", crate::rser::fmt_sig(e.e, 15)));
+                                    lines.push(format!("v = {}", crate::rser::fmt_g(e.v_red)));
                                     if let Some(gn) = d.cached_grad(self.shape) {
                                         lines.push(format!("|Gp| = {}", crate::rser::fmt_g(gn.gp)));
                                     }
@@ -960,7 +1010,7 @@ impl View {
                                 }
                                 if let Some((_, tr)) = self.trace_cache.as_ref().filter(|t| t.0 == self.shape) {
                                     if let Some(r) = tr.last() {
-                                        lines.push(format!("min. step {} ({}): E/Es {:.10}  |Gp| {:.3e}  max|c| {:.1e}", r.step, r.method, r.e_es, r.gpn, r.cmax));
+                                        lines.push(format!("min. step {} ({}): E = {} aJ  |Gp| {:.3e}  max|c| {:.1e}", r.step, r.method, crate::rser::fmt_sig(r.e_es * set.par.es, 15), r.gpn, r.cmax));
                                     }
                                 }
                             }
@@ -1172,10 +1222,10 @@ impl View {
     fn track_snaps(&self, d: &Doc) -> Vec<Vec<[f64; 2]>> {
         if self.tracks_frames {
             (0..d.n_shapes()).filter_map(|k| d.cached_spicules(k).map(|sp| sp.tips_uv.clone())).collect()
-        } else if self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape) {
-            self.tips_cache.clone()
         } else {
-            Vec::new()
+            // recorded in the file ($spicule_tracks), then this session's steps
+            let cur: Vec<Vec<[f64; 2]>> = if self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape) { self.tips_cache.iter().flatten().cloned().collect() } else { Vec::new() };
+            d.tips_history(self.shape, &cur)
         }
     }
 
@@ -1216,8 +1266,13 @@ impl View {
     }
 
     /// minimisation trace of the current shape: log10 |Gp| per step (points coloured by method)
-    fn draw_trace(&mut self, g: &mut Image, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
-        let Some((_, tr)) = self.trace_cache.clone() else { return };
+    fn draw_trace(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
+        let Some((_, tr0)) = self.trace_cache.clone() else { return };
+        // earlier sessions recorded in the file, then this one
+        let tr = d.trace_history(self.shape, &tr0, &self.tips_cache);
+        if tr.is_empty() {
+            return;
+        }
         let (rx, ry, rw, rh) = r;
         let (fg, grid) = if dark { (0xF0F0F0u32, 0x404048u32) } else { (0x202020u32, 0xD8D8DCu32) };
         let (fsize, ssize) = (fh as f32, (fh - 3).max(11) as f32);
@@ -1261,6 +1316,46 @@ impl View {
             text(g, x0 - 6, y - fh / 2 + 1, &format!("1e{}", e as i64), ssize, FontKind::Normal, fg, Align::Right);
             e += step;
         }
+        // restarts (a new session continues an earlier one): dashed vertical line
+        for k in 1..n {
+            if tr[k].session != tr[k - 1].session {
+                let x = px(k - 1);
+                let mut y = y0;
+                while y < y1 {
+                    for yy in y..(y + 4).min(y1) {
+                        put(g, x, yy, if dark { 0x8090A0 } else { 0x7080A0 });
+                    }
+                    y += 8;
+                }
+                text(g, x + 3, y0 + 2, "restart", ssize, FontKind::Normal, if dark { 0x8090A0 } else { 0x7080A0 }, Align::Left);
+            }
+        }
+        // spicule count: label at the first known value, orange tick and new count where it changes
+        let orange = 0xD07010u32;
+        let mut prev: Option<usize> = None;
+        let mut last_label: Option<i32> = None;
+        for (k, t) in tr.iter().enumerate() {
+            let Some(c) = t.nsp else { continue };
+            if prev != Some(c) {
+                let x = px(k);
+                for yy in y1 - 14..=y1 {
+                    put(g, x, yy, orange);
+                    put(g, x + 1, yy, orange);
+                }
+                if prev.is_some() {
+                    let mut y = y0;
+                    while y < y1 - 14 {
+                        put(g, x, y, orange);
+                        y += 3;
+                    }
+                }
+                if last_label.map_or(true, |l| x - l > 34) {
+                    text(g, x + 3, y1 - 16 - fh, &format!("{c} sp"), ssize, FontKind::Normal, orange, Align::Left);
+                    last_label = Some(x);
+                }
+                prev = Some(c);
+            }
+        }
         let mut last: Option<(i32, i32)> = None;
         for (k, t) in tr.iter().enumerate() {
             let p = (px(k), py(lg[k]));
@@ -1276,7 +1371,7 @@ impl View {
         }
         if let Some(t) = tr.last() {
             let first = &tr[0];
-            text(g, rx + 14, ry + 8 + if compact { fh + 5 } else { 2 * (fh + 5) }, &format!("step {}: E/Es {:.10} ({:+.3e})", t.step, t.e_es, t.e_es - first.e_es), fsize, FontKind::Normal, 0xD03020, Align::Left);
+            text(g, rx + 14, ry + 8 + if compact { fh + 5 } else { 2 * (fh + 5) }, &format!("step {} (run {}): E/Es {:.10} ({:+.3e})", n - 1, t.session, t.e_es, t.e_es - first.e_es), fsize, FontKind::Normal, 0xD03020, Align::Left);
         }
         if self.min_busy && !compact {
             if let Some(st) = self.min_status.lock().unwrap().clone() {

@@ -393,6 +393,7 @@ pub struct ShapeEval {
 }
 
 /// SEN reference per grid point: gi11, gi12 (already x2 as in R: -2F/D), gi22, dA
+#[derive(Clone, Debug)]
 pub(crate) struct RefPt {
     pub(crate) gi11: f64,
     pub(crate) gi12: f64,
@@ -400,6 +401,7 @@ pub(crate) struct RefPt {
     pub(crate) da: f64,
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub basis: Basis,
     pub grid: Grid,

@@ -26,8 +26,11 @@ options
   --theta DEG        azimuth (default 0)
   --phi DEG          elevation in view_matrix() convention (default -60)
   --plot Q           quantity of the chain plot: ees (E/Es, default), wb, ws, c, v, nsp (spicules)
-  --steps SEQ        minimisation steps on --shape without window, e.g. s,s,S,n,n (s PRSD step, S PRSD_BB
-                     10 steps, n Newton with finite-difference Hessian, N Newton with exact Hessian), prints the trace
+  --steps SEQ        minimisation steps on --shape without window, e.g. s,s,S,n,n or 5S,3N (s PRSD step,
+                     S PRSD_BB 10 steps, n Newton with finite-difference Hessian, N Newton with exact Hessian; a
+                     count repeats), prints the trace. I<k> inserts a member between k and k+1 (I alone: after
+                     the member being minimised); the following steps minimise the new member, e.g.
+                     --shape 10 --steps 5N,I10,5N
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
@@ -36,7 +39,17 @@ options
                      <file>-overall-<command>.qs2 next to the input (RData input: .RData); the file is also
                      written after each member, so an interrupted run keeps the finished ones
   --overall-command SEQ  steps for --overall-process (implies it), counts as typed in the window:
-                     e.g. 9000S,20N = 9000 x S (PRSD_BB, 10 steps each), then 20 x N (default 1000S)
+                     e.g. 9000S,20N = 9000 x S (PRSD_BB, 10 steps each), then 20 x N (default 1000S).
+                     I<k> inserts a member between k and k+1 (numbering at that point of the sequence), e.g.
+                     I10,9000S,20N; steps before an I run on all members first, the I uses their results
+  --keep SPEC        keep only some chain members, remove the others (before anything else runs):
+                     C0:A,B  members with A <= C0 <= B, e.g. --keep C0:10.232143,11.23932
+                     N:LIST  members by number (1-based, as in the file), e.g. --keep N:1,32,128 or N:1-10,20
+                     The window, --steps, --overall-process and --insert-after then work on the kept chain;
+                     files saved with V or --overall-process carry the selection in the name (-keep-C0_A_B)
+  --insert-after K   insert a chain member between members K and K+1 (1-based, as numbered in the file; may be
+                     repeated): C0 and coefficients are the means of the two. Combine with --steps / --shape,
+                     --overall-process, --show, or --save-object FILE to write the longer chain
   --thumb SIZE OUT   thumbnail PNG (first shape, transparent background, no text) -- for file managers
   --tips             mark the spicule tips in the PNG
   --la K             render the K-th coefficient snapshot of $LA instead of a main shape
@@ -49,6 +62,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   left+middle drag: move a cross-section plane in screen depth (drag up = deeper) | X: section on/off
   Shift+Left/Right: coefficient snapshots in $LA (if present)
   s / S / n: minimisation step (PRSD, PRSD_BB, Newton) | Ctrl+Z undo | V: save the object | Ctrl+E: save .rds
+  Shift+I: insert a chain member after the current one (C0 and coefficients: means of it and the next)
   Left/Right, PgUp/PgDn, Home/End: member | Space: play chain | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
@@ -75,10 +89,12 @@ pub struct Opts {
     pub save_object: Option<PathBuf>,
     pub thumb: Option<(usize, PathBuf)>,
     pub overall: Option<String>,
+    pub insert_after: Vec<usize>,
+    pub keep: Option<String>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None };
+    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -125,6 +141,8 @@ fn parse_args() -> Result<Opts, String> {
                 }
             }
             "--overall-command" => o.overall = Some(val(&mut i)?),
+            "--keep" => o.keep = Some(val(&mut i)?),
+            "--insert-after" => o.insert_after.push(val(&mut i)?.parse().map_err(|_| "--insert-after K")?),
             "--show" => o.show = true,
             "--save-object" => o.save_object = Some(PathBuf::from(val(&mut i)?)),
             "--save-rds" => o.save_rds = Some(PathBuf::from(val(&mut i)?)),
@@ -251,40 +269,131 @@ fn run() -> i32 {
             return 1;
         }
     };
+    let mut doc = doc;
+    if let Some(spec) = &o.keep {
+        match keep_members(&doc, spec) {
+            Ok((sel, tag)) => match doc.keep(&sel, &tag) {
+                Ok(d) => {
+                    println!("--keep {spec}: {} of {} members kept: {}", sel.len(), doc.n_shapes(), sel.iter().map(|j| format!("{} (C0 {})", j + 1, memrbcv_core::rser::fmt_g(doc.c0(*j)))).collect::<Vec<_>>().join(", "));
+                    doc = Arc::new(d);
+                }
+                Err(e) => {
+                    eprintln!("error: --keep {spec}: {e}");
+                    return 2;
+                }
+            },
+            Err(e) => {
+                eprintln!("error: --keep {spec}: {e}");
+                return 2;
+            }
+        }
+    }
+    if !o.insert_after.is_empty() {
+        // from the last position backwards, so the numbers refer to the file
+        let mut ks = o.insert_after.clone();
+        ks.sort_unstable();
+        ks.dedup();
+        for &k in ks.iter().rev() {
+            match doc.insert_after(k.max(1) - 1) {
+                Ok(d) => {
+                    println!("inserted a member after member {k}: C0 = {}", memrbcv_core::rser::fmt_g(d.c0(k)));
+                    doc = Arc::new(d);
+                }
+                Err(e) => {
+                    eprintln!("error: --insert-after {k}: {e}");
+                    return 1;
+                }
+            }
+        }
+    }
+    if !o.insert_after.is_empty() || o.keep.is_some() {
+        if o.steps.is_none() && o.overall.is_none() {
+            if let Some(f) = &o.save_object {
+                return match doc.save_object(f) {
+                    Ok(_) => {
+                        println!("written {} ({} members: {} inserted, {} removed)", f.display(), doc.n_shapes(), doc.n_inserted(), doc.n_removed());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                };
+            }
+        }
+    }
     if let Some(cmd) = &o.overall {
         return overall_process(&doc, &file, cmd);
     }
     if let Some(seq) = &o.steps {
-        let j = o.shape.clamp(1, doc.n_shapes().max(1)) - 1;
-        let Some(mm) = doc.min_model() else {
+        let ops = match parse_seq(seq, "--steps") {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        };
+        let mut j = o.shape.clamp(1, doc.n_shapes().max(1)) - 1;
+        // the model stays the same when members are inserted
+        let doc_mm = doc.clone();
+        let Some(mm) = doc_mm.min_model() else {
             eprintln!("error: no shape to minimise");
             return 1;
         };
-        println!("minimising {} on {}", doc.shape_label(j), mm.info);
-        let Some(ses_arc) = doc.session(j) else { return 1 };
-        let mut ses = ses_arc.lock().unwrap();
-        println!("target Area {} Volume {} ({})", ses.target[0], ses.target[1], if ses.target_from_file { "$target" } else { "current values" });
-        if let Some(c) = ses.target_c {
-            println!("third constraint: C = {c} (inner frame {} of a chain with equal C0)", j + 1);
-        }
         let pr = |r: &memrbcv_core::minimize::TraceRow| println!("{:>4} {:<10} E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:>7.2}s  {}", r.step, r.method, r.e_es, r.gpn, r.cmax, r.seconds, r.info);
-        pr(&ses.trace[0].clone());
-        for c in seq.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
-            let quiet = |_: &str| {};
-            let r = match c {
-                "s" => ses.prsd_step(mm, &quiet),
-                "S" => ses.prsd_bb(mm, &quiet),
-                "n" => ses.newton_fd(mm, &quiet),
-                "N" => ses.newton_exact(mm, &quiet),
-                _ => {
-                    eprintln!("unknown step '{c}' (s, S, n, N)");
-                    continue;
+        // start minimising member j: its session, targets and start row
+        let begin = |doc: &Arc<Doc>, j: usize| -> Option<Arc<std::sync::Mutex<memrbcv_core::minimize::Session>>> {
+            println!("minimising {} (C0 {}) on {}", doc.shape_label(j), memrbcv_core::rser::fmt_g(doc.c0(j)), mm.info);
+            let sa = doc.session(j)?;
+            let ses = sa.lock().unwrap();
+            println!("target Area {} Volume {} ({})", ses.target[0], ses.target[1], if ses.target_from_file { "$target" } else { "current values" });
+            if let Some(c) = ses.target_c {
+                println!("third constraint: C = {c} (inner frame {} of a chain with equal C0)", j + 1);
+            }
+            pr(ses.trace.last().unwrap());
+            let mut ses = ses;
+            if ses.tips.is_empty() {
+                record_tips(doc, j, &mut ses);
+            }
+            drop(ses);
+            Some(sa)
+        };
+        let Some(mut ses_arc) = begin(&doc, j) else { return 1 };
+        for op in ops {
+            match op {
+                Op::Insert(k) => {
+                    // insert after member k (default: after the one being minimised) from the current coefficients;
+                    // the following steps minimise the new member
+                    let k = k.unwrap_or(j + 1);
+                    doc.set_coef(j, Some(ses_arc.lock().unwrap().a.clone()));
+                    match doc.insert_after(k - 1) {
+                        Ok(d) => {
+                            doc = Arc::new(d);
+                            println!("inserted member {} / {} between {k} and {} (C0 and coefficients: means of the two)", k + 1, doc.n_shapes(), k + 2);
+                            j = k;
+                            let Some(sa) = begin(&doc, j) else { return 1 };
+                            ses_arc = sa;
+                        }
+                        Err(e) => eprintln!("I{k}: {e}"),
+                    }
                 }
-            };
-            pr(&r);
+                Op::Step(count, k) => {
+                    let quiet = |_: &str| {};
+                    let mut ses = ses_arc.lock().unwrap();
+                    for _ in 0..count {
+                        let r = match k {
+                            's' => ses.prsd_step(mm, &quiet),
+                            'S' => ses.prsd_bb(mm, &quiet),
+                            'n' => ses.newton_fd(mm, &quiet),
+                            _ => ses.newton_exact(mm, &quiet),
+                        };
+                        record_tips(&doc, j, &mut ses);
+                        pr(&r);
+                    }
+                }
+            }
         }
-        doc.set_coef(j, Some(ses.a.clone()));
-        drop(ses);
+        doc.set_coef(j, Some(ses_arc.lock().unwrap().a.clone()));
         #[cfg(any(windows, target_os = "linux"))]
         if o.show {
             gui::run_window(Some(doc.clone()), o.field, j, o.theta, o.phi, Some(file.clone()), o.plot);
@@ -292,6 +401,7 @@ fn run() -> i32 {
         }
         if let Some(f) = &o.save_object {
             match doc.save_object(f) {
+                Ok(k) if doc.restructured() => println!("written {} ({} members: {} inserted, {} removed, {k} with new coefficients)", f.display(), doc.n_shapes(), doc.n_inserted(), doc.n_removed()),
                 Ok(k) => println!("written {} ({k} shape(s) with new coefficients)", f.display()),
                 Err(e) => eprintln!("error: {e}"),
             }
@@ -375,24 +485,56 @@ fn run() -> i32 {
     0
 }
 
-/// parse "9000S,20N" into [(9000, 'S'), (20, 'N')]
-fn parse_overall(cmd: &str) -> Result<Vec<(u64, char)>, String> {
+/// one item of a step sequence
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    /// count x key (s, S, n, N)
+    Step(u64, char),
+    /// insert a member after member k (1-based, numbering of the chain at that point); None: after the current one
+    Insert(Option<usize>),
+}
+
+/// parse "I10,9000S,20N" (items separated by commas / blanks; a count before s, S, n, N repeats it, as typed in
+/// the window; "I<k>" inserts a member between k and k + 1)
+fn parse_seq(cmd: &str, opt: &str) -> Result<Vec<Op>, String> {
     let mut out = Vec::new();
     for item in cmd.split([',', ' ', ';']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        if let Some(rest) = item.strip_prefix(['I', 'i']) {
+            let k = if rest.is_empty() {
+                None
+            } else {
+                let k: usize = rest.parse().map_err(|_| format!("{opt}: bad member number in '{item}'"))?;
+                if k == 0 {
+                    return Err(format!("{opt}: '{item}': members are numbered from 1"));
+                }
+                Some(k)
+            };
+            out.push(Op::Insert(k));
+            continue;
+        }
         let k = item.chars().last().unwrap();
         if !matches!(k, 's' | 'S' | 'n' | 'N') {
-            return Err(format!("--overall-command: '{item}' must end with s, S, n or N"));
+            return Err(format!("{opt}: '{item}' must be a step (s, S, n, N with optional count) or I<k>"));
         }
         let num = &item[..item.len() - 1];
-        let c: u64 = if num.is_empty() { 1 } else { num.parse().map_err(|_| format!("--overall-command: bad count in '{item}'"))? };
+        let c: u64 = if num.is_empty() { 1 } else { num.parse().map_err(|_| format!("{opt}: bad count in '{item}'"))? };
         if c > 0 {
-            out.push((c, k));
+            out.push(Op::Step(c, k));
         }
     }
     if out.is_empty() {
-        return Err("--overall-command: no steps".into());
+        return Err(format!("{opt}: no steps"));
     }
     Ok(out)
+}
+
+fn step_name(k: char) -> &'static str {
+    match k {
+        's' => "PRSD step",
+        'S' => "PRSD_BB (10 steps)",
+        'n' => "Newton FD",
+        _ => "Newton exact HVP",
+    }
 }
 
 /// `<stem>-overall-<command>.<ext>` next to the input (`-2`, `-3`, ... if it exists)
@@ -409,16 +551,22 @@ fn overall_path(p: &std::path::Path, cmd: &str, ext: &str) -> PathBuf {
     unreachable!()
 }
 
-/// minimise every chain member with the step sequence, then save the whole object (key V)
-fn overall_process(doc: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
-    let seq = match parse_overall(cmd) {
+/// minimise every chain member with the step groups between insertions, insert members where I<k> stands, and
+/// save the whole object (key V) after each member and at the end
+fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
+    let seq = match parse_seq(cmd, "--overall-command") {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
         }
     };
-    let Some(mm) = doc.min_model() else {
+    if seq.iter().any(|o| matches!(o, Op::Insert(None))) {
+        eprintln!("error: --overall-command: I needs a member number, e.g. I10 (insert between 10 and 11)");
+        return 2;
+    }
+    let mut doc = doc0.clone();
+    let Some(mm) = doc0.min_model() else {
         eprintln!("error: no shape to minimise");
         return 1;
     };
@@ -426,27 +574,76 @@ fn overall_process(doc: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
         eprintln!("error: this format (qdata) cannot be written back");
         return 1;
     }
-    let out = overall_path(file, cmd, doc.object_ext());
-    let n = doc.n_shapes();
-    let name = |k: char| match k {
-        's' => "PRSD step",
-        'S' => "PRSD_BB (10 steps)",
-        'n' => "Newton FD",
-        _ => "Newton exact HVP",
-    };
-    println!("overall process: {} member(s) of {} on {}", n, doc.name, mm.info);
-    println!("command {cmd}: {}", seq.iter().map(|(c, k)| format!("{c} x {}", name(*k))).collect::<Vec<_>>().join(", then "));
+    let out = overall_path(&doc.tagged_path(file), cmd, doc.object_ext());
+    println!("overall process: {} member(s) of {} on {}", doc.n_shapes(), doc.name, mm.info);
+    let desc: Vec<String> = seq
+        .iter()
+        .map(|o| match o {
+            Op::Step(c, k) => format!("{c} x {}", step_name(*k)),
+            Op::Insert(k) => format!("insert a member after member {}", k.unwrap_or(0)),
+        })
+        .collect();
+    println!("command {cmd}: {}", desc.join(", then "));
     println!("output: {}", out.display());
     let t_all = std::time::Instant::now();
+    // split into stages: step groups run on every member; insertions between them
+    let mut stage: Vec<(u64, char)> = Vec::new();
+    let mut ops = seq.clone();
+    ops.push(Op::Insert(Some(0))); // end marker
+    let n_ops = ops.len();
+    for (oi, op) in ops.into_iter().enumerate() {
+        match op {
+            Op::Step(c, k) => stage.push((c, k)),
+            Op::Insert(k) => {
+                if !stage.is_empty() {
+                    if let Err(code) = run_stage(&doc, mm, &stage, &out) {
+                        return code;
+                    }
+                    stage.clear();
+                }
+                if oi + 1 == n_ops {
+                    break;
+                }
+                let k = k.unwrap_or(1);
+                match doc.insert_after(k - 1) {
+                    Ok(d) => {
+                        doc = Arc::new(d);
+                        println!("\n== inserted member {} / {} between {k} and {}: C0 = {} (means of the two)", k + 1, doc.n_shapes(), k + 2, memrbcv_core::rser::fmt_g(doc.c0(k)));
+                        if let Err(e) = doc.save_object(&out) {
+                            eprintln!("error: {}: {e}", out.display());
+                            return 1;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: I{k}: {e}");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("done in {:.1} s: {} ({} members{})", t_all.elapsed().as_secs_f64(), out.display(), doc.n_shapes(), if doc.restructured() { format!(": {} inserted, {} removed", doc.n_inserted(), doc.n_removed()) } else { String::new() });
+    0
+}
+
+/// one stage of the overall process: the step groups on every member, a checkpoint save after each
+fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u64, char)], out: &std::path::Path) -> Result<(), i32> {
+    let n = doc.n_shapes();
     let mut summary: Vec<String> = Vec::new();
     for j in 0..n {
         let Some(ses_arc) = doc.session(j) else { continue };
         let mut ses = ses_arc.lock().unwrap();
         let t0 = std::time::Instant::now();
-        let first = ses.trace[0].clone();
-        println!("\n== {} (C0 {}){}: start E/Es {:.10}  |Gp| {:.4e}", doc.shape_label(j), doc.c0(j), if ses.target_c.is_some() { ", constraints A, V, C" } else { "" }, first.e_es, first.gpn);
+        let first = ses.trace.last().cloned().unwrap_or_else(|| ses.trace[0].clone());
+        println!("\n== {} (C0 {}){}{}: start E/Es {:.10}  |Gp| {:.4e}", doc.shape_label(j), memrbcv_core::rser::fmt_g(doc.c0(j)), if doc.is_inserted(j) { ", inserted" } else { "" }, if ses.target_c.is_some() { ", constraints A, V, C" } else { "" }, first.e_es, first.gpn);
+        if ses.tips.is_empty() {
+            record_tips(doc, j, &mut ses);
+        }
         let quiet = |_: &str| {};
-        for &(count, k) in &seq {
+        // spicule tips are recorded every 2nd step of the member (counted over all groups) and after the last
+        // step of each group
+        let mut nstep: u64 = 0;
+        'groups: for &(count, k) in stage {
             // a progress line about every 5 % of a long group, and the last step
             let every = (count / 20).max(1);
             for i in 1..=count {
@@ -456,30 +653,84 @@ fn overall_process(doc: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
                     'n' => ses.newton_fd(mm, &quiet),
                     _ => ses.newton_exact(mm, &quiet),
                 };
+                nstep += 1;
+                if nstep % 2 == 0 || i == count {
+                    record_tips(doc, j, &mut ses);
+                }
                 if i % every == 0 || i == count {
                     println!("  {k} {i:>6}/{count}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:>7.1}s  {}", r.e_es, r.gpn, r.cmax, t0.elapsed().as_secs_f64(), r.info);
                 }
                 if !r.e_es.is_finite() || !r.gpn.is_finite() {
                     eprintln!("  non-finite energy or gradient: stopping this member");
-                    break;
+                    break 'groups;
                 }
             }
         }
         let last = ses.trace.last().cloned().unwrap_or(first.clone());
         doc.set_coef(j, Some(ses.a.clone()));
         drop(ses);
-        summary.push(format!("{:>4}  {:>8}  {:.10}  {:.10}  {:.3e}  {:.3e}  {:>8.1}", j + 1, memrbcv_core::rser::fmt_g(doc.c0(j)), first.e_es, last.e_es, first.gpn, last.gpn, t0.elapsed().as_secs_f64()));
+        summary.push(format!("{:>4}{} {:>8}  {:.10}  {:.10}  {:.3e}  {:.3e}  {:>8.1}", j + 1, if doc.is_inserted(j) { "*" } else { " " }, memrbcv_core::rser::fmt_g(doc.c0(j)), first.e_es, last.e_es, first.gpn, last.gpn, t0.elapsed().as_secs_f64()));
         // checkpoint: the object with all members finished so far
-        if let Err(e) = doc.save_object(&out) {
+        if let Err(e) = doc.save_object(out) {
             eprintln!("error: {}: {e}", out.display());
-            return 1;
+            return Err(1);
         }
         println!("  saved {} ({} of {n} member(s) done)", out.display(), j + 1);
     }
-    println!("\nmember        C0  E/Es start     E/Es end       |Gp| start  |Gp| end    seconds");
+    println!("\nmember         C0  E/Es start     E/Es end       |Gp| start  |Gp| end    seconds   (* inserted)");
     for l in &summary {
         println!("{l}");
     }
-    println!("done in {:.1} s: {}", t_all.elapsed().as_secs_f64(), out.display());
-    0
+    Ok(())
+}
+
+/// members selected by --keep ("C0:A,B" or "N:1,32,128" / "N:1-10,20"), 0-based, and the file-name tag
+fn keep_members(doc: &Doc, spec: &str) -> Result<(Vec<usize>, String), String> {
+    let (kind, list) = spec.split_once(':').ok_or("expected C0:A,B or N:LIST")?;
+    let n = doc.n_shapes();
+    let items: Vec<&str> = list.split([',', ' ', ';']).map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+    let sel: Vec<usize> = match kind.trim().to_ascii_uppercase().as_str() {
+        "C0" => {
+            if items.len() != 2 {
+                return Err("C0: needs two values A,B (the range A <= C0 <= B)".into());
+            }
+            let a: f64 = items[0].parse().map_err(|_| format!("bad number {}", items[0]))?;
+            let b: f64 = items[1].parse().map_err(|_| format!("bad number {}", items[1]))?;
+            let (lo, hi) = (a.min(b), a.max(b));
+            let tol = 1e-12 * lo.abs().max(hi.abs()).max(1.0);
+            (0..n).filter(|&j| doc.c0(j) >= lo - tol && doc.c0(j) <= hi + tol).collect()
+        }
+        "N" => {
+            let mut v = Vec::new();
+            for it in &items {
+                let (a, b) = match it.split_once('-') {
+                    Some((a, b)) => (a, b),
+                    None => (*it, *it),
+                };
+                let a: usize = a.trim().parse().map_err(|_| format!("bad member number {it}"))?;
+                let b: usize = b.trim().parse().map_err(|_| format!("bad member number {it}"))?;
+                if a == 0 || b < a || b > n {
+                    return Err(format!("member {it} is not in 1 .. {n}"));
+                }
+                v.extend(a - 1..b);
+            }
+            v
+        }
+        _ => return Err("expected C0:A,B or N:LIST".into()),
+    };
+    if sel.is_empty() {
+        return Err(format!("no member selected (C0 of the chain: {} .. {})", memrbcv_core::rser::fmt_g(doc.c0(0)), memrbcv_core::rser::fmt_g(doc.c0(n.saturating_sub(1)))));
+    }
+    let tag: String = format!("keep-{}_{}", kind.trim(), items.join("_")).chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
+    Ok((sel, tag))
+}
+
+/// spicule tips of member j after the last step (recorded with the trace; saved as $spicule_tracks)
+fn record_tips(doc: &Doc, j: usize, ses: &mut memrbcv_core::minimize::Session) {
+    doc.set_coef(j, Some(ses.a.clone()));
+    if let Some(sp) = doc.spicules(j) {
+        let k = ses.trace.len();
+        ses.tips.resize(k, None);
+        ses.tips[k - 1] = Some(sp.tips_uv.clone());
+    }
 }

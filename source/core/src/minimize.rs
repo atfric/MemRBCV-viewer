@@ -11,6 +11,7 @@
 use crate::geom::{pinv_sym, Basis, Grid, Model};
 use crate::shapes::ShapeSet;
 
+#[derive(Clone)]
 pub struct MinModel {
     pub model: Model,
     /// Sobolev weights per coefficient row (S = diag(wf), broadcast over x, y, z)

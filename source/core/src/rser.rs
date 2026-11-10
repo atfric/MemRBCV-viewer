@@ -219,6 +219,19 @@ fn trunc(s: &str, n: usize) -> String {
     if s.chars().count() > n { format!("{}...", s.chars().take(n).collect::<String>()) } else { s.to_string() }
 }
 
+/// `x` with `sig` significant figures (fixed point; scientific for very large or small magnitudes)
+pub fn fmt_sig(x: f64, sig: usize) -> String {
+    if !x.is_finite() || x == 0.0 {
+        return format!("{x}");
+    }
+    let mag = x.abs().log10().floor() as i32;
+    if mag >= sig as i32 || mag < -4 {
+        return format!("{:.*e}", sig.saturating_sub(1), x);
+    }
+    let dec = (sig as i32 - 1 - mag).max(0) as usize;
+    format!("{:.*}", dec, x)
+}
+
 pub fn fmt_g(x: f64) -> String {
     if x.is_nan() { return "NA".into() }
     if x == 0.0 { return "0".into() }
@@ -245,8 +258,11 @@ pub struct Unserializer<'a> {
     refs: Vec<RObj>,
     n_env: usize,
     depth: usize,
-    /// byte offset (in the stream) of the data of every double vector read, keyed by its node address
+    /// byte offset (in the stream) of the data of every double, integer and logical vector read, keyed by its
+    /// node address
     pub reals: std::collections::HashMap<usize, usize>,
+    /// positions of lists, character vectors and symbols, to add elements to a list when writing back
+    pub layout: Layout,
     pub version: i32,
     pub writer_version: String,
     pub encoding: String,
@@ -268,7 +284,7 @@ impl<'a> Unserializer<'a> {
             b"A\n" => return Err("ASCII serialization (ascii = TRUE) is not supported".into()),
             _ => return Err("not an R serialization stream".into()),
         };
-        let mut u = Unserializer { d, p: 2, xdr, refs: Vec::new(), n_env: 0, depth: 0, reals: std::collections::HashMap::new(), version: 0, writer_version: String::new(), encoding: String::new() };
+        let mut u = Unserializer { d, p: 2, xdr, refs: Vec::new(), n_env: 0, depth: 0, reals: std::collections::HashMap::new(), layout: Layout::default(), version: 0, writer_version: String::new(), encoding: String::new() };
         u.version = u.int()?;
         let wv = u.int()?;
         let _minv = u.int()?;
@@ -389,8 +405,10 @@ impl<'a> Unserializer<'a> {
             1 => {
                 let c = self.item()?;
                 let name = match &c.val { RVal::Char(Some(s)) => s.clone(), _ => String::new() };
-                let o = RNode::new(RVal::Sym(name));
+                let o = RNode::new(RVal::Sym(name.clone()));
                 self.refs.push(o.clone());
+                let idx = self.refs.len();
+                self.layout.syms.entry(name).or_insert((idx, self.p));
                 return Ok(o);
             }
             248 | 249 => {
@@ -416,6 +434,8 @@ impl<'a> Unserializer<'a> {
             _ => {}
         }
         let mut real_off: Option<usize> = None;
+        let mut str_span: Option<(usize, usize)> = None;
+        let mut list_span: Option<ListSpan> = None;
         let mut node = match ty {
             22 => {
                 let o = RNode::new(RVal::Other("externalptr"));
@@ -441,6 +461,7 @@ impl<'a> Unserializer<'a> {
             }
             10 | 13 => {
                 let n = self.length()?;
+                real_off = Some(self.p);
                 let v = self.ints(n)?;
                 RNode { val: if ty == 10 { RVal::Lgl(v) } else { RVal::Int(v) }, attr: vec![] }
             }
@@ -455,20 +476,29 @@ impl<'a> Unserializer<'a> {
                 RNode { val: RVal::Cplx(v.chunks(2).map(|c| (c[0], c[1])).collect()), attr: vec![] }
             }
             16 => {
+                let len_off = self.p;
                 let n = self.length()?;
                 let mut v = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
                     let c = self.item()?;
                     v.push(match &c.val { RVal::Char(s) => s.clone(), _ => None });
                 }
+                str_span = Some((len_off, self.p));
                 RNode { val: RVal::Str(v), attr: vec![] }
             }
             19 | 20 => {
+                let len_off = self.p;
                 let n = self.length()?;
                 let mut v = Vec::with_capacity(n.min(1 << 20));
+                let mut elems = Vec::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
+                    let (start, r0) = (self.p, self.refs.len());
                     let f = self.int()? as u32;
                     v.push(self.item_flags(f, depth + 1)?);
+                    elems.push((start, self.p, self.refs.len() - r0));
+                }
+                if ty == 19 {
+                    list_span = Some(ListSpan { len_off, elems, end: self.p });
                 }
                 RNode { val: if ty == 19 { RVal::List(v) } else { RVal::Other("expression") }, attr: vec![] }
             }
@@ -499,6 +529,12 @@ impl<'a> Unserializer<'a> {
         let rc = Rc::new(node);
         if let Some(o) = real_off {
             self.reals.insert(Rc::as_ptr(&rc) as usize, o);
+        }
+        if let Some(x) = str_span {
+            self.layout.strs.insert(Rc::as_ptr(&rc) as usize, x);
+        }
+        if let Some(x) = list_span {
+            self.layout.lists.insert(Rc::as_ptr(&rc) as usize, x);
         }
         Ok(rc)
     }
@@ -678,6 +714,35 @@ pub enum Container {
     RData(&'static str),
 }
 
+/// where a list (VECSXP) sits in the stream: offset of its length field, per element (start incl. its flags,
+/// end, reference-table entries it adds), and the end of the elements (start of its attributes)
+#[derive(Clone, Debug, Default)]
+pub struct ListSpan {
+    pub len_off: usize,
+    pub elems: Vec<(usize, usize, usize)>,
+    pub end: usize,
+}
+
+/// stream positions recorded while reading (keyed by node address, valid while the parsed object lives)
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub lists: std::collections::HashMap<usize, ListSpan>,
+    /// character vectors: (offset of the length field, end)
+    pub strs: std::collections::HashMap<usize, (usize, usize)>,
+    /// symbols: name -> (reference index, 1-based, of the first occurrence; stream offset after it)
+    pub syms: std::collections::HashMap<String, (usize, usize)>,
+}
+
+impl Layout {
+    fn shifted(&self, d: usize) -> Layout {
+        Layout {
+            lists: self.lists.iter().map(|(k, l)| (*k, ListSpan { len_off: l.len_off + d, elems: l.elems.iter().map(|e| (e.0 + d, e.1 + d, e.2)).collect(), end: l.end + d })).collect(),
+            strs: self.strs.iter().map(|(k, v)| (*k, (v.0 + d, v.1 + d))).collect(),
+            syms: self.syms.iter().map(|(k, v)| (k.clone(), (v.0, v.1 + d))).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Source {
     /// decompressed payload (for RData including the RDX magic)
@@ -686,6 +751,7 @@ pub struct Source {
     pub container: Container,
     /// node address -> byte offset of its double data in `payload` (valid while the parsed object lives)
     pub reals: std::collections::HashMap<usize, usize>,
+    pub layout: Layout,
 }
 
 impl Source {
@@ -843,10 +909,11 @@ pub fn load_bytes(d: &[u8]) -> Res<Loaded> {
                 let mut hdr = [0u8; 24];
                 hdr.copy_from_slice(&d[..24]);
                 let reals = std::mem::take(&mut u.reals);
+                let layout = std::mem::take(&mut u.layout);
                 let xdr = u.xdr;
                 let fmt = format!("qs2 v{} (zstd{}), R serialization v{} by R {}", d[4], if d[7] != 0 { ", shuffle" } else { "" }, u.version, u.writer_version);
                 drop(u);
-                return Ok(Loaded { obj, source: Some(Source { payload: s, xdr, container: Container::Qs2(hdr), reals }), obj_name: None, other_names: vec![], format: fmt });
+                return Ok(Loaded { obj, source: Some(Source { payload: s, xdr, container: Container::Qs2(hdr), reals, layout }), obj_name: None, other_names: vec![], format: fmt });
             }
             0xCD => return crate::qdata::load_qdata(d),
             0x0C => return Err("legacy 'qs' format (qs::qsave) is not supported; re-save with qs2::qs_save or saveRDS".into()),
@@ -871,7 +938,7 @@ pub fn load_bytes(d: &[u8]) -> Res<Loaded> {
         let others = names.iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, n)| n.clone()).collect();
         let reals = u.reals.iter().map(|(k, v)| (*k, v + 5)).collect();
         let xdr = u.xdr;
-        let src = Source { payload: raw.clone(), xdr, container: Container::RData(comp), reals };
+        let src = Source { payload: raw.clone(), xdr, container: Container::RData(comp), reals, layout: u.layout.shifted(5) };
         return Ok(Loaded { obj: objs[idx].clone(), source: Some(src), obj_name: Some(names[idx].clone()), other_names: others, format: fmt });
     }
     if raw.starts_with(b"RDA") {
@@ -881,9 +948,10 @@ pub fn load_bytes(d: &[u8]) -> Res<Loaded> {
     let obj = u.read()?;
     let fmt = format!("RDS ({}), R serialization v{} by R {}", comp, u.version, u.writer_version);
     let reals = std::mem::take(&mut u.reals);
+    let layout = std::mem::take(&mut u.layout);
     let xdr = u.xdr;
     drop(u);
-    Ok(Loaded { obj, source: Some(Source { payload: raw, xdr, container: Container::Rds(comp), reals }), obj_name: None, other_names: vec![], format: fmt })
+    Ok(Loaded { obj, source: Some(Source { payload: raw, xdr, container: Container::Rds(comp), reals, layout }), obj_name: None, other_names: vec![], format: fmt })
 }
 
 // ------------------------------------------------------------------------------------------------

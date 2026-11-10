@@ -1,0 +1,109 @@
+# MemRBCV viewer – specifications
+
+This document collects the requirements given for the MemRBCV viewer, grouped by topic. Each item names the key, option or file that implements it. The README describes how to use the viewer.
+
+## 1. Purpose and platforms
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 1.1 | A viewer for MemRBC objects of the R package MemRBCV, as a binary that runs without R, written in Rust. | Rust workspace in `source/` (crates `core`, `viewer`, `preview`) |
+| 1.2 | Windows Explorer preview pane with 3D controls, like the former Microsoft 3D (.obj) viewer. | `memrbcv_preview.dll` (COM preview handler and thumbnail provider) |
+| 1.3 | Standalone 3D viewer executable with text output of basic object information. | `memrbcv-view.exe`: window, plus the info table on the console |
+| 1.4 | Read the files that are mainly in qs2 format, as well as rds, RData and qdata. | R serialization reader in `core/src/rser.rs` and `qdata.rs` |
+| 1.5 | Ubuntu / Linux version with an installer, and the 3D window ported to Linux. | `bin/linux/memrbcv-view`, `linux/install.sh`, `linux/uninstall.sh` |
+
+## 2. Installation and repository
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 2.1 | Work in the git folder `AI/MemRBCV-viewer`, with a `.gitignore`. | Repository root |
+| 2.2 | `install.cmd` copies the folder to `C:\Program Files` and replaces existing files there when needed. | `install.cmd` / `install.ps1` |
+| 2.3 | Uninstalling releases the DLL, so the viewer folder can be deleted afterwards. | `DllCanUnloadNow` with busy counters |
+| 2.4 | Double-clicking a `.qs2` file opens the viewer. | File association in the installers |
+| 2.5 | The desktop icon is the user's echinocyte image (Echi-N18-C130.png), shown without the shortcut arrow. | `icons/`, `.memrbcv` desktop launcher |
+| 2.6 | `.qs2` files carry the same icon. | File type registration (Windows); MIME type and icon (Linux) |
+
+## 3. 3D view and mouse
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 3.1 | Show the chains of an object, not only the first shape. | ←/→, Home/End, energy plot |
+| 3.2 | Mouse rotation with y reversed, and later x reversed too. | Left drag |
+| 3.3 | Horizontal mouse movement rotates about the screen y axis (trackball-like). | Left drag |
+| 3.4 | Cross-section tool: shift a plane in screen depth with middle + left mouse button. | Left+middle drag; X toggles the section |
+| 3.5 | In the main information on the 3D graphics, the energy is printed only in aJ, with 15 significant figures; no normalised energy (E/Es) is printed. | Info panel lines "E = … aJ" and "min. step …: E = … aJ" |
+
+## 4. Chain display
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 4.1 | Instead of the play function alone: an energy plot next to the 3D view for chains with N > 1 (not a gallery). | Plot panel; click or drag selects a member; E cycles the quantity; P hides the plot |
+| 4.2 | Show the shapes of coefficient snapshots stored in the list `$LA`. | Shift+← / Shift+→ |
+
+## 5. Spicules
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 5.1 | N-spicules computation (port of MemRBC.CUDA `Chain_spicules`), with the spicule count shown in the viewer window. | Info panel; console table columns `Nsp …` |
+| 5.2 | Key to switch the tip marks off and on. | T |
+| 5.3 | The spicule count plot has integer tick lines on the horizontal axis. | Energy plot, quantity "number of spicules" |
+| 5.4 | Spicule tracks: the (u, v) paths of the tips drawn on the surface as green lines, switched on with Q and off with q. | Q / q |
+| 5.5 | Tracks across minimisation steps (the default), with Ctrl+Q switching between minimisation steps and chain frames. | Ctrl+Q |
+| 5.6 | Spicule tracks from the minimisation are recorded in the data, saved in the written qs2 file, and displayed with Q in later sessions. | `$spicule_tracks` |
+| 5.7 | In `--overall-process` the spicule tracking is done every 2nd step (important for multi-step Newton). | Tips recorded every 2nd step of each member and after the last step of each group |
+
+## 6. Interactive minimisation (single object, single steps)
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 6.1 | PRSD and Newton from MemRBC in the viewer, to go into a minimisation interactively, one step at a time on one object. | Background steps on the current shape |
+| 6.2 | "s" runs one PRSD step. | s |
+| 6.3 | "S" runs PRSD_BB with 10 steps. | S |
+| 6.4 | "n" runs Newton with a finite-difference Hessian. | n |
+| 6.5 | "N" runs Newton with exact Hessian-vector products (dual numbers), as the more precise Newton. | N |
+| 6.6 | A numeric repeat prefix: "9S" runs PRSD_BB 9 times. | Digits before s / S / n / N; Esc stops |
+| 6.7 | Within a chain of equal C0 values, a third constraint on the current integrated curvature C for all minimisations of frames 2 … N−1. | Constraints Area, Volume and C |
+| 6.8 | The \|Gp\| monitor window stays visible during minimisation steps. | Trace panel, shown while a step runs |
+| 6.9 | The monitor is updated after every step, also while e.g. "100S" is processed. | Per-step update of the trace |
+| 6.10 | Undo of a minimisation step. | Ctrl+Z |
+
+## 7. Saving
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 7.1 | "V" saves the whole object, best as qs2, when working interactively. | V → `<file>-viewer.qs2` (RData input stays RData) |
+| 7.2 | The coefficients of a single shape can be exported. | Ctrl+E → `.rds` |
+
+## 8. Command line: batch minimisation
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 8.1 | `--overall-process` runs the minimisation across all images with one command. | `--overall-process` |
+| 8.2 | `--overall-command "…"` gives the steps, e.g. "9000S,20N" for 9000 S steps and then 20 N steps; the default is "1000S". | `--overall-command` |
+| 8.3 | As the last step, "V" runs automatically and saves under a file name that contains the overall command. | `<file>-overall-<command>.qs2`, also written after each member |
+| 8.4 | Single-shape step sequences on the command line. | `--shape K --steps …` |
+
+## 9. Inserting and removing frames
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 9.1 | Insert a new frame with C0 = mean of the current and the next frame, initialised with the mean coefficients of the two. | Shift+I in the window (plain I keeps toggling the info panel) |
+| 9.2 | The insertion command in command-line steps and in the overall command: "I10" inserts one frame between frames 10 and 11. | `I<k>` in `--steps` and `--overall-command`; also `--insert-after K` |
+| 9.3 | `--keep "C0:A,B"` erases all frames outside the C0 range A … B. | `--keep C0:10.232143,11.23932` |
+| 9.4 | `--keep "N:1,32,128"` keeps frames 1, 32 and 128 for interactive processing afterwards. | `--keep N:…` (ranges like `1-10` also work) |
+| 9.5 | Files saved afterwards carry the keep command in their name. | `<file>-keep-C0_A_B-viewer.qs2`, `<file>-keep-N_…-overall-….qs2` |
+
+## 10. Minimisation history
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 10.1 | Besides the recorded (u, v) traces, the \|Gp\| trace and the spicule count are kept in the saved file. | `$min_trace` (run, step, method, E/Es, \|Gp\|, max\|c\|, spicule count) |
+| 10.2 | They are displayed when the minimisation is continued. | The trace panel shows the earlier runs followed by the current one |
+| 10.3 | A vertical line marks where the minimisation was restarted. | Dashed line labelled "restart" |
+| 10.4 | The plot also marks where the spicule count changed. | Orange tick with the new count ("19 sp") |
+
+## 11. Performance
+
+| # | Requirement | Implemented as |
+|---|---|---|
+| 11.1 | Find out why minimisation in the Linux executable seemed slower than in the Windows one, and fix what the viewer causes. | The Linux window no longer redraws while idle; parallel work is split into chunks that free threads pick up |

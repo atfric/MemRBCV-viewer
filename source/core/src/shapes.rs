@@ -151,6 +151,125 @@ pub struct ShapeSet {
     /// coefficient rows per coordinate in the file (with the l = 0 row if present)
     pub k_orig: usize,
     pub l0: bool,
+    /// MemChain: nodes of the per-member vectors, to write a chain with inserted members back
+    pub chain_nodes: Option<ChainNodes>,
+    /// per main member: spicule tip parameters (u, v) per recorded minimisation snapshot, from $spicule_tracks
+    pub tips_hist: Vec<Vec<Vec<[f64; 2]>>>,
+    /// per main member: minimisation trace of earlier sessions, from $min_trace
+    pub min_hist: Vec<Vec<HistRow>>,
+}
+
+/// name of the list element with the recorded minimisation trace
+pub const TRACE_NAME: &str = "min_trace";
+
+/// one recorded minimisation step (of this or an earlier session)
+#[derive(Clone, Debug)]
+pub struct HistRow {
+    /// session number (1 = first recorded run); a new session starts where the minimisation was restarted
+    pub session: u32,
+    /// step within the session (0 = its start point)
+    pub step: usize,
+    pub method: &'static str,
+    pub e_es: f64,
+    pub gpn: f64,
+    pub cmax: f64,
+    /// spicule count after the step, if recorded
+    pub nsp: Option<usize>,
+}
+
+pub fn method_code(m: &str) -> f64 {
+    match m {
+        "start" => 0.0,
+        "PRSD" => 1.0,
+        "PRSD_BB" => 2.0,
+        "Newton-FD" => 3.0,
+        "Newton-HVP" => 4.0,
+        _ => 9.0,
+    }
+}
+
+pub fn method_name(c: f64) -> &'static str {
+    match c as i64 {
+        0 => "start",
+        1 => "PRSD",
+        2 => "PRSD_BB",
+        3 => "Newton-FD",
+        4 => "Newton-HVP",
+        _ => "other",
+    }
+}
+
+/// $min_trace: per member NULL or a numeric matrix [r, 7]: session, step, method (0 start, 1 PRSD, 2 PRSD_BB,
+/// 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c|, spicule count (NA if not recorded)
+fn min_hist(obj: &RObj, n: usize) -> Vec<Vec<HistRow>> {
+    let mut out = vec![Vec::new(); n];
+    let Some(l) = obj.get_exact(TRACE_NAME) else { return out };
+    for (j, e) in l.elements().iter().enumerate().take(n) {
+        let Some(v) = e.num() else { continue };
+        if v.len() % 7 != 0 {
+            continue;
+        }
+        let r = v.len() / 7;
+        out[j] = (0..r)
+            .map(|i| HistRow {
+                session: v[i].max(0.0) as u32,
+                step: v[r + i].max(0.0) as usize,
+                method: method_name(v[2 * r + i]),
+                e_es: v[3 * r + i],
+                gpn: v[4 * r + i],
+                cmax: v[5 * r + i],
+                nsp: if v[6 * r + i].is_finite() { Some(v[6 * r + i].max(0.0) as usize) } else { None },
+            })
+            .collect();
+    }
+    out
+}
+
+/// name of the list element with the recorded spicule tracks
+pub const TRACKS_NAME: &str = "spicule_tracks";
+
+/// $spicule_tracks: per member NULL or a numeric matrix [m, 3] (columns snapshot, u, v; one row per tip, a row
+/// with u = v = NA for a snapshot without tips)
+fn tips_hist(obj: &RObj, n: usize) -> Vec<Vec<Vec<[f64; 2]>>> {
+    let mut out = vec![Vec::new(); n];
+    let Some(l) = obj.get_exact(TRACKS_NAME) else { return out };
+    for (j, e) in l.elements().iter().enumerate().take(n) {
+        let Some(v) = e.num() else { continue };
+        if v.len() % 3 != 0 {
+            continue;
+        }
+        let m = v.len() / 3;
+        let mut snaps: Vec<Vec<[f64; 2]>> = Vec::new();
+        for r in 0..m {
+            let (k, u, w) = (v[r], v[m + r], v[2 * m + r]);
+            if !k.is_finite() || k < 0.0 {
+                continue;
+            }
+            let k = k as usize;
+            if snaps.len() <= k {
+                snaps.resize(k + 1, Vec::new());
+            }
+            if u.is_finite() && w.is_finite() {
+                snaps[k].push([u, w]);
+            }
+        }
+        out[j] = snaps;
+    }
+    out
+}
+
+/// node addresses (in the parsed object) of the per-member data of a MemChain
+#[derive(Clone, Debug, Default)]
+pub struct ChainNodes {
+    pub phi: usize,
+    pub phi_dim: Option<usize>,
+    pub c0: Option<usize>,
+    pub target: Option<usize>,
+    pub target_dim: Option<usize>,
+    /// rows of $target: count and the rows of Area / Volume
+    pub target_rows: (usize, usize, usize),
+    /// $target or $C0 carry names / column names (would no longer fit): no insertion
+    pub named: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -261,10 +380,31 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     let phi: Phi;
     let lp: LInfo;
     let main_node: Option<RObj>;
+    let mut chain_nodes: Option<ChainNodes> = None;
 
     if obj.inherits(&["MemChain"]) {
         let ph = obj.get("phi").ok_or("MemChain without $phi")?;
         main_node = Some(ph.clone());
+        {
+            let addr = |o: &RObj| std::rc::Rc::as_ptr(o) as usize;
+            let mut cn = ChainNodes { phi: addr(&ph), phi_dim: ph.attr("dim").map(addr), ..Default::default() };
+            if let Some(c) = obj.get_exact("C0") {
+                cn.c0 = Some(addr(&c));
+                cn.named |= c.attr("names").is_some();
+            }
+            if let Some(t) = obj.get_exact("target") {
+                cn.target = Some(addr(&t));
+                cn.target_dim = t.attr("dim").map(addr);
+                let d0 = t.dim().map(|d| d[0]).unwrap_or(2);
+                let dn = t.attr("dimnames").map(|dn| dn.elements()).unwrap_or_default();
+                let rn: Vec<String> = dn.first().map(|r| r.strings()).unwrap_or_default();
+                let ia = rn.iter().position(|x| x == "Area").unwrap_or(0);
+                let iv = rn.iter().position(|x| x == "Volume").unwrap_or(1);
+                cn.target_rows = (d0, ia, iv);
+                cn.named |= dn.get(1).map_or(false, |c| !c.is_null()) || t.attr("names").is_some();
+            }
+            chain_nodes = Some(cn);
+        }
         let v = ph.num().ok_or("MemChain $phi is not numeric")?;
         let k = int_opt(obj.path(&["basis", "Ai"])).ok_or("MemChain without $basis$Ai")?;
         let l = int_opt(obj.path(&["basis", "L"])).ok_or("MemChain without $basis$L")?;
@@ -471,8 +611,10 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         }
     }
     let min_data = min_data(obj, k);
+    let tips_hist = tips_hist(obj, n);
+    let min_hist = min_hist(obj, n);
     let l0 = lp.l0;
-    Ok(ShapeSet { src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

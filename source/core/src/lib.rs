@@ -101,8 +101,43 @@ pub struct Doc {
     /// its coefficient vector in it with the index of the first element
     source: Option<rser::Source>,
     shape_off: Vec<Option<(usize, usize)>>,
+    /// MemChain: byte offsets of the per-member data in the payload, to write inserted members back
+    chain_off: Option<ChainOff>,
+    /// per main shape: its column in the file (None: inserted in the viewer)
+    main_src: Vec<Option<usize>>,
+    /// part of the names of saved files describing a selection of members (e.g. "keep-C0_10_11")
+    pub save_tag: Option<String>,
+    /// where the object's top-level list sits in the payload (to add / replace $spicule_tracks)
+    top: Option<TopSpan>,
     /// interactive minimisation per shape (state, undo, trace)
     pub sessions: std::sync::Mutex<std::collections::HashMap<usize, Arc<std::sync::Mutex<minimize::Session>>>>,
+}
+
+/// the object's top-level list in the payload
+#[derive(Clone, Debug)]
+struct TopSpan {
+    list: rser::ListSpan,
+    /// names attribute: (offset of the length field, end), number of names
+    names: (usize, usize),
+    n_names: usize,
+    /// names of the list elements (to find an existing $spicule_tracks / $min_trace)
+    elem_names: Vec<String>,
+    /// symbol `dim`: (reference index, stream offset after its definition)
+    dim_sym: Option<(usize, usize)>,
+}
+
+/// byte offsets (data start) in the payload of the per-member vectors of a MemChain
+#[derive(Clone, Debug)]
+struct ChainOff {
+    n_file: usize,
+    phi: usize,
+    phi_dim: Option<usize>,
+    c0: Option<usize>,
+    target: Option<usize>,
+    target_dim: Option<usize>,
+    target_rows: (usize, usize, usize),
+    /// C0 / target present but not as plain vectors in the file (e.g. compact ALTREP), or with names
+    blocked: Option<String>,
 }
 
 #[derive(Default)]
@@ -176,8 +211,39 @@ impl Doc {
             (Ok(s), Some(src)) => s.src_nodes.iter().map(|x| x.and_then(|(node, base)| src.reals.get(&node).map(|off| (*off, base)))).collect(),
             _ => vec![None; nsh],
         };
+        let chain_off = match (&set, &source) {
+            (Ok(s), Some(src)) => s.chain_nodes.as_ref().and_then(|cn| {
+                let off = |a: Option<usize>| a.and_then(|a| src.reals.get(&a).copied());
+                let phi = src.reals.get(&cn.phi).copied()?;
+                let mut blocked = None;
+                if cn.named {
+                    blocked = Some("$C0 or $target carry names".to_string());
+                }
+                if cn.c0.is_some() && off(cn.c0).is_none() {
+                    blocked = Some("$C0 is not stored as a plain vector".into());
+                }
+                if cn.target.is_some() && (off(cn.target).is_none() || off(cn.target_dim).is_none()) {
+                    blocked = Some("$target is not stored as a plain matrix".into());
+                }
+                if off(cn.phi_dim).is_none() {
+                    blocked = Some("$phi has no plain dim attribute".into());
+                }
+                Some(ChainOff { n_file: s.n, phi, phi_dim: off(cn.phi_dim), c0: off(cn.c0), target: off(cn.target), target_dim: off(cn.target_dim), target_rows: cn.target_rows, blocked })
+            }),
+            _ => None,
+        };
+        let main_src: Vec<Option<usize>> = (0..set.as_ref().map(|s| s.n).unwrap_or(0)).map(Some).collect();
+        let top = source.as_ref().and_then(|src| {
+            let obj = &loaded.obj;
+            let list = src.layout.lists.get(&(std::rc::Rc::as_ptr(obj) as usize))?.clone();
+            let nm = obj.attr("names")?;
+            let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
+            let nms = obj.names();
+            Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied() })
+        });
         if let Some(src) = source.as_mut() {
             src.reals = std::collections::HashMap::new();
+            src.layout = rser::Layout::default();
         }
         let sp_model = match &set {
             Ok(s) => s.sp_grid.as_ref().map(|g| {
@@ -204,6 +270,10 @@ impl Doc {
             min_model: OnceLock::new(),
             source,
             shape_off,
+            chain_off,
+            main_src,
+            save_tag: None,
+            top,
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             sp_settings: spicules::SpiculeSettings::default(),
         })
@@ -407,8 +477,10 @@ impl Doc {
         let s = self.set.as_ref().map_err(|e| e.clone())?;
         let mut payload = src.payload.clone();
         let mut count = 0;
+        let restructured = self.restructured();
         for j in 0..s.n + s.n_la {
-            if !self.is_edited(j) {
+            // a chain with inserted members gets all main members written below
+            if !self.is_edited(j) || (restructured && j < s.n) {
                 continue;
             }
             let (off, base) = self.shape_off.get(j).copied().flatten().ok_or_else(|| format!("the coefficients of {} cannot be located in the file", self.shape_label(j)))?;
@@ -425,6 +497,16 @@ impl Doc {
             }
             count += 1;
         }
+        // (start, end, replacement) in the original payload; applied last first so earlier offsets stay valid
+        let mut splices: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        if restructured {
+            count += self.write_chain(&mut payload, s, src.xdr, &mut splices)?;
+        }
+        self.write_tracks(&mut payload, s, src.xdr, &mut splices)?;
+        splices.sort_by(|a, b| b.0.cmp(&a.0));
+        for (a, b, r) in splices {
+            payload.splice(a..b, r);
+        }
         // qs2 for qs2 and rds input (one object); RData (several objects) keeps its format
         let bytes = match &src.container {
             rser::Container::Qs2(h) => rser::Source::qs2_bytes(&payload, Some(h)),
@@ -433,6 +515,403 @@ impl Doc {
         };
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(count)
+    }
+
+    /// spicule tips recorded in the file ($spicule_tracks) for main member j, per snapshot
+    pub fn stored_tips(&self, j: usize) -> Vec<Vec<[f64; 2]>> {
+        self.set.as_ref().ok().and_then(|s| s.tips_hist.get(j).cloned()).unwrap_or_default()
+    }
+
+    /// recorded spicule tips of main member j: from the file, then the snapshots of this session's minimisation
+    /// (its start point is skipped when it equals the last stored snapshot)
+    pub fn tips_history(&self, j: usize, session: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+        let mut h = self.stored_tips(j);
+        let skip = matches!((h.last(), session.first()), (Some(a), Some(b)) if a == b);
+        h.extend(session.iter().skip(skip as usize).cloned());
+        h
+    }
+
+    /// minimisation trace of main member j recorded in the file ($min_trace)
+    pub fn stored_trace(&self, j: usize) -> Vec<shapes::HistRow> {
+        self.set.as_ref().ok().and_then(|s| s.min_hist.get(j).cloned()).unwrap_or_default()
+    }
+
+    /// whole minimisation trace of main member j: the sessions recorded in the file, then this session's rows
+    /// (`trace` with the tips recorded per row; its start row is left out when earlier sessions exist, it is
+    /// their last point)
+    pub fn trace_history(&self, j: usize, trace: &[minimize::TraceRow], tips: &[Option<Vec<[f64; 2]>>]) -> Vec<shapes::HistRow> {
+        let mut h = self.stored_trace(j);
+        let ses = h.last().map_or(1, |r| r.session + 1);
+        let skip = !h.is_empty();
+        for (i, r) in trace.iter().enumerate() {
+            if i == 0 && skip {
+                // the start point of a continued run: keep its spicule count if the last stored row has none
+                if let (Some(l), Some(Some(t))) = (h.last_mut(), tips.first()) {
+                    if l.nsp.is_none() {
+                        l.nsp = Some(t.len());
+                    }
+                }
+                continue;
+            }
+            h.push(shapes::HistRow { session: ses, step: r.step, method: r.method, e_es: r.e_es, gpn: r.gpn, cmax: r.cmax, nsp: tips.get(i).and_then(|t| t.as_ref().map(|v| v.len())) });
+        }
+        h
+    }
+
+    fn session_trace(&self, j: usize) -> (Vec<minimize::TraceRow>, Vec<Option<Vec<[f64; 2]>>>) {
+        let ses = self.sessions.lock().unwrap().get(&j).cloned();
+        match ses {
+            Some(s) => s.lock().map(|g| (g.trace.clone(), g.tips.clone())).unwrap_or_default(),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// add or replace the list elements $spicule_tracks (recorded tips) and $min_trace (recorded minimisation
+    /// steps) of every main member. $spicule_tracks: NULL or a numeric matrix [m, 3] (snapshot, u, v; one row
+    /// per tip; u = v = NA for a snapshot without tips). $min_trace: NULL or a matrix [r, 7] (see shapes). Only a
+    /// back-reference to the symbol `dim` is written, so the reference table of the stream is unchanged.
+    fn write_tracks(&self, payload: &mut [u8], s: &shapes::ShapeSet, xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+        let Some(top) = &self.top else { return Ok(()) };
+        let mut tracks: Vec<Vec<f64>> = Vec::with_capacity(s.n);
+        let mut traces: Vec<Vec<f64>> = Vec::with_capacity(s.n);
+        for j in 0..s.n {
+            let (tr, tips) = self.session_trace(j);
+            let flat: Vec<Vec<[f64; 2]>> = tips.iter().flatten().cloned().collect();
+            let h = self.tips_history(j, &flat);
+            let mut rows: Vec<[f64; 3]> = Vec::new();
+            for (k, snap) in h.iter().enumerate() {
+                if snap.is_empty() {
+                    rows.push([k as f64, f64::NAN, f64::NAN]);
+                }
+                for p in snap {
+                    rows.push([k as f64, p[0], p[1]]);
+                }
+            }
+            tracks.push((0..3).flat_map(|c| rows.iter().map(move |r| r[c])).collect());
+            let th = self.trace_history(j, &tr, &tips);
+            let rows: Vec<[f64; 7]> = th.iter().map(|r| [r.session as f64, r.step as f64, shapes::method_code(r.method), r.e_es, r.gpn, r.cmax, r.nsp.map_or(f64::NAN, |x| x as f64)]).collect();
+            traces.push((0..7).flat_map(|c| rows.iter().map(move |r| r[c])).collect());
+        }
+        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 7usize)];
+        let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let rd_i = |p: &[u8], off: usize| -> Result<i32, String> {
+            let x: [u8; 4] = p.get(off..off + 4).ok_or("offset outside the file data")?.try_into().unwrap();
+            Ok(if xdr { i32::from_be_bytes(x) } else { i32::from_le_bytes(x) })
+        };
+        let mut new_names: Vec<&str> = Vec::new();
+        let mut appended: Vec<u8> = Vec::new();
+        for (name, data, ncol) in elems {
+            let idx = top.elem_names.iter().position(|x| x == name);
+            if data.iter().all(|d| d.is_empty()) && idx.is_none() {
+                continue;
+            }
+            // insertion point / replaced element; `dim` must be defined before it
+            let at = match idx {
+                Some(i) => top.list.elems.get(i).map(|e| e.0).ok_or("bad list layout")?,
+                None => top.list.end,
+            };
+            let dim = top.dim_sym.filter(|d| d.1 <= at).map(|d| d.0);
+            let mut b = Vec::new();
+            wi(&mut b, 19);
+            wi(&mut b, s.n as i32);
+            for d in &data {
+                if d.is_empty() {
+                    wi(&mut b, 254);
+                    continue;
+                }
+                wi(&mut b, 14 | if dim.is_some() { 1 << 9 } else { 0 });
+                wi(&mut b, d.len() as i32);
+                for &v in d {
+                    wf(&mut b, v);
+                }
+                if let Some(di) = dim {
+                    wi(&mut b, 2 | (1 << 10));
+                    if di < (1 << 23) {
+                        wi(&mut b, ((di << 8) | 255) as i32);
+                    } else {
+                        wi(&mut b, 255);
+                        wi(&mut b, di as i32);
+                    }
+                    wi(&mut b, 13);
+                    wi(&mut b, 2);
+                    wi(&mut b, (d.len() / ncol) as i32);
+                    wi(&mut b, ncol as i32);
+                    wi(&mut b, 254);
+                }
+            }
+            match idx {
+                Some(i) => {
+                    let e = top.list.elems[i];
+                    if e.2 != 0 {
+                        return Err(format!("the stored ${name} cannot be replaced (it defines R symbols)"));
+                    }
+                    splices.push((e.0, e.1, b));
+                }
+                None => {
+                    appended.extend(b);
+                    new_names.push(name);
+                }
+            }
+        }
+        if !new_names.is_empty() {
+            // more list elements and names
+            let nl = top.list.elems.len();
+            if rd_i(payload, top.list.len_off)? != nl as i32 || rd_i(payload, top.names.0)? != top.n_names as i32 || top.n_names != nl {
+                return Err("unexpected list layout in the file".into());
+            }
+            let mut l = Vec::new();
+            wi(&mut l, (nl + new_names.len()) as i32);
+            payload[top.list.len_off..top.list.len_off + 4].copy_from_slice(&l);
+            payload[top.names.0..top.names.0 + 4].copy_from_slice(&l);
+            splices.push((top.list.end, top.list.end, appended));
+            let mut c = Vec::new();
+            for name in new_names {
+                wi(&mut c, 9 | (1 << 18)); // CHARSXP, ASCII
+                wi(&mut c, name.len() as i32);
+                c.extend_from_slice(name.as_bytes());
+            }
+            splices.push((top.names.1, top.names.1, c));
+        }
+        Ok(())
+    }
+
+    /// number of chain members inserted in the viewer (not in the file)
+    pub fn n_inserted(&self) -> usize {
+        self.main_src.iter().filter(|x| x.is_none()).count()
+    }
+
+    /// whether member j was inserted in the viewer
+    pub fn is_inserted(&self, j: usize) -> bool {
+        self.main_src.get(j).map_or(false, |x| x.is_none())
+    }
+
+    /// can a member be inserted after main shape j (MemChain, a following member, writable layout)
+    pub fn can_insert_after(&self, j: usize) -> Result<(), String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if s.chain_nodes.is_none() {
+            return Err("inserting frames needs a MemChain object".into());
+        }
+        if j + 1 >= s.n {
+            return Err(if j >= s.n { "select a chain member (not a $LA snapshot)".into() } else { "the last member has no following member: select one before it".into() });
+        }
+        if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
+            return Err(format!("the chain cannot be written back with a new member: {b}"));
+        }
+        Ok(())
+    }
+
+    /// a new document with a member inserted between main shapes j and j + 1: C0 and coefficients are the means of
+    /// the two (current, possibly minimised) neighbours; constraint targets the means of theirs. Cached results,
+    /// edits and minimisation sessions of the other members are kept.
+    pub fn insert_after(&self, j: usize) -> Result<Doc, String> {
+        self.can_insert_after(j)?;
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let (a0, a1) = (self.coef(j).ok_or("no coefficients")?, self.coef(j + 1).ok_or("no coefficients")?);
+        let mean: Vec<f64> = a0.iter().zip(&a1).map(|(x, y)| 0.5 * (x + y)).collect();
+        let mut ns = s.clone();
+        let at = (j + 1) * 3 * s.k;
+        ns.phi.splice(at..at, mean.iter().copied());
+        ns.c0.insert(j + 1, 0.5 * (s.c0[j] + s.c0[j + 1]));
+        let t = match (s.targets[j], s.targets[j + 1]) {
+            (Some(p), Some(q)) => Some([0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])]),
+            _ => None,
+        };
+        ns.targets.insert(j + 1, t);
+        ns.src_nodes.insert(j + 1, None);
+        ns.tips_hist.insert(j + 1, Vec::new());
+        ns.min_hist.insert(j + 1, Vec::new());
+        ns.n += 1;
+        let mut entries: Vec<std::sync::RwLock<Arc<Entry>>> = self.entries.iter().map(|e| std::sync::RwLock::new(e.read().unwrap().clone())).collect();
+        entries.insert(j + 1, std::sync::RwLock::new(Arc::new(Entry { coef: Some(Arc::new(mean)), ..Default::default() })));
+        let mut shape_off = self.shape_off.clone();
+        shape_off.insert(j + 1, None);
+        let mut main_src = self.main_src.clone();
+        main_src.insert(j + 1, None);
+        let sessions: std::collections::HashMap<usize, _> = self.sessions.lock().unwrap().iter().map(|(&k, v)| (if k > j { k + 1 } else { k }, v.clone())).collect();
+        Ok(self.rebuilt(ns, entries, shape_off, main_src, sessions))
+    }
+
+    /// whether the members differ from the file's (inserted, removed or reordered)
+    pub fn restructured(&self) -> bool {
+        self.main_src.len() != self.chain_off.as_ref().map_or(self.main_src.len(), |c| c.n_file) || self.main_src.iter().enumerate().any(|(i, x)| *x != Some(i))
+    }
+
+    /// number of chain members of the file not kept
+    pub fn n_removed(&self) -> usize {
+        let nf = self.chain_off.as_ref().map_or(self.main_src.len(), |c| c.n_file);
+        nf.saturating_sub(self.main_src.iter().filter(|x| x.is_some()).count())
+    }
+
+    /// a new document with only the main members `keep` (0-based, ascending); $LA snapshots stay. Edits, cached
+    /// results and minimisation sessions of the kept members are carried over.
+    pub fn keep(&self, keep: &[usize], tag: &str) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let n = s.n;
+        let mut keep: Vec<usize> = keep.iter().copied().filter(|&j| j < n).collect();
+        keep.sort_unstable();
+        keep.dedup();
+        if keep.is_empty() {
+            return Err("no member selected".into());
+        }
+        let all: Vec<usize> = keep.iter().copied().chain(n..n + s.n_la).collect();
+        let mut ns = s.clone();
+        let k3 = 3 * s.k;
+        ns.phi = all.iter().flat_map(|&j| s.phi[j * k3..(j + 1) * k3].iter().copied()).collect();
+        ns.c0 = all.iter().map(|&j| s.c0[j]).collect();
+        ns.targets = all.iter().map(|&j| s.targets[j]).collect();
+        ns.src_nodes = all.iter().map(|&j| s.src_nodes[j]).collect();
+        ns.tips_hist = keep.iter().map(|&j| s.tips_hist.get(j).cloned().unwrap_or_default()).collect();
+        ns.min_hist = keep.iter().map(|&j| s.min_hist.get(j).cloned().unwrap_or_default()).collect();
+        ns.n = keep.len();
+        let entries = all.iter().map(|&j| std::sync::RwLock::new(self.entries[j].read().unwrap().clone())).collect();
+        let shape_off = all.iter().map(|&j| self.shape_off[j]).collect();
+        let main_src = keep.iter().map(|&j| self.main_src[j]).collect();
+        let sessions = self.sessions.lock().unwrap().iter().filter_map(|(&k, v)| all.iter().position(|&j| j == k).map(|p| (p, v.clone()))).collect();
+        let mut d = self.rebuilt(ns, entries, shape_off, main_src, sessions);
+        d.save_tag = Some(match &self.save_tag {
+            Some(t) => format!("{t}-{tag}"),
+            None => tag.to_string(),
+        });
+        Ok(d)
+    }
+
+    fn rebuilt(&self, ns: shapes::ShapeSet, entries: Vec<std::sync::RwLock<Arc<Entry>>>, shape_off: Vec<Option<(usize, usize)>>, main_src: Vec<Option<usize>>, sessions: std::collections::HashMap<usize, Arc<std::sync::Mutex<minimize::Session>>>) -> Doc {
+        let min_model = OnceLock::new();
+        if let Some(m) = self.min_model.get() {
+            let _ = min_model.set(m.clone());
+        }
+        let sp_disp_nb = OnceLock::new();
+        if let Some(m) = self.sp_disp_nb.get() {
+            let _ = sp_disp_nb.set(m.clone());
+        }
+        Doc {
+            name: self.name.clone(),
+            format: self.format.clone(),
+            obj_name: self.obj_name.clone(),
+            other_names: self.other_names.clone(),
+            structure: self.structure.clone(),
+            structures: self.structures.clone(),
+            set: Ok(ns),
+            model: self.model.clone(),
+            disp: self.disp.clone(),
+            entries,
+            sp_model: self.sp_model.clone(),
+            sp_disp_nb,
+            sp_settings: self.sp_settings,
+            min_model,
+            source: self.source.clone(),
+            shape_off,
+            chain_off: self.chain_off.clone(),
+            main_src,
+            save_tag: self.save_tag.clone(),
+            top: self.top.clone(),
+            sessions: std::sync::Mutex::new(sessions),
+        }
+    }
+
+    /// `p` with the selection tag added to the file stem (for the names of saved files)
+    pub fn tagged_path(&self, p: &std::path::Path) -> std::path::PathBuf {
+        match &self.save_tag {
+            Some(t) => {
+                let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+                let ext = p.extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
+                p.with_file_name(format!("{stem}-{t}{ext}"))
+            }
+            None => p.to_path_buf(),
+        }
+    }
+
+    /// write the main members of a chain with inserted / removed members into the payload: $phi gets N columns, $C0 and
+    /// $target (if present) N entries / columns; the vectors grow in place in the serialization stream, all other
+    /// data stay as in the file. Returns the number of members with coefficients other than in the file.
+    fn write_chain(&self, payload: &mut Vec<u8>, s: &shapes::ShapeSet, xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<usize, String> {
+        let co = self.chain_off.as_ref().ok_or("the chain layout of this file is unknown")?;
+        if let Some(b) = &co.blocked {
+            return Err(format!("the chain cannot be written back with a new member: {b}"));
+        }
+        let rd_i = |p: &[u8], off: usize| -> Result<i32, String> {
+            let b: [u8; 4] = p.get(off..off + 4).ok_or("offset outside the file data")?.try_into().unwrap();
+            Ok(if xdr { i32::from_be_bytes(b) } else { i32::from_le_bytes(b) })
+        };
+        let rd_f = |p: &[u8], off: usize| -> Result<f64, String> {
+            let b: [u8; 8] = p.get(off..off + 8).ok_or("offset outside the file data")?.try_into().unwrap();
+            Ok(if xdr { f64::from_be_bytes(b) } else { f64::from_le_bytes(b) })
+        };
+        let wi = |v: i32| if xdr { v.to_be_bytes() } else { v.to_le_bytes() };
+        let wf = |v: f64| if xdr { v.to_be_bytes() } else { v.to_le_bytes() };
+        let (n, nf, k) = (s.n, co.n_file, s.k);
+        if s.l0 || s.k_orig != k {
+            return Err("unexpected coefficient layout".into());
+        }
+        let vec_bytes = |p: &[u8], len_check: usize, off: usize, vals: &[f64]| -> Result<(usize, usize, Vec<u8>), String> {
+            let old = rd_i(p, off - 4)?;
+            if old != len_check as i32 {
+                return Err(format!("unexpected vector length {old} in the file (expected {len_check})"));
+            }
+            let mut b = Vec::with_capacity(4 + 8 * vals.len());
+            b.extend_from_slice(&wi(vals.len() as i32));
+            for &v in vals {
+                b.extend_from_slice(&wf(v));
+            }
+            Ok((off - 4, off + 8 * len_check, b))
+        };
+        // $phi [3K, N]
+        let mut phi = Vec::with_capacity(3 * k * n);
+        let mut changed = 0;
+        for j in 0..n {
+            phi.extend(self.coef(j).ok_or("no coefficients")?);
+            if self.is_edited(j) {
+                changed += 1;
+            }
+        }
+        splices.push(vec_bytes(payload, 3 * k * nf, co.phi, &phi)?);
+        let set_dim = |p: &mut Vec<u8>, off: usize, d0: usize, d1_old: usize| -> Result<(), String> {
+            if rd_i(p, off - 4)? != 2 || rd_i(p, off)? != d0 as i32 || rd_i(p, off + 4)? != d1_old as i32 {
+                return Err("unexpected dim attribute in the file".into());
+            }
+            p[off + 4..off + 8].copy_from_slice(&wi(n as i32));
+            Ok(())
+        };
+        // $C0 (a scalar or another length is left alone)
+        if let Some(off) = co.c0 {
+            if rd_i(payload, off - 4)? == nf as i32 {
+                splices.push(vec_bytes(payload, nf, off, &s.c0[..n])?);
+            }
+        }
+        // $target [rows, N]: inserted members get the means stored in targets (Area, Volume), other rows from the
+        // previous member that is in the file
+        if let (Some(off), Some(doff)) = (co.target, co.target_dim) {
+            let (rows, ia, iv) = co.target_rows;
+            let mut old = Vec::with_capacity(rows * nf);
+            for i in 0..rows * nf {
+                old.push(rd_f(payload, off + 8 * i)?);
+            }
+            let mut t = Vec::with_capacity(rows * n);
+            let mut prev = 0usize;
+            for j in 0..n {
+                match self.main_src[j] {
+                    Some(c) => {
+                        prev = c;
+                        t.extend_from_slice(&old[c * rows..(c + 1) * rows]);
+                    }
+                    None => {
+                        let mut col = old[prev * rows..(prev + 1) * rows].to_vec();
+                        if let Some(tv) = s.targets[j] {
+                            col[ia] = tv[0];
+                            col[iv] = tv[1];
+                        }
+                        t.extend(col);
+                    }
+                }
+            }
+            set_dim(payload, doff, rows, nf)?;
+            splices.push(vec_bytes(payload, rows * nf, off, &t)?);
+        }
+        if let Some(doff) = co.phi_dim {
+            set_dim(payload, doff, 3 * k, nf)?;
+        }
+        Ok(changed)
     }
 
     /// file extension that [Doc::save_object] writes: "qs2", or "RData" for save() files
@@ -590,7 +1069,7 @@ impl Doc {
             let e = &v.energy;
             let c0 = self.set.as_ref().map(|s| s.c0[j]).unwrap_or(0.0);
             out.push(format!("{}   C0 = {}", self.shape_label(j), rser::fmt_g(c0)));
-            out.push(format!("E = {} aJ   E/Es = {}", rser::fmt_g(e.e), rser::fmt_g(e.e_es)));
+            out.push(format!("E = {} aJ", rser::fmt_sig(e.e, 15)));
             out.push(format!("Wb = {}  (W_H {}, W_ADE {})   Ws = {}", rser::fmt_g(e.wb), rser::fmt_g(e.w_h), rser::fmt_g(e.w_ade), rser::fmt_g(e.ws)));
             out.push(format!("A = {}   V = {}   v = {}   C = {}", rser::fmt_g(e.area), rser::fmt_g(e.volume), rser::fmt_g(e.v_red), rser::fmt_g(e.curv)));
             match self.cached_grad(j) {
