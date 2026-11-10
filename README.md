@@ -161,6 +161,12 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 
 **Without a window.** Run `memrbcv-view.exe --steps s,S,n,n [--save-object out.qs2] [--save-rds out.rds] [--show] file`.
 
+**All members in one run (`--overall-process`).** `memrbcv-view.exe --overall-process --overall-command "9000S,20N" file.qs2` minimises every chain member, one after the other, without a window:
+- The command uses the window's key counts: `9000S` means 9000 × S (PRSD_BB, 10 BB steps each), then `20N` means 20 Newton iterations with exact Hessian. `s`, `S`, `n`, `N` and counts can be combined freely, separated by commas. The default is `1000S`; `--overall-command` alone also starts the run.
+- Inner frames of a chain with equal C0 keep the third constraint on C, as in the window.
+- At the end the whole object is saved, as with key V, to `<file>-overall-<command>.qs2` next to the input, e.g. `D2E22f-C0-series-overall-9000S_20N.qs2` (`-2`, `-3`, … if it exists; RData input stays `.RData`). The file is also written after each member, so an interrupted run keeps the members already finished.
+- The console prints a progress line about every 5 % of each group, and finally a table per member: E/Es and |Gp| at start and end, and the time.
+
 **Energies match R.** For MemChain objects the overlay energies and |Gp| are computed on the stored grid, as in R. On converged files the viewer reproduces R's stored Newton GpN:
 
 | File | Viewer \|Gp\| | R GpN |

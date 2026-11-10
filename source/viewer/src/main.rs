@@ -31,6 +31,12 @@ options
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
+  --overall-process  minimise all chain members (images) one after the other without window, with the step
+                     sequence of --overall-command, then save the whole object (as key V) as
+                     <file>-overall-<command>.qs2 next to the input (RData input: .RData); the file is also
+                     written after each member, so an interrupted run keeps the finished ones
+  --overall-command SEQ  steps for --overall-process (implies it), counts as typed in the window:
+                     e.g. 9000S,20N = 9000 x S (PRSD_BB, 10 steps each), then 20 x N (default 1000S)
   --thumb SIZE OUT   thumbnail PNG (first shape, transparent background, no text) -- for file managers
   --tips             mark the spicule tips in the PNG
   --la K             render the K-th coefficient snapshot of $LA instead of a main shape
@@ -68,10 +74,11 @@ pub struct Opts {
     pub show: bool,
     pub save_object: Option<PathBuf>,
     pub thumb: Option<(usize, PathBuf)>,
+    pub overall: Option<String>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None };
+    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -112,6 +119,12 @@ fn parse_args() -> Result<Opts, String> {
                 o.window = false;
             }
             "--steps" => o.steps = Some(val(&mut i)?),
+            "--overall-process" => {
+                if o.overall.is_none() {
+                    o.overall = Some("1000S".into());
+                }
+            }
+            "--overall-command" => o.overall = Some(val(&mut i)?),
             "--show" => o.show = true,
             "--save-object" => o.save_object = Some(PathBuf::from(val(&mut i)?)),
             "--save-rds" => o.save_rds = Some(PathBuf::from(val(&mut i)?)),
@@ -212,7 +225,7 @@ fn run() -> i32 {
         }
     };
     #[cfg(any(windows, target_os = "linux"))]
-    let file = o.file.clone().or_else(|| if o.window && o.png.is_none() && o.steps.is_none() { gui::pick_file() } else { None });
+    let file = o.file.clone().or_else(|| if o.window && o.png.is_none() && o.steps.is_none() && o.overall.is_none() { gui::pick_file() } else { None });
     #[cfg(not(any(windows, target_os = "linux")))]
     let file = o.file.clone();
     let Some(file) = file else {
@@ -238,6 +251,9 @@ fn run() -> i32 {
             return 1;
         }
     };
+    if let Some(cmd) = &o.overall {
+        return overall_process(&doc, &file, cmd);
+    }
     if let Some(seq) = &o.steps {
         let j = o.shape.clamp(1, doc.n_shapes().max(1)) - 1;
         let Some(mm) = doc.min_model() else {
@@ -356,5 +372,114 @@ fn run() -> i32 {
         print_doc(&doc, &o);
         eprintln!("(no 3D window on this platform; use --png)");
     }
+    0
+}
+
+/// parse "9000S,20N" into [(9000, 'S'), (20, 'N')]
+fn parse_overall(cmd: &str) -> Result<Vec<(u64, char)>, String> {
+    let mut out = Vec::new();
+    for item in cmd.split([',', ' ', ';']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        let k = item.chars().last().unwrap();
+        if !matches!(k, 's' | 'S' | 'n' | 'N') {
+            return Err(format!("--overall-command: '{item}' must end with s, S, n or N"));
+        }
+        let num = &item[..item.len() - 1];
+        let c: u64 = if num.is_empty() { 1 } else { num.parse().map_err(|_| format!("--overall-command: bad count in '{item}'"))? };
+        if c > 0 {
+            out.push((c, k));
+        }
+    }
+    if out.is_empty() {
+        return Err("--overall-command: no steps".into());
+    }
+    Ok(out)
+}
+
+/// `<stem>-overall-<command>.<ext>` next to the input (`-2`, `-3`, ... if it exists)
+fn overall_path(p: &std::path::Path, cmd: &str, ext: &str) -> PathBuf {
+    let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+    let tag: String = cmd.chars().filter(|c| !c.is_whitespace()).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    for k in 1.. {
+        let name = if k == 1 { format!("{stem}-overall-{tag}.{ext}") } else { format!("{stem}-overall-{tag}-{k}.{ext}") };
+        let q = p.with_file_name(name);
+        if !q.exists() {
+            return q;
+        }
+    }
+    unreachable!()
+}
+
+/// minimise every chain member with the step sequence, then save the whole object (key V)
+fn overall_process(doc: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
+    let seq = match parse_overall(cmd) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let Some(mm) = doc.min_model() else {
+        eprintln!("error: no shape to minimise");
+        return 1;
+    };
+    if !doc.can_save_object() {
+        eprintln!("error: this format (qdata) cannot be written back");
+        return 1;
+    }
+    let out = overall_path(file, cmd, doc.object_ext());
+    let n = doc.n_shapes();
+    let name = |k: char| match k {
+        's' => "PRSD step",
+        'S' => "PRSD_BB (10 steps)",
+        'n' => "Newton FD",
+        _ => "Newton exact HVP",
+    };
+    println!("overall process: {} member(s) of {} on {}", n, doc.name, mm.info);
+    println!("command {cmd}: {}", seq.iter().map(|(c, k)| format!("{c} x {}", name(*k))).collect::<Vec<_>>().join(", then "));
+    println!("output: {}", out.display());
+    let t_all = std::time::Instant::now();
+    let mut summary: Vec<String> = Vec::new();
+    for j in 0..n {
+        let Some(ses_arc) = doc.session(j) else { continue };
+        let mut ses = ses_arc.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        let first = ses.trace[0].clone();
+        println!("\n== {} (C0 {}){}: start E/Es {:.10}  |Gp| {:.4e}", doc.shape_label(j), doc.c0(j), if ses.target_c.is_some() { ", constraints A, V, C" } else { "" }, first.e_es, first.gpn);
+        let quiet = |_: &str| {};
+        for &(count, k) in &seq {
+            // a progress line about every 5 % of a long group, and the last step
+            let every = (count / 20).max(1);
+            for i in 1..=count {
+                let r = match k {
+                    's' => ses.prsd_step(mm, &quiet),
+                    'S' => ses.prsd_bb(mm, &quiet),
+                    'n' => ses.newton_fd(mm, &quiet),
+                    _ => ses.newton_exact(mm, &quiet),
+                };
+                if i % every == 0 || i == count {
+                    println!("  {k} {i:>6}/{count}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:>7.1}s  {}", r.e_es, r.gpn, r.cmax, t0.elapsed().as_secs_f64(), r.info);
+                }
+                if !r.e_es.is_finite() || !r.gpn.is_finite() {
+                    eprintln!("  non-finite energy or gradient: stopping this member");
+                    break;
+                }
+            }
+        }
+        let last = ses.trace.last().cloned().unwrap_or(first.clone());
+        doc.set_coef(j, Some(ses.a.clone()));
+        drop(ses);
+        summary.push(format!("{:>4}  {:>8}  {:.10}  {:.10}  {:.3e}  {:.3e}  {:>8.1}", j + 1, memrbcv_core::rser::fmt_g(doc.c0(j)), first.e_es, last.e_es, first.gpn, last.gpn, t0.elapsed().as_secs_f64()));
+        // checkpoint: the object with all members finished so far
+        if let Err(e) = doc.save_object(&out) {
+            eprintln!("error: {}: {e}", out.display());
+            return 1;
+        }
+        println!("  saved {} ({} of {n} member(s) done)", out.display(), j + 1);
+    }
+    println!("\nmember        C0  E/Es start     E/Es end       |Gp| start  |Gp| end    seconds");
+    for l in &summary {
+        println!("{l}");
+    }
+    println!("done in {:.1} s: {}", t_all.elapsed().as_secs_f64(), out.display());
     0
 }
