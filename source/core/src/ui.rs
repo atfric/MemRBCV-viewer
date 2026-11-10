@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const QUANTITIES: [&str; 6] = ["E/Es", "Wb", "Ws", "C", "v", "Nsp"];
 pub const DEFAULT_PHI: f64 = -60.0;
-/// interval of the chain animation (Space)
+/// interval of the chain animation (Shift+Space)
 pub const PLAY_MS: u64 = 120;
 
 // ------------------------------------------------------------------------------------------------
@@ -90,6 +90,7 @@ pub enum Key {
     Home,
     End,
     Space,
+    Delete,
     Plus,
     Minus,
     Escape,
@@ -165,6 +166,10 @@ pub struct View {
     /// last selected main shape (chain member); shape >= n shows a $LA snapshot
     pub main: usize,
     pub show_tips: bool,
+    /// Space: show the chain energy plot instead of the minimisation |Gp| plot
+    prefer_profile: bool,
+    /// Del pressed once: member waiting for the confirming second Del
+    pending_delete: Option<usize>,
     /// spicule tracks drawn on the surface (Q on, q off); over the minimisation steps of the current shape, or
     /// over the chain frames (Ctrl+Q switches)
     pub show_tracks: bool,
@@ -244,6 +249,8 @@ impl View {
             section: None,
             main: shape.min(n.saturating_sub(1)),
             show_tips: true,
+            prefer_profile: false,
+            pending_delete: None,
             show_tracks: false,
             tracks_frames: false,
             tracks_cache: None,
@@ -499,6 +506,7 @@ impl View {
             }
         }
         self.refresh_trace();
+        self.prefer_profile = false;
         self.min_busy = true;
         self.message = None;
         self.min_cancel.store(false, Ordering::Relaxed);
@@ -601,19 +609,62 @@ impl View {
         let base = doc.tagged_path(&self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name)));
         let out = crate::modified_path(&base, doc.object_ext());
         self.message = Some(match doc.save_object(&out) {
-            Ok(0) => format!("saved {} (unchanged: no shape was minimised)", out.display()),
+            Ok(0) if !doc.restructured() => format!("saved {} (unchanged: no shape was minimised)", out.display()),
             Ok(k) if doc.restructured() => format!(
-                "saved {} ({} members: {} inserted, {} removed, {k} with new coefficients; stored per-member results such as $Newton refer to the old chain)",
+                "saved {} ({} members: {} inserted, {} removed, {k} with new coefficients{})",
                 out.display(),
                 doc.n_shapes(),
                 doc.n_inserted(),
-                doc.n_removed()
+                doc.n_removed(),
+                if doc.is_converted() { "" } else { "; stored per-member results such as $Newton refer to the old chain" }
             ),
             Ok(k) => format!("saved {} ({k} shape(s) with new coefficients)", out.display()),
             Err(e) => format!("not saved: {e}"),
         });
         println!("{}", self.message.as_deref().unwrap_or(""));
         Resp::redraw()
+    }
+
+    /// A: add a member after the last one, a: before the first one (C0 extrapolated, coefficients of the boundary
+    /// member)
+    fn extend_frame(&mut self, at_end: bool) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        match doc.extend_chain(at_end) {
+            Ok(nd) => {
+                if let Some(c) = self.prefetch.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                let nd = Arc::new(nd);
+                let n = nd.n_shapes();
+                let pos = if at_end { n - 1 } else { 0 };
+                let c0 = nd.c0(pos);
+                self.doc = Some(nd);
+                self.pending.clear();
+                self.trace_cache = None;
+                self.tips_cache.clear();
+                self.tracks_cache = None;
+                self.playing = false;
+                let r = self.set_shape(pos as isize);
+                self.start_prefetch();
+                self.message = Some(format!(
+                    "added member {} / {n} {} (C0 = {}, coefficients of the {} member): minimise it, V saves",
+                    pos + 1,
+                    if at_end { "after the last" } else { "before the first" },
+                    crate::rser::fmt_g(c0),
+                    if at_end { "last" } else { "first" }
+                ));
+                println!("{}", self.message.as_deref().unwrap_or(""));
+                Resp { redraw: true, title: true, ..r }
+            }
+            Err(e) => {
+                self.message = Some(format!("cannot add a member: {e}"));
+                Resp::redraw()
+            }
+        }
     }
 
     /// Shift+I: insert a member between the current one and the next (C0 and coefficients: means of the two)
@@ -655,6 +706,71 @@ impl View {
                 Resp::redraw()
             }
         }
+    }
+
+    /// Del: remove the current chain member (asks for a second Del first); saved files then lack it
+    fn delete_member(&mut self, pending: Option<usize>) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        let j = self.shape;
+        let n = doc.n_shapes();
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        if j >= n {
+            self.message = Some("Del removes chain members, not $LA snapshots".into());
+            return Resp::redraw();
+        }
+        if n < 2 {
+            self.message = Some("the last remaining member cannot be removed".into());
+            return Resp::redraw();
+        }
+        if pending != Some(j) {
+            self.pending_delete = Some(j);
+            self.message = Some(format!("press Del again to remove member {} / {n} (C0 = {}); any other key cancels", j + 1, crate::rser::fmt_g(doc.c0(j))));
+            return Resp::redraw();
+        }
+        let keep: Vec<usize> = (0..n).filter(|&k| k != j).collect();
+        match doc.keep(&keep, "") {
+            Ok(nd) => {
+                if let Some(c) = self.prefetch.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                let c0 = doc.c0(j);
+                self.doc = Some(Arc::new(nd));
+                self.pending.clear();
+                self.trace_cache = None;
+                self.tips_cache.clear();
+                self.tracks_cache = None;
+                self.playing = false;
+                let r = self.set_shape(j.min(n - 2) as isize);
+                self.start_prefetch();
+                self.message = Some(format!("removed member {} (C0 = {}); {} members left \u{2013} V saves the shorter chain", j + 1, crate::rser::fmt_g(c0), n - 1));
+                println!("{}", self.message.as_deref().unwrap_or(""));
+                Resp { redraw: true, title: true, ..r }
+            }
+            Err(e) => {
+                self.message = Some(format!("cannot remove: {e}"));
+                Resp::redraw()
+            }
+        }
+    }
+
+    /// W: write the current member alone as a one-member chain (with its recorded tracks and minimisation
+    /// history) to `<file>-member-<k>.qs2`
+    fn save_member(&mut self) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        let base = self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name));
+        self.message = Some(match doc.save_member(self.shape, &base) {
+            Ok(out) => format!("saved member {} / {} as {}", self.shape + 1, doc.n_shapes(), out.display()),
+            Err(e) => format!("not saved: {e}"),
+        });
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp::redraw()
     }
 
     /// write the current coefficients of the shape as .rds (matrix [K, 3], attribute C0) next to the file
@@ -790,6 +906,14 @@ impl View {
                 return Resp::redraw();
             }
         }
+        // Del must be pressed twice in a row
+        let pd = self.pending_delete.take();
+        if k == Key::Delete {
+            return self.delete_member(pd);
+        }
+        if pd.is_some() {
+            self.message = None;
+        }
         let rep = self.repeat.take();
         let count = rep.unwrap_or(1);
         let had_rep = rep.is_some();
@@ -813,6 +937,13 @@ impl View {
                 self.rot = crate::render::rotate_screen(&self.rot, 0, -5.0);
                 Resp::redraw()
             }
+            Key::Space if !m.shift => {
+                // toggle between the minimisation |Gp| plot and the chain energy plot
+                self.prefer_profile = !self.prefer_profile;
+                self.show_profile = true;
+                Resp::redraw()
+            }
+            Key::Delete => Resp::none(),
             Key::Space => {
                 if self.n() > 1 {
                     self.playing = !self.playing;
@@ -829,6 +960,7 @@ impl View {
                     Resp::redraw()
                 }
                 'I' if m.shift => self.insert_frame(),
+                'A' if !m.ctrl => self.extend_frame(m.shift),
                 'I' => {
                     self.show_info = !self.show_info;
                     Resp::redraw()
@@ -854,6 +986,7 @@ impl View {
                 'E' if m.ctrl => self.export_coef(),
                 'S' if m.ctrl => self.save_png(),
                 'V' => self.save_object(),
+                'W' if !m.ctrl => self.save_member(),
                 'S' => self.run_min(if m.shift { 'S' } else { 's' }, count),
                 'N' => self.run_min(if m.shift { 'N' } else { 'n' }, count),
                 'X' => {
@@ -893,7 +1026,7 @@ impl View {
 
         let doc = self.doc.clone();
         let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
-        let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && (t.1.len() > 1 || self.min_busy));
+        let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && (t.1.len() > 1 || self.min_busy)) && !(self.prefer_profile && n > 1);
         // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones);
         // the |Gp| monitor is always shown while a minimisation runs
         let plot_rect: Option<(i32, i32, i32, i32)> = if (self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace) {
@@ -1071,7 +1204,7 @@ impl View {
         if rendered.is_some() && hi > 200 && self.show_info {
             let chain = n > 1;
             let long = if chain {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: |Gp| / energy plot \u{b7} Shift+Space: play \u{b7} Del: delete member \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             } else {
                 "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             };

@@ -30,7 +30,7 @@ options
                      S PRSD_BB 10 steps, n Newton with finite-difference Hessian, N Newton with exact Hessian; a
                      count repeats), prints the trace. I<k> inserts a member between k and k+1 (I alone: after
                      the member being minimised); the following steps minimise the new member, e.g.
-                     --shape 10 --steps 5N,I10,5N
+                     --shape 10 --steps 5N,I10,5N. A / a add a member after the last / before the first.
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
@@ -40,15 +40,19 @@ options
                      written after each member, so an interrupted run keeps the finished ones
   --overall-command SEQ  steps for --overall-process (implies it), counts as typed in the window:
                      e.g. 9000S,20N = 9000 x S (PRSD_BB, 10 steps each), then 20 x N (default 1000S).
-                     I<k> inserts a member between k and k+1 (numbering at that point of the sequence), e.g.
+                     A / a add a member after the last / before the first (C0 extrapolated, coefficients of
+                     the boundary member; 2A = twice). I<k> inserts a member between k and k+1 (numbering at
+                     that point of the sequence), e.g.
                      I10,9000S,20N; steps before an I run on all members first, the I uses their results
   --keep SPEC        keep only some chain members, remove the others (before anything else runs):
                      C0:A,B  members with A <= C0 <= B, e.g. --keep C0:10.232143,11.23932
                      N:LIST  members by number (1-based, as in the file), e.g. --keep N:1,32,128 or N:1-10,20
                      The window, --steps, --overall-process and --insert-after then work on the kept chain;
                      files saved with V or --overall-process carry the selection in the name (-keep-C0_A_B)
-  --insert-after K   insert a chain member between members K and K+1 (1-based, as numbered in the file; may be
-                     repeated): C0 and coefficients are the means of the two. Combine with --steps / --shape,
+  --insert-after LIST insert chain members, e.g. --insert-after 1,3,5,7: one after the other in the given order,
+                     each between members K and K+1 of the chain as it is after the insertions before it (so
+                     sorted odd numbers 1,3,...,2N-3 halve every interval of an N-member chain); C0 and
+                     coefficients are the means of the two neighbours. Combine with --steps / --shape,
                      --overall-process, --show, or --save-object FILE to write the longer chain
   --thumb SIZE OUT   thumbnail PNG (first shape, transparent background, no text) -- for file managers
   --tips             mark the spicule tips in the PNG
@@ -61,9 +65,12 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   E: plotted quantity (E/Es, Wb, Ws, C, v) | P: plot on/off
   left+middle drag: move a cross-section plane in screen depth (drag up = deeper) | X: section on/off
   Shift+Left/Right: coefficient snapshots in $LA (if present)
-  s / S / n: minimisation step (PRSD, PRSD_BB, Newton) | Ctrl+Z undo | V: save the object | Ctrl+E: save .rds
+  s / S / n: minimisation step (PRSD, PRSD_BB, Newton) | Ctrl+Z undo | V: save the object | W: save the member alone | Ctrl+E: save .rds
   Shift+I: insert a chain member after the current one (C0 and coefficients: means of it and the next)
-  Left/Right, PgUp/PgDn, Home/End: member | Space: play chain | F: field | I: info | C: copy info
+  A / a: add a chain member after the last / before the first (C0 = 2 C0(last) - C0(last-1), resp.
+         2 C0(1) - C0(2); coefficients of the boundary member)
+  Left/Right, PgUp/PgDn, Home/End: member | Space: |Gp| / energy plot | Shift+Space: play chain |
+  Del (twice): remove the current member | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
 #[derive(Clone)]
@@ -142,7 +149,11 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--overall-command" => o.overall = Some(val(&mut i)?),
             "--keep" => o.keep = Some(val(&mut i)?),
-            "--insert-after" => o.insert_after.push(val(&mut i)?.parse().map_err(|_| "--insert-after K")?),
+            "--insert-after" => {
+                for x in val(&mut i)?.split([',', ' ', ';']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                    o.insert_after.push(x.parse().map_err(|_| format!("--insert-after: bad member number '{x}' (e.g. 1,3,5,7)"))?);
+                }
+            }
             "--show" => o.show = true,
             "--save-object" => o.save_object = Some(PathBuf::from(val(&mut i)?)),
             "--save-rds" => o.save_rds = Some(PathBuf::from(val(&mut i)?)),
@@ -289,14 +300,16 @@ fn run() -> i32 {
         }
     }
     if !o.insert_after.is_empty() {
-        // from the last position backwards, so the numbers refer to the file
-        let mut ks = o.insert_after.clone();
-        ks.sort_unstable();
-        ks.dedup();
-        for &k in ks.iter().rev() {
-            match doc.insert_after(k.max(1) - 1) {
+        // one after the other, in the given order: each number refers to the chain after the insertions before
+        // it, so "1,3,5,7" halves every interval of a 5-member chain
+        for &k in &o.insert_after {
+            if k == 0 {
+                eprintln!("error: --insert-after: members are numbered from 1");
+                return 2;
+            }
+            match doc.insert_after(k - 1) {
                 Ok(d) => {
-                    println!("inserted a member after member {k}: C0 = {}", memrbcv_core::rser::fmt_g(d.c0(k)));
+                    println!("inserted member {} / {} between {k} and {}: C0 = {}", k + 1, d.n_shapes(), k + 2, memrbcv_core::rser::fmt_g(d.c0(k)));
                     doc = Arc::new(d);
                 }
                 Err(e) => {
@@ -375,6 +388,21 @@ fn run() -> i32 {
                             ses_arc = sa;
                         }
                         Err(e) => eprintln!("I{k}: {e}"),
+                    }
+                }
+                Op::Extend(at_end) => {
+                    // add a member at the end / start from the boundary member; the following steps minimise it
+                    doc.set_coef(j, Some(ses_arc.lock().unwrap().a.clone()));
+                    match doc.extend_chain(at_end) {
+                        Ok(d) => {
+                            doc = Arc::new(d);
+                            let n = doc.n_shapes();
+                            j = if at_end { n - 1 } else { 0 };
+                            println!("added member {} / {n} {} (C0 {}, coefficients of the boundary member)", j + 1, if at_end { "after the last" } else { "before the first" }, memrbcv_core::rser::fmt_g(doc.c0(j)));
+                            let Some(sa) = begin(&doc, j) else { return 1 };
+                            ses_arc = sa;
+                        }
+                        Err(e) => eprintln!("{}: {e}", if at_end { "A" } else { "a" }),
                     }
                 }
                 Op::Step(count, k) => {
@@ -492,6 +520,8 @@ enum Op {
     Step(u64, char),
     /// insert a member after member k (1-based, numbering of the chain at that point); None: after the current one
     Insert(Option<usize>),
+    /// add a member after the last one (true, "A") or before the first one (false, "a")
+    Extend(bool),
 }
 
 /// parse "I10,9000S,20N" (items separated by commas / blanks; a count before s, S, n, N repeats it, as typed in
@@ -510,6 +540,13 @@ fn parse_seq(cmd: &str, opt: &str) -> Result<Vec<Op>, String> {
                 Some(k)
             };
             out.push(Op::Insert(k));
+            continue;
+        }
+        if let Some(rest) = item.strip_suffix(['A', 'a']) {
+            let c: usize = if rest.is_empty() { 1 } else { rest.parse().map_err(|_| format!("{opt}: bad count in '{item}'"))? };
+            for _ in 0..c {
+                out.push(Op::Extend(item.ends_with('A')));
+            }
             continue;
         }
         let k = item.chars().last().unwrap();
@@ -581,6 +618,8 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
         .map(|o| match o {
             Op::Step(c, k) => format!("{c} x {}", step_name(*k)),
             Op::Insert(k) => format!("insert a member after member {}", k.unwrap_or(0)),
+            Op::Extend(true) => "add a member after the last".to_string(),
+            Op::Extend(false) => "add a member before the first".to_string(),
         })
         .collect();
     println!("command {cmd}: {}", desc.join(", then "));
@@ -594,7 +633,7 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
     for (oi, op) in ops.into_iter().enumerate() {
         match op {
             Op::Step(c, k) => stage.push((c, k)),
-            Op::Insert(k) => {
+            Op::Insert(_) | Op::Extend(_) => {
                 if !stage.is_empty() {
                     if let Err(code) = run_stage(&doc, mm, &stage, &out) {
                         return code;
@@ -604,18 +643,31 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
                 if oi + 1 == n_ops {
                     break;
                 }
-                let k = k.unwrap_or(1);
-                match doc.insert_after(k - 1) {
+                let (res, k) = match op {
+                    Op::Insert(k) => {
+                        let k = k.unwrap_or(1);
+                        (doc.insert_after(k - 1), k)
+                    }
+                    Op::Extend(at_end) => (doc.extend_chain(at_end), 0),
+                    _ => unreachable!(),
+                };
+                match res {
                     Ok(d) => {
                         doc = Arc::new(d);
-                        println!("\n== inserted member {} / {} between {k} and {}: C0 = {} (means of the two)", k + 1, doc.n_shapes(), k + 2, memrbcv_core::rser::fmt_g(doc.c0(k)));
+                        match op {
+                            Op::Extend(at_end) => {
+                                let j = if at_end { doc.n_shapes() - 1 } else { 0 };
+                                println!("\n== added member {} / {} {}: C0 = {} (coefficients of the boundary member)", j + 1, doc.n_shapes(), if at_end { "after the last" } else { "before the first" }, memrbcv_core::rser::fmt_g(doc.c0(j)));
+                            }
+                            _ => println!("\n== inserted member {} / {} between {k} and {}: C0 = {} (means of the two)", k + 1, doc.n_shapes(), k + 2, memrbcv_core::rser::fmt_g(doc.c0(k))),
+                        }
                         if let Err(e) = doc.save_object(&out) {
                             eprintln!("error: {}: {e}", out.display());
                             return 1;
                         }
                     }
                     Err(e) => {
-                        eprintln!("error: I{k}: {e}");
+                        eprintln!("error: {}: {e}", if k > 0 { format!("I{k}") } else { "A / a".into() });
                         return 1;
                     }
                 }

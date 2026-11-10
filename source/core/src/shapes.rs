@@ -157,6 +157,37 @@ pub struct ShapeSet {
     pub tips_hist: Vec<Vec<Vec<[f64; 2]>>>,
     /// per main member: minimisation trace of earlier sessions, from $min_trace
     pub min_hist: Vec<Vec<HistRow>>,
+    /// MemRBC 0.7.0 object read as a chain (as MemRBC.CUDA Chain_from_MemRBC): saved as a new MemChain
+    pub conv: Option<Conv>,
+}
+
+/// what is needed to write a MemRBC 0.7.0 object as a MemChain (grid of $grd)
+#[derive(Clone, Debug, Default)]
+pub struct Conv {
+    /// $grd: GridType and its numeric vectors (U, V, w, wp, nu, nv, wx, wy) as stored
+    pub grid_type: String,
+    pub grid: Vec<(String, Vec<f64>)>,
+    /// triangulation (0-based) of the grid points
+    pub faces: Vec<[u32; 3]>,
+    /// the coefficients come from $StringTrans$phi (a 0.7.0 string) rather than $A
+    pub string: bool,
+}
+
+/// MemRBC 0.7.0: minimisation data as Chain_from_MemRBC(weights = "stored") builds them: the stored grid $grd
+/// (WGrid weights wp, RGrid w), the SEN reference recomputed from the l = 1 rows of ARef, Sobolev weights 1
+/// (weights_power = 0) unless $bas$wf is stored
+fn min_data_memrbc(obj: &RObj, k: usize) -> Option<MinData> {
+    let g = obj.get_exact("grd")?;
+    let u = g.get_exact("U")?.num()?;
+    let v = g.get_exact("V")?.num()?;
+    let kind = g.get_exact("GridType").map(|x| x.strings().join("")).unwrap_or_else(|| "grid".into());
+    let w = if kind == "WGrid" { g.get_exact("wp").or_else(|| g.get_exact("w")) } else { g.get_exact("w") }?.num()?;
+    let n = u.len();
+    if v.len() != n || w.len() != n || n == 0 {
+        return None;
+    }
+    let wf = obj.path(&["bas", "wf"]).and_then(|x| x.num()).filter(|x| x.len() == k && x.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or_else(|| vec![1.0; k]);
+    Some(MinData { u, v, w, refs: None, wf: Some(wf), kind })
 }
 
 /// name of the list element with the recorded minimisation trace
@@ -319,13 +350,37 @@ fn stored_grid(obj: &RObj) -> Option<StoredGrid> {
     let g = obj.get_exact("grid").or_else(|| obj.get_exact("grd"))?;
     let u = g.get_exact("U")?.num()?;
     let v = g.get_exact("V")?.num()?;
-    let f = g.get_exact("faces")?;
+    let n = u.len();
+    // MemChain: $grid$faces; MemRBC 0.7.0: the rgl mesh $grd$Obj$it (vertices $Obj$vb in grid order, checked;
+    // only the connectivity is used)
+    let f = match g.get_exact("faces") {
+        Some(f) => f,
+        None => {
+            let o = g.get_exact("Obj")?;
+            let vb = o.get_exact("vb")?.num()?;
+            if vb.len() != 4 * n || v.len() != n {
+                return None;
+            }
+            let ok = (0..n).all(|i| {
+                let (su, cu) = u[i].sin_cos();
+                let (sv, cv) = v[i].sin_cos();
+                let p = [vb[4 * i], vb[4 * i + 1], vb[4 * i + 2]];
+                let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-300);
+                // MemRBC 0.7.0 meshes may use the azimuth turned by pi (-x, -y, z)
+                let d = (p[2] * cu + (p[0] * cv + p[1] * sv).abs() * su) / r;
+                d > 0.999
+            });
+            if !ok {
+                return None;
+            }
+            o.get_exact("it")?
+        }
+    };
     let fv = f.num()?;
     let d = f.dim()?;
     if u.len() != v.len() || u.is_empty() || d.len() != 2 || d[0] != 3 {
         return None;
     }
-    let n = u.len();
     let mut faces = Vec::with_capacity(d[1]);
     for c in fv.chunks(3) {
         let t = [c[0] as i64 - 1, c[1] as i64 - 1, c[2] as i64 - 1];
@@ -610,11 +665,30 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
             }
         }
     }
-    let min_data = min_data(obj, k);
+    let mut min_data = min_data(obj, k);
+    let mut conv: Option<Conv> = None;
+    if obj.inherits(&["MemRBC"]) && !obj.inherits(&["MemChain"]) {
+        if let Some(md) = min_data_memrbc(obj, k) {
+            let g = obj.get_exact("grd");
+            let grid: Vec<(String, Vec<f64>)> = ["U", "V", "w", "wp", "nu", "nv", "wx", "wy"]
+                .iter()
+                .filter_map(|nm| g.as_ref().and_then(|g| g.get_exact(nm)).and_then(|x| x.num()).map(|v| (nm.to_string(), v)))
+                .collect();
+            conv = Some(Conv { grid_type: md.kind.clone(), grid, faces: sp_grid.as_ref().map(|s| s.faces.clone()).unwrap_or_default(), string: obj.path(&["StringTrans", "phi"]).is_some() });
+            min_data = Some(md);
+            info.notes.push("MemRBC 0.7.0 object read as a chain (as MemRBC.CUDA Chain_from_MemRBC): stored grid, targets $bas$Target; V / W save a MemChain".into());
+        }
+        // constraint targets: $bas$Target (Area, Volume) for every member, as Chain_from_MemRBC
+        if let Some(t) = obj.path(&["bas", "Target"]).and_then(|x| x.num()).filter(|t| t.len() >= 2) {
+            for tj in targets.iter_mut().take(n) {
+                *tj = Some([t[0], t[1]]);
+            }
+        }
+    }
     let tips_hist = tips_hist(obj, n);
     let min_hist = min_hist(obj, n);
     let l0 = lp.l0;
-    Ok(ShapeSet { min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

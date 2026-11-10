@@ -11,6 +11,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 1.3 | Standalone 3D viewer executable with text output of basic object information. | `memrbcv-view.exe`: window, plus the info table on the console |
 | 1.4 | Read the files that are mainly in qs2 format, as well as rds, RData and qdata. | R serialization reader in `core/src/rser.rs` and `qdata.rs` |
 | 1.5 | Ubuntu / Linux version with an installer, and the 3D window ported to Linux. | `bin/linux/memrbcv-view`, `linux/install.sh`, `linux/uninstall.sh` |
+| 1.6 | MemRBC 0.7.0 data such as `samples/Disco-Echino-Mf9-String.qs2` (a string in `$StringTrans`) become a chain inside the viewer, with full functionality (minimisation, insert / append / delete / keep, tracks, saving). | Read as MemRBC.CUDA `Chain_from_MemRBC()` builds the chain; saved as a new MemChain qs2 |
 
 ## 2. Installation and repository
 
@@ -39,6 +40,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 |---|---|---|
 | 4.1 | Instead of the play function alone: an energy plot next to the 3D view for chains with N > 1 (not a gallery). | Plot panel; click or drag selects a member; E cycles the quantity; P hides the plot |
 | 4.2 | Show the shapes of coefficient snapshots stored in the list `$LA`. | Shift+← / Shift+→ |
+| 4.3 | Toggle between the minimisation plot and the chain energy plot with the space key. | Space (the chain animation moved to Shift+Space) |
 
 ## 5. Spicules
 
@@ -73,6 +75,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 |---|---|---|
 | 7.1 | "V" saves the whole object, best as qs2, when working interactively. | V → `<file>-viewer.qs2` (RData input stays RData) |
 | 7.2 | The coefficients of a single shape can be exported. | Ctrl+E → `.rds` |
+| 7.3 | Write out the current frame as a single-member chain .qs2, keeping its track data, with the key "W" and the name `…-member-N.qs2`. | W → `<file>-member-<k>.qs2` with `$spicule_tracks` and `$min_trace` |
 
 ## 8. Command line: batch minimisation
 
@@ -89,6 +92,9 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 |---|---|---|
 | 9.1 | Insert a new frame with C0 = mean of the current and the next frame, initialised with the mean coefficients of the two. | Shift+I in the window (plain I keeps toggling the info panel) |
 | 9.2 | The insertion command in command-line steps and in the overall command: "I10" inserts one frame between frames 10 and 11. | `I<k>` in `--steps` and `--overall-command`; also `--insert-after K` |
+| 9.2a | Multiple `--insert-after` numbers, e.g. "1,3,5,7", inserted one after the other with the indices updated after every insertion, so that a chain (starting from 2 members) can be refined hierarchically with sorted odd numbers in increments of 2. | `--insert-after 1,3,5,7` |
+| 9.2b | Append a new C0 frame after the last shape with C0 = 2·C0(last) − C0(last−1), key "A"; likewise a new frame before the first, key "a" (C0 = 2·C0(1) − C0(2)). Both take over the coefficients of the corresponding current boundary frame. | A / a in the window; tokens `A` / `a` in `--steps` and `--overall-command` |
+| 9.2c | Delete function for removal of the current shape, with the Del key. | Del, pressed twice to confirm |
 | 9.3 | `--keep "C0:A,B"` erases all frames outside the C0 range A … B. | `--keep C0:10.232143,11.23932` |
 | 9.4 | `--keep "N:1,32,128"` keeps frames 1, 32 and 128 for interactive processing afterwards. | `--keep N:…` (ranges like `1-10` also work) |
 | 9.5 | Files saved afterwards carry the keep command in their name. | `<file>-keep-C0_A_B-viewer.qs2`, `<file>-keep-N_…-overall-….qs2` |

@@ -71,6 +71,7 @@ fn map_key(k: K) -> Option<Key> {
         K::Home => Key::Home,
         K::End => Key::End,
         K::Space => Key::Space,
+        K::Delete => Key::Delete,
         K::Equal | K::NumPadPlus => Key::Plus,
         K::Minus | K::NumPadMinus => Key::Minus,
         K::Escape => Key::Escape,

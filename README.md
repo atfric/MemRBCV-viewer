@@ -92,7 +92,9 @@ These work in the preview pane and in the window:
 | E | plotted quantity: E/Es → Wb → Ws → C → reduced volume v → number of spicules |
 | P | show or hide the energy plot |
 | ↑ ↓ | elevation |
-| Space | play the chain as an animation |
+| Space | switch between the minimisation \|Gp\| plot and the chain energy plot (a new minimisation step switches back to \|Gp\|) |
+| Shift+Space | play the chain as an animation |
+| Del | remove the current chain member (press Del twice; any other key cancels); V then saves the shorter chain |
 | left + middle button drag | cross-section: moves a plane parallel to the screen through the shape (drag up = deeper). The cut-open inside is grey, and the intersection contour is black. |
 | X | cross-section on (at the centre) / off |
 | T | spicule tip markers on / off |
@@ -110,9 +112,11 @@ These work in the preview pane and in the window:
 | N | minimisation: one Newton iteration with exact Hessian-vector products (forward-mode dual numbers; faster and exact) |
 | digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
 | Shift+I | insert a chain member after the current one (C0 and coefficients: means of it and the next member) |
+| A / a | add a chain member after the last / before the first (C0 extrapolated, coefficients of the boundary member) |
 | Ctrl+Z | undo the last minimisation step |
 | Ctrl+E | save the current coefficients as `.rds` next to the file |
 | V | save the whole object with the minimised coefficients as `<file>-viewer.qs2` |
+| W | save the current member alone as a one-member chain `<file>-member-<k>.qs2`, with its spicule tracks and minimisation history |
 
 For chains (N \> 1), an energy plot sits next to the 3D view (below it in narrow, tall panes). Members are computed in the background, and the plot fills in as they finish. The x axis is C0 when C0 changes monotonically along the chain (C0 series), otherwise the member index. The current member is marked in red.
 
@@ -154,6 +158,8 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 
 **Undo and saving.** Ctrl+Z undoes the last step. Ctrl+E writes the coefficients as `<file>_shape<k>_step<m>.rds`: a matrix [K, 3] with attribute `C0`, readable by `readRDS()` and by the viewer.
 
+**Saving one member (W).** Writes the current chain member alone as a MemChain with one member to `<file>-member-<k>.qs2` next to the input (k = its number in the chain as shown; `-2`, `-3`, … if the name exists; a `--keep` selection tag is part of the name). It contains the current, possibly minimised, coefficients, its C0 and target, and its recorded `$spicule_tracks` and `$min_trace` including this session's steps, so Q and the |Gp| history work when it is opened later. Everything else, including `$LA`, is copied from the file.
+
 **Saving the whole object (V).** Writes `<file>-viewer.qs2` next to the input (`-viewer2`, … if the name exists). The original file is never overwritten.
 - `.qs2` and `.rds` inputs become qs2: zstd blocks, no checksum, readable with `qs2::qs_read()`. `.RData` holds several objects, so it is written back as `.RData`.
 - The viewer keeps the file's R serialization stream and overwrites only the coefficient values of the minimised shapes, including `$LA` snapshots.
@@ -169,7 +175,8 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - The new member is selected; minimise it with s, S, n, N as any other. Other members keep their edits, trace and cached results.
 - V writes the longer chain: `$phi` gets N + 1 columns, `$C0` N + 1 entries and `$target` N + 1 columns. Everything else is copied from the file unchanged, so stored per-member results such as `$Newton`, `$PRSD` or `$StringTrans` still describe the old chain.
 - This works for MemChain objects whose `$C0` / `$target` are plain vectors without names, and not after the last member.
-- Command line: `--insert-after K` (repeatable, numbered as in the file) inserts before anything else runs, e.g. `--insert-after 3 --overall-process` or `--insert-after 3 --save-object longer.qs2`.
+- Command line: `--insert-after LIST` inserts before anything else runs, e.g. `--insert-after 3 --overall-process` or `--insert-after 3 --save-object longer.qs2`.
+- The numbers are applied one after the other in the given order, each referring to the chain as it is after the insertions before it. Sorted odd numbers 1, 3, …, 2N−3 therefore halve every interval of an N-member chain, for hierarchical refinement: a 2-member chain becomes 3 members with `1`, then 5 with `1,3`, then 9 with `1,3,5,7`, then 17 with `1,3,5,…,15`.
 - In step sequences (`--steps`, `--overall-command`) `I<k>` inserts a member between members k and k + 1, numbered as the chain is at that point of the sequence (see below).
 
 **Keeping part of a chain (`--keep`).** Removes all other chain members before anything else runs; the window, `--steps`, `--insert-after` and `--overall-process` then work on the kept members (numbered 1 … in their new order).
@@ -177,6 +184,8 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - `--keep "N:1,32,128"` keeps members 1, 32 and 128 (numbered as in the file); ranges also work: `"N:1-10,20"`.
 - Files saved afterwards carry the selection in their name: V writes `<file>-keep-C0_10.232143_11.23932-viewer.qs2`, `--overall-process` writes `<file>-keep-N_1_32_128-overall-<command>.qs2`. `--save-object FILE` uses the name given.
 - The saved chain has only the kept members in `$phi`, `$C0` and `$target`; `$LA` snapshots and everything else are copied unchanged.
+
+**Extending a chain (A / a).** A (Shift+A) adds a member after the last one with C0 = 2·C0(last) − C0(last−1); a adds one before the first with C0 = 2·C0(1) − C0(2). The new member takes over the current coefficients and Area / Volume targets of the boundary member next to it and is selected for minimisation. It needs at least 2 members; saving works as for inserted members. In step sequences (`--steps`, `--overall-command`) the tokens `A` and `a` do the same (`3A` = three times); in `--steps` the following steps minimise the new member.
 
 **All members in one run (`--overall-process`).** `memrbcv-view.exe --overall-process --overall-command "9000S,20N" file.qs2` minimises every chain member, one after the other, without a window:
 - The command uses the window's key counts: `9000S` means 9000 × S (PRSD_BB, 10 BB steps each), then `20N` means 20 Newton iterations with exact Hessian. `s`, `S`, `n`, `N` and counts can be combined freely, separated by commas. The default is `1000S`; `--overall-command` alone also starts the run.
@@ -242,6 +251,13 @@ The port is checked against the reference values in `Spicules.R` (D2E22p series)
 Environments, closures and byte code inside the objects are skipped. Legacy `qs` (`qs::qsave`) files are not supported.
 
 If an `.rds` file holds no shape, the preview shows the structure of the object (like `str()`).
+
+**MemRBC 0.7.0 objects are read as chains.** A MemRBC object with a stored grid (`$grd`), e.g. a 0.7.0 string such as `samples/Disco-Echino-Mf9-String.qs2` (16 images in `$StringTrans$phi`), becomes a chain in the viewer, as MemRBC.CUDA `Chain_from_MemRBC()` builds it:
+- Members: the images of `$StringTrans$phi` with `$StringTrans$C0` (otherwise `$A` with `attr(A, "C0")`); `$LA` snapshots as usual.
+- Energies, gradients and minimisation use the stored grid (`$grd$U`, `$grd$V`, WGrid weights `wp`), the SEN reference recomputed from the l = 1 rows of ARef, Sobolev weights 1 (`weights_power = 0`, unless `$bas$wf` is stored) and the targets `$bas$Target` (Area, Volume) for every member. For the sample this reproduces R's stored values: C equals `$StringTrans$C`, and |G| of the first image equals `$StringTrans$GN[1]` = 3.1278.
+- Spicules are counted on the stored mesh (`$grd$Obj$it`), as `Chain_spicules()` does on the converted chain.
+- Everything that works on chains works: minimisation, Shift+I / A / a / Del, `--keep`, `I<k>`, tracks and history.
+- V, W, `--overall-process` and `--save-object` write a new MemChain object (qs2): `phi`, `C0`, `grid` (with `X` and `faces`), `basis` (without the Ylm matrices), `ref`, `target`, `par`, `device`, `dtype`, `history`, `proc_time`, plus `LA`, `spicule_tracks` and `min_trace`. The other 0.7.0 contents (`$StringTrans` results, `$Ref` fields, `$history` calls, …) are not carried over. Reopened in the viewer, it gives identical values; it is meant to be read in R with `qs2::qs_read()` as a MemChain (not yet checked in R).
 
 ## Numerical notes
 

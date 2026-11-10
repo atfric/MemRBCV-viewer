@@ -231,6 +231,7 @@ fn map_key(k: u16) -> Option<Key> {
         VK_HOME => Key::Home,
         VK_END => Key::End,
         VK_SPACE => Key::Space,
+        VK_DELETE => Key::Delete,
         VK_ADD | VK_OEM_PLUS => Key::Plus,
         VK_SUBTRACT | VK_OEM_MINUS => Key::Minus,
         VK_ESCAPE => Key::Escape,

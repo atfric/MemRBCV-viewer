@@ -9,6 +9,7 @@ pub mod shapes;
 pub mod spicules;
 pub mod minimize;
 pub mod hvp;
+pub mod rwrite;
 #[cfg(windows)]
 pub mod winview;
 #[cfg(target_os = "linux")]
@@ -105,6 +106,8 @@ pub struct Doc {
     chain_off: Option<ChainOff>,
     /// per main shape: its column in the file (None: inserted in the viewer)
     main_src: Vec<Option<usize>>,
+    /// number of main shapes in the file
+    n_file: usize,
     /// part of the names of saved files describing a selection of members (e.g. "keep-C0_10_11")
     pub save_tag: Option<String>,
     /// where the object's top-level list sits in the payload (to add / replace $spicule_tracks)
@@ -271,6 +274,7 @@ impl Doc {
             source,
             shape_off,
             chain_off,
+            n_file: main_src.len(),
             main_src,
             save_tag: None,
             top,
@@ -473,8 +477,15 @@ impl Doc {
     /// stream, in the original container (qs2, rds, RData; bzip2 is written as gzip). Returns the number of shapes
     /// written with changed coefficients.
     pub fn save_object(&self, path: &std::path::Path) -> Result<usize, String> {
-        let src = self.source.as_ref().ok_or("this format (qdata) cannot be written back; use Ctrl+E for the coefficients")?;
         let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if s.conv.is_some() {
+            // a MemRBC 0.7.0 object read as a chain: written as a new MemChain
+            let (w, count) = self.memchain_object(s)?;
+            let bytes = rser::Source::qs2_bytes(&rwrite::serialize(&w), None);
+            std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            return Ok(count);
+        }
+        let src = self.source.as_ref().ok_or("this format (qdata) cannot be written back; use Ctrl+E for the coefficients")?;
         let mut payload = src.payload.clone();
         let mut count = 0;
         let restructured = self.restructured();
@@ -570,8 +581,9 @@ impl Doc {
     /// steps) of every main member. $spicule_tracks: NULL or a numeric matrix [m, 3] (snapshot, u, v; one row
     /// per tip; u = v = NA for a snapshot without tips). $min_trace: NULL or a matrix [r, 7] (see shapes). Only a
     /// back-reference to the symbol `dim` is written, so the reference table of the stream is unchanged.
-    fn write_tracks(&self, payload: &mut [u8], s: &shapes::ShapeSet, xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
-        let Some(top) = &self.top else { return Ok(()) };
+    /// per main member: the recorded spicule tracks as matrix data [m, 3] (column-major; empty: none) and the
+    /// minimisation history [r, 7]
+    fn track_matrices(&self, s: &shapes::ShapeSet) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
         let mut tracks: Vec<Vec<f64>> = Vec::with_capacity(s.n);
         let mut traces: Vec<Vec<f64>> = Vec::with_capacity(s.n);
         for j in 0..s.n {
@@ -592,6 +604,12 @@ impl Doc {
             let rows: Vec<[f64; 7]> = th.iter().map(|r| [r.session as f64, r.step as f64, shapes::method_code(r.method), r.e_es, r.gpn, r.cmax, r.nsp.map_or(f64::NAN, |x| x as f64)]).collect();
             traces.push((0..7).flat_map(|c| rows.iter().map(move |r| r[c])).collect());
         }
+        (tracks, traces)
+    }
+
+    fn write_tracks(&self, payload: &mut [u8], s: &shapes::ShapeSet, xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+        let Some(top) = &self.top else { return Ok(()) };
+        let (tracks, traces) = self.track_matrices(s);
         let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 7usize)];
         let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
@@ -676,6 +694,138 @@ impl Doc {
         Ok(())
     }
 
+    /// a MemRBC 0.7.0 object (read as a chain) as a MemChain object, as MemRBC.CUDA Chain_from_MemRBC() builds it
+    /// (stored grid with its triangulation, basis without the Ylm matrices, SEN reference from the l = 1 rows of
+    /// ARef, targets of $bas$Target, Sobolev weights as used), with all current members, $LA snapshots, recorded
+    /// spicule tracks and minimisation history. Returns it with the number of members changed in the viewer.
+    fn memchain_object(&self, s: &shapes::ShapeSet) -> Result<(rwrite::W, usize), String> {
+        use rwrite::W;
+        let conv = s.conv.as_ref().ok_or("not a converted object")?;
+        let mm = self.min_model().ok_or("no minimisation model")?;
+        let (n, k) = (s.n, s.k);
+        let mut phi = Vec::with_capacity(3 * k * n);
+        let mut changed = 0;
+        for j in 0..n {
+            phi.extend(self.coef(j).ok_or("no coefficients")?);
+            if self.is_edited(j) {
+                changed += 1;
+            }
+        }
+        let gv = |nm: &str| conv.grid.iter().find(|x| x.0 == nm).map(|x| x.1.clone());
+        let (u, v) = (gv("U").ok_or("grid without U")?, gv("V").ok_or("grid without V")?);
+        let np = u.len();
+        let mut x = vec![0.0; 3 * np];
+        for i in 0..np {
+            x[i] = u[i].sin() * v[i].cos();
+            x[np + i] = u[i].sin() * v[i].sin();
+            x[2 * np + i] = u[i].cos();
+        }
+        let mut grid: Vec<(&str, W)> = vec![("type", W::str1(&conv.grid_type)), ("U", W::real(u)), ("V", W::real(v)), ("ndof", W::int1(np as i32))];
+        for nm in ["w", "wp", "nu", "nv", "wx", "wy"] {
+            if let Some(val) = gv(nm) {
+                grid.push((nm, W::real(val)));
+            }
+        }
+        grid.push(("X", W::real(x).dim(np, 3)));
+        let faces: Vec<i32> = conv.faces.iter().flat_map(|f| f.iter().map(|&i| i as i32 + 1)).collect();
+        grid.push(("faces", W::int(faces).dim(3, conv.faces.len())));
+        let grid = W::named(grid).class(&["MemChainGrid"]);
+        // basis (the Ylm matrices are not stored; MemRBC.CUDA recomputes them)
+        let b = &mm.model.basis;
+        let mut ls = Vec::new();
+        let mut ms = Vec::new();
+        for l in 1..=b.l_max as i32 {
+            if b.pointsym && l % 2 == 0 {
+                continue;
+            }
+            for m in -l..=l {
+                ls.push(l);
+                ms.push(m);
+            }
+        }
+        let gtk: Vec<f64> = ls.iter().map(|&l| (l * l * (l + 1) * (l + 1)) as f64).collect();
+        let basis = W::named(vec![
+            ("L", W::int1(b.l_max as i32)),
+            ("Ai", W::int1(b.ai as i32)),
+            ("l", W::int(ls)),
+            ("m", W::int(ms)),
+            ("G.tk", W::real(gtk)),
+            ("wf", W::real(mm.wf.clone())),
+            ("weights_power", W::lgl1(None)),
+            ("pointsym", W::lgl1(Some(b.pointsym))),
+        ]);
+        // SEN reference on the grid (gi12 already x2, as R stores it)
+        let r = &mm.model.refs;
+        let aref: Vec<f64> = (0..3).flat_map(|c| (0..3).map(move |row| s.aref[row][c])).collect();
+        let reference = W::named(vec![
+            ("gi11", W::real(r.iter().map(|p| p.gi11).collect())),
+            ("gi12", W::real(r.iter().map(|p| p.gi12).collect())),
+            ("gi22", W::real(r.iter().map(|p| p.gi22).collect())),
+            ("dA", W::real(r.iter().map(|p| p.da).collect())),
+            ("ARef", W::real(aref).dim(3, 3)),
+            ("Lref", W::real1(1.0)),
+            ("source", W::str1("ellipsoid (l = 1 of ARef)")),
+        ]);
+        let mut target = Vec::with_capacity(2 * n);
+        for j in 0..n {
+            let t = s.targets[j].or(s.targets.iter().flatten().next().copied()).unwrap_or([140.0, 100.0]);
+            target.extend_from_slice(&t);
+        }
+        let target = W::real(target).dim(2, n).with("dimnames", W::list(vec![W::strs(&["Area", "Volume"]), W::null()]));
+        let p = &s.par;
+        let par = W::named(vec![
+            ("K_b", W::real1(p.k_b)),
+            ("K_ADE", W::real1(p.k_ade)),
+            ("Ka", W::real1(p.ka)),
+            ("mu", W::real1(p.mu)),
+            ("a2", W::real1(p.a2)),
+            ("a3", W::real1(p.a3)),
+            ("a4", W::real1(p.a4)),
+            ("b0", W::real1(p.b0)),
+            ("b1", W::real1(p.b1)),
+            ("b2", W::real1(p.b2)),
+            ("Es", W::real1(p.es)),
+            ("rho", W::real1(p.rho)),
+        ]);
+        let note = format!(
+            "converted from MemRBC 0.7.0 object{} by the MemRBCV viewer; L = {} , grid {}",
+            if conv.string { " ($StringTrans string)" } else { "" },
+            s.l,
+            conv.grid_type
+        );
+        let mut items: Vec<(&str, W)> = vec![
+            ("phi", W::real(phi).dim(3 * k, n)),
+            ("C0", W::real(s.c0[..n].to_vec())),
+            ("grid", grid),
+            ("basis", basis),
+            ("ref", reference),
+            ("target", target),
+            ("par", par),
+            ("device", W::str1("cpu")),
+            ("dtype", W::str1("float64")),
+            ("history", W::list(vec![W::str1(&note)])),
+            ("proc_time", W::real1(0.0)),
+        ];
+        if s.n_la > 0 {
+            let la: Vec<W> = (n..n + s.n_la).filter_map(|j| self.coef(j).map(|a| W::real(a).dim(k, 3).with("C0", W::real1(s.c0[j])))).collect();
+            items.push(("LA", W::list(la)));
+        }
+        let (tracks, traces) = self.track_matrices(s);
+        let mat = |d: Vec<Vec<f64>>, nc: usize| W::list(d.into_iter().map(|x| if x.is_empty() { W::null() } else { let m = x.len() / nc; W::real(x).dim(m, nc) }).collect());
+        if tracks.iter().any(|t| !t.is_empty()) {
+            items.push((shapes::TRACKS_NAME, mat(tracks, 3)));
+        }
+        if traces.iter().any(|t| !t.is_empty()) {
+            items.push((shapes::TRACE_NAME, mat(traces, 7)));
+        }
+        Ok((W::named(items).class(&["MemChain"]), changed))
+    }
+
+    /// a MemRBC 0.7.0 object read as a chain (saved as a new MemChain)
+    pub fn is_converted(&self) -> bool {
+        self.set.as_ref().map_or(false, |s| s.conv.is_some())
+    }
+
     /// number of chain members inserted in the viewer (not in the file)
     pub fn n_inserted(&self) -> usize {
         self.main_src.iter().filter(|x| x.is_none()).count()
@@ -689,7 +839,7 @@ impl Doc {
     /// can a member be inserted after main shape j (MemChain, a following member, writable layout)
     pub fn can_insert_after(&self, j: usize) -> Result<(), String> {
         let s = self.set.as_ref().map_err(|e| e.clone())?;
-        if s.chain_nodes.is_none() {
+        if s.chain_nodes.is_none() && s.conv.is_none() {
             return Err("inserting frames needs a MemChain object".into());
         }
         if j + 1 >= s.n {
@@ -709,38 +859,87 @@ impl Doc {
         let s = self.set.as_ref().map_err(|e| e.clone())?;
         let (a0, a1) = (self.coef(j).ok_or("no coefficients")?, self.coef(j + 1).ok_or("no coefficients")?);
         let mean: Vec<f64> = a0.iter().zip(&a1).map(|(x, y)| 0.5 * (x + y)).collect();
-        let mut ns = s.clone();
-        let at = (j + 1) * 3 * s.k;
-        ns.phi.splice(at..at, mean.iter().copied());
-        ns.c0.insert(j + 1, 0.5 * (s.c0[j] + s.c0[j + 1]));
         let t = match (s.targets[j], s.targets[j + 1]) {
             (Some(p), Some(q)) => Some([0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])]),
             _ => None,
         };
-        ns.targets.insert(j + 1, t);
-        ns.src_nodes.insert(j + 1, None);
-        ns.tips_hist.insert(j + 1, Vec::new());
-        ns.min_hist.insert(j + 1, Vec::new());
+        Ok(self.with_member(j + 1, mean, 0.5 * (s.c0[j] + s.c0[j + 1]), t))
+    }
+
+    /// a new document with a member added after the last one (`at_end`) or before the first one: C0 extrapolated
+    /// linearly from the two boundary members (2 C0(last) - C0(last-1), or 2 C0(1) - C0(2)); coefficients and
+    /// constraint targets taken over from the boundary member
+    pub fn extend_chain(&self, at_end: bool) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if s.chain_nodes.is_none() && s.conv.is_none() {
+            return Err("adding frames needs a MemChain object".into());
+        }
+        if s.n < 2 {
+            return Err("C0 can only be extrapolated from at least 2 members".into());
+        }
+        if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
+            return Err(format!("the chain cannot be written back with a new member: {b}"));
+        }
+        let n = s.n;
+        let (b, nb, pos) = if at_end { (n - 1, n - 2, n) } else { (0, 1, 0) };
+        let a = self.coef(b).ok_or("no coefficients")?;
+        Ok(self.with_member(pos, a, 2.0 * s.c0[b] - s.c0[nb], s.targets[b]))
+    }
+
+    /// a new document with a member (coefficients `a`, `c0`, targets) inserted at main position `pos`
+    fn with_member(&self, pos: usize, a: Vec<f64>, c0: f64, t: Option<[f64; 2]>) -> Doc {
+        let s = self.set.as_ref().unwrap();
+        let mut ns = s.clone();
+        let at = pos * 3 * s.k;
+        ns.phi.splice(at..at, a.iter().copied());
+        ns.c0.insert(pos, c0);
+        ns.targets.insert(pos, t);
+        ns.src_nodes.insert(pos, None);
+        ns.tips_hist.insert(pos, Vec::new());
+        ns.min_hist.insert(pos, Vec::new());
         ns.n += 1;
         let mut entries: Vec<std::sync::RwLock<Arc<Entry>>> = self.entries.iter().map(|e| std::sync::RwLock::new(e.read().unwrap().clone())).collect();
-        entries.insert(j + 1, std::sync::RwLock::new(Arc::new(Entry { coef: Some(Arc::new(mean)), ..Default::default() })));
+        entries.insert(pos, std::sync::RwLock::new(Arc::new(Entry { coef: Some(Arc::new(a)), ..Default::default() })));
         let mut shape_off = self.shape_off.clone();
-        shape_off.insert(j + 1, None);
+        shape_off.insert(pos, None);
         let mut main_src = self.main_src.clone();
-        main_src.insert(j + 1, None);
-        let sessions: std::collections::HashMap<usize, _> = self.sessions.lock().unwrap().iter().map(|(&k, v)| (if k > j { k + 1 } else { k }, v.clone())).collect();
-        Ok(self.rebuilt(ns, entries, shape_off, main_src, sessions))
+        main_src.insert(pos, None);
+        let sessions: std::collections::HashMap<usize, _> = self.sessions.lock().unwrap().iter().map(|(&k, v)| (if k >= pos { k + 1 } else { k }, v.clone())).collect();
+        self.rebuilt(ns, entries, shape_off, main_src, sessions)
+    }
+
+    /// write main member j alone as a one-member chain (current coefficients, recorded spicule tracks and
+    /// minimisation history; $LA and everything else as in the file) to `<file>[-<tag>]-member-<j+1>.<ext>` next to
+    /// `base` (`-2`, `-3`, ... if the name exists). Returns the path written.
+    pub fn save_member(&self, j: usize, base: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        if j >= self.n_shapes() {
+            return Err("select a chain member (not a $LA snapshot)".into());
+        }
+        if !self.can_save_object() {
+            return Err("this format (qdata) cannot be written back".into());
+        }
+        let d = self.keep(&[j], "member")?;
+        let b = self.tagged_path(base);
+        let stem = b.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+        let ext = self.object_ext();
+        let mut out = b.with_file_name(format!("{stem}-member-{}.{ext}", j + 1));
+        let mut k = 2;
+        while out.exists() {
+            out = b.with_file_name(format!("{stem}-member-{}-{k}.{ext}", j + 1));
+            k += 1;
+        }
+        d.save_object(&out)?;
+        Ok(out)
     }
 
     /// whether the members differ from the file's (inserted, removed or reordered)
     pub fn restructured(&self) -> bool {
-        self.main_src.len() != self.chain_off.as_ref().map_or(self.main_src.len(), |c| c.n_file) || self.main_src.iter().enumerate().any(|(i, x)| *x != Some(i))
+        self.main_src.len() != self.n_file || self.main_src.iter().enumerate().any(|(i, x)| *x != Some(i))
     }
 
     /// number of chain members of the file not kept
     pub fn n_removed(&self) -> usize {
-        let nf = self.chain_off.as_ref().map_or(self.main_src.len(), |c| c.n_file);
-        nf.saturating_sub(self.main_src.iter().filter(|x| x.is_some()).count())
+        self.n_file.saturating_sub(self.main_src.iter().filter(|x| x.is_some()).count())
     }
 
     /// a new document with only the main members `keep` (0-based, ascending); $LA snapshots stay. Edits, cached
@@ -769,10 +968,12 @@ impl Doc {
         let main_src = keep.iter().map(|&j| self.main_src[j]).collect();
         let sessions = self.sessions.lock().unwrap().iter().filter_map(|(&k, v)| all.iter().position(|&j| j == k).map(|p| (p, v.clone()))).collect();
         let mut d = self.rebuilt(ns, entries, shape_off, main_src, sessions);
-        d.save_tag = Some(match &self.save_tag {
-            Some(t) => format!("{t}-{tag}"),
-            None => tag.to_string(),
-        });
+        if !tag.is_empty() {
+            d.save_tag = Some(match &self.save_tag {
+                Some(t) => format!("{t}-{tag}"),
+                None => tag.to_string(),
+            });
+        }
         Ok(d)
     }
 
@@ -804,6 +1005,7 @@ impl Doc {
             shape_off,
             chain_off: self.chain_off.clone(),
             main_src,
+            n_file: self.n_file,
             save_tag: self.save_tag.clone(),
             top: self.top.clone(),
             sessions: std::sync::Mutex::new(sessions),
@@ -916,6 +1118,9 @@ impl Doc {
 
     /// file extension that [Doc::save_object] writes: "qs2", or "RData" for save() files
     pub fn object_ext(&self) -> &'static str {
+        if self.set.as_ref().map_or(false, |s| s.conv.is_some()) {
+            return "qs2";
+        }
         match self.source.as_ref().map(|s| &s.container) {
             Some(rser::Container::RData(_)) => "RData",
             _ => "qs2",
@@ -923,7 +1128,7 @@ impl Doc {
     }
 
     pub fn can_save_object(&self) -> bool {
-        self.source.is_some()
+        self.source.is_some() || self.set.as_ref().map_or(false, |s| s.conv.is_some())
     }
 
     /// minimisation model: stored grid, weights, SEN reference and Sobolev weights of the object when present
