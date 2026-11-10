@@ -143,6 +143,7 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
     let mut last_left: Option<(Instant, i32, i32)> = None;
     let mut last_tick = Instant::now();
     let mut buf: Vec<u32> = Vec::new();
+    let mut last_push = Instant::now();
 
     while win.is_open() {
         let mut resps: Vec<Resp> = Vec::new();
@@ -238,13 +239,19 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
             size = (w, h);
             dirty = true;
         }
+        let mut fresh = false;
         if dirty && w > 0 && h > 0 {
             let img = v.paint(w, h);
             buf = img.px;
             dirty = false;
+            fresh = true;
         }
-        if buf.len() == w * h && w > 0 {
+        // send the frame to the X server only when it changed (and now and then, for uncovered windows): pushing
+        // the full buffer 60 times a second costs CPU in the viewer and in the X server / compositor, which the
+        // minimisation threads then miss
+        if buf.len() == w * h && w > 0 && (fresh || last_push.elapsed() >= Duration::from_millis(250)) {
             let _ = win.update_with_buffer(&buf, w, h);
+            last_push = Instant::now();
         } else {
             win.update();
         }

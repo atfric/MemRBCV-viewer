@@ -95,7 +95,9 @@ These work in the preview pane and in the window:
 | Space | play the chain as an animation |
 | left + middle button drag | cross-section: moves a plane parallel to the screen through the shape (drag up = deeper). The cut-open inside is grey, and the intersection contour is black. |
 | X | cross-section on (at the centre) / off |
-| N | spicule tip markers on / off |
+| T | spicule tip markers on / off |
+| Q / q | spicule tracks (green lines on the surface) on / off |
+| Ctrl+Q | tracks over minimisation steps ↔ over chain frames |
 | Shift + ← → | coefficient snapshots stored in the list `$LA` (e.g. MMC / MALA runs). Shown after the main shapes; plain ← → returns to the main shapes. |
 | F | colouring: mean curvature H → SEN α → SEN β → none |
 | I | show or hide the info overlay |
@@ -105,7 +107,7 @@ These work in the preview pane and in the window:
 | s | minimisation: one PRSD step (projected Sobolev steepest descent, `del` = 1e-3) |
 | S | minimisation: PRSD_BB, 10 Barzilai-Borwein steps |
 | n | minimisation: one Newton iteration (trust-region SQP, finite-difference Hessian) |
-| N | Newton with exact Hessian (next version) |
+| N | minimisation: one Newton iteration with exact Hessian-vector products (forward-mode dual numbers; faster and exact) |
 | digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
 | Ctrl+Z | undo the last minimisation step |
 | Ctrl+E | save the current coefficients as `.rds` next to the file |
@@ -131,14 +133,21 @@ Single steps on the current shape, ported from MemRBC.CUDA (CPU, float64). Each 
 | S | `PRSD_Chain(method = "bb")` | 10 Barzilai-Borwein steps with non-monotone line search (`nm` = 8, `bb_tau` = 0.1); the BB step length carries over between presses |
 | n | `Newton_Chain()` | one trust-region SQP iteration: normal step onto the constraints, then Steihaug projected-preconditioned CG (`cg_max` = 60, `cg_tol` = 0.1) with rigid rotations projected out, then the ρ test and restoration |
 
-Newton's Hessian-vector products use central finite differences of the analytic gradient. R uses double autograd.
+For Newton's Hessian-vector products H·v there are two options:
+
+| Key | H·v | Notes |
+|---|---|---|
+| n | central finite differences of the analytic gradient | |
+| N | exact, forward mode | the analytic gradient of the Lagrangian is evaluated once with dual numbers A + εv, and the ε part is H·v (R uses double autograd) |
+
+N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 = 12.5 file it took 8–13 s per iteration in the build environment (2 cores), against 36–53 s with n. Its ρ values follow R's stored Newton trace for this file (1.018 / 0.942 against R's 1.019 / 0.947). Both reach |Gp| ≈ 1e-14 on converged shapes. The CLI letter is `N`: `--steps N,N,N`.
 
 **Third constraint on C.** In a chain where all members have the same C0 (e.g. a string between two shapes), minimising an inner frame 2 … N-1 also keeps the integrated curvature C at the value it had when that frame was first minimised. This is the equivalent of R's `fixC = TRUE`. The constraint iteration, the projected gradient and Newton's SQP step then use Area, Volume and C. |Gp| and max|c| refer to all three constraints. The end frames 1 and N, and chains with different C0 values, keep Area and Volume only. The info panel shows "minimisation constraints: Area, Volume and C" for such frames.
 
 **Where it runs.** On a MemChain the steps use the object's stored grid (`$grid`; on WGrid the weights `wp`, as R does), its stored SEN reference (`$ref`), its Sobolev weights (`$basis$wf`) and the targets `$target`. Other objects use the GLS grid, and the targets are the Area and Volume at the start.
 
 **What you see.**
-- The plot panel shows |Gp| per step on a log scale: blue = s, green = S, red = n.
+- The plot panel shows |Gp| per step on a log scale: blue = s, green = S, red = n, violet = N. It appears when a step starts, even if the plot is hidden (P), and is updated after every step, also during a repeated run such as `100S` (one point per S, i.e. per 10 BB iterations).
 - The info panel shows the last step: E/Es, |Gp| and max|c|.
 - The console prints one line per step.
 
@@ -175,9 +184,11 @@ The viewer shows:
 | Where | What |
 |----|----|
 | Info overlay | n, H range at the tips, the highest maximum below H_crit ("next", the threshold margin), and the polarity P |
-| 3D view | visible tips marked with dots (N toggles them) |
+| 3D view | visible tips marked with dots (T toggles them); tracks of the tips as green lines (Q / q, Ctrl+Q) |
 | Energy plot | n along the chain (press E until "number of spicules" appears) |
 | Console table | columns `Nsp H_tipmin H_tipmax H_next P` |
+
+**Spicule tracks (Q).** Q shows how the tips moved, as green lines drawn on the current surface; q hides them. By default the tracks follow the minimisation steps of the current shape (the tips are recorded after every step, and Ctrl+Z removes them with the step). Ctrl+Q switches to tracks over the chain frames 1 … N and back. Tips of successive snapshots are linked closest pair first, up to 0.35 rad on the parameter sphere (u, v); a tip without a partner starts a new track, so spicules that appear, merge or vanish give tracks that start or end. Tips sit on grid vertices, so a tip that moves less than the grid spacing gives no visible line.
 
 The port is checked against the reference values in `Spicules.R` (D2E22p series):
 

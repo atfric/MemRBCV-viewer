@@ -393,11 +393,11 @@ pub struct ShapeEval {
 }
 
 /// SEN reference per grid point: gi11, gi12 (already x2 as in R: -2F/D), gi22, dA
-struct RefPt {
-    gi11: f64,
-    gi12: f64,
-    gi22: f64,
-    da: f64,
+pub(crate) struct RefPt {
+    pub(crate) gi11: f64,
+    pub(crate) gi12: f64,
+    pub(crate) gi22: f64,
+    pub(crate) da: f64,
 }
 
 pub struct Model {
@@ -405,14 +405,46 @@ pub struct Model {
     pub grid: Grid,
     pub par: Params,
     pub aref: [[f64; 3]; 3],
-    refs: Vec<RefPt>,
+    pub(crate) refs: Vec<RefPt>,
 }
 
 /// coefficient matrix A [ai, 3] stored column-major as in R (A[k + c * ai])
 pub type Coef<'a> = &'a [f64];
 
-fn nthreads() -> usize {
+pub(crate) fn nthreads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
+}
+
+/// run `f(lo, hi)` over 0..n in parallel and return the results in index order. The range is cut into about 8
+/// chunks per thread that the threads take as they become free, so a slower core (busy with other work, an
+/// efficiency core, a lower clock) does not hold up the others; the result does not depend on the scheduling.
+pub(crate) fn par_chunks<R: Send>(n: usize, f: impl Fn(usize, usize) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let nt = nthreads().min(n / 64 + 1).max(1);
+    let nch = if nt == 1 { 1 } else { (nt * 8).min(n.div_ceil(64)).max(nt) };
+    let chunk = n.div_ceil(nch).max(1);
+    let nch = n.div_ceil(chunk).max(1);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> = (0..nch).map(|_| std::sync::Mutex::new(None)).collect();
+    let work = || loop {
+        let c = next.fetch_add(1, Ordering::Relaxed);
+        if c >= nch {
+            break;
+        }
+        let r = f(c * chunk, ((c + 1) * chunk).min(n));
+        *slots[c].lock().unwrap() = Some(r);
+    };
+    if nt == 1 {
+        work();
+    } else {
+        std::thread::scope(|sc| {
+            for _ in 1..nt {
+                sc.spawn(&work);
+            }
+            work();
+        });
+    }
+    slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
 }
 
 impl Model {
@@ -455,8 +487,6 @@ impl Model {
         let ai = self.basis.ai;
         assert_eq!(a.len(), 3 * ai);
         let nd = self.grid.ndof();
-        let nt = nthreads().min(nd / 64 + 1).max(1);
-        let chunk = nd.div_ceil(nt);
         let par = &self.par;
         // pass 1: geometry, fields, integrals, gradient pieces
         struct Part {
@@ -467,12 +497,7 @@ impl Model {
             sums: [f64; 5], // area, volume, curv, h2bc, ws
             g: Vec<f64>,    // 5 quantities x [ai, 3]: A, V, C, H2, Ws
         }
-        let parts: Vec<Part> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..nt)
-                .map(|t| {
-                    sc.spawn(move || {
-                        let lo = t * chunk;
-                        let hi = ((t + 1) * chunk).min(nd);
+        let parts: Vec<Part> = crate::geom::par_chunks(nd, |lo, hi| {
                         let mut w = self.basis.work();
                         let mut p = Part {
                             x: Vec::with_capacity(hi.saturating_sub(lo)),
@@ -585,10 +610,6 @@ impl Model {
                             }
                         }
                         p
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let mut ev = ShapeEval::default();
         let mut s = [0.0; 5];

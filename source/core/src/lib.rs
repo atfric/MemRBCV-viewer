@@ -8,6 +8,7 @@ pub mod rser;
 pub mod shapes;
 pub mod spicules;
 pub mod minimize;
+pub mod hvp;
 #[cfg(windows)]
 pub mod winview;
 #[cfg(target_os = "linux")]
@@ -382,12 +383,13 @@ impl Doc {
                         Some((m, nb)) => {
                             let ev = m.evaluate(&a, self.c0(j), false);
                             let kind = s.sp_grid.as_ref().map(|g| g.kind.clone()).unwrap_or_default();
-                            Arc::new(spicules::count(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len())))
+                            Arc::new(spicules::count(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len()), Some((&m.grid.u, &m.grid.v))))
                         }
                         None => match self.view(j) {
                             Some(v) => {
                                 let nb = self.sp_disp_nb.get_or_init(|| spicules::neighbours(v.x.len(), self.faces()));
-                                Arc::new(spicules::count(&v.h, &v.x, nb, st, "GLS display mesh"))
+                                let dm = self.disp.as_ref().or(self.model.as_ref());
+                                Arc::new(spicules::count(&v.h, &v.x, nb, st, "GLS display mesh", dm.map(|d| (&d.grid.u[..], &d.grid.v[..]))))
                             }
                             None => Arc::new(spicules::Spicules::default()),
                         },
@@ -609,6 +611,36 @@ impl Doc {
 
     /// as [Doc::render], optionally without the colour bar (thumbnails)
     pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]]) -> Option<(Image, Option<(f32, f32)>)> {
+        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[])
+    }
+
+    /// surface points of shape j at the parameter points of each track (great-circle segments subdivided, so the
+    /// lines follow the surface)
+    pub fn track_points(&self, j: usize, tracks: &[Vec<[f64; 2]>]) -> Vec<Vec<[f32; 3]>> {
+        let (Some(m), Some(a)) = (self.model.as_ref(), self.coef(j)) else { return Vec::new() };
+        let ai = m.basis.ai;
+        let mut w = m.basis.work();
+        tracks
+            .iter()
+            .map(|t| {
+                spicules::densify(t, 0.01)
+                    .into_iter()
+                    .map(|p| {
+                        m.basis.eval(p[0], p[1], 0, &mut w);
+                        let y = &w.y[..ai];
+                        let mut x = [0.0f32; 3];
+                        for c in 0..3 {
+                            x[c] = a[c * ai..(c + 1) * ai].iter().zip(y).map(|(p, q)| p * q).sum::<f64>() as f32;
+                        }
+                        x
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// as [Doc::render_ex], with polylines (spicule tracks) drawn on the surface
+    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>]) -> Option<(Image, Option<(f32, f32)>)> {
         let v = self.view(j)?;
         let mut img = Image::new(w, h, [1.0; 3]);
         match bg {
@@ -624,7 +656,7 @@ impl Doc {
         let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
         let bar = with_bar && zl.is_some() && w > 200;
         let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
-        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), ..Default::default() };
+        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), ..Default::default() };
         render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
         if bar {
             render::colorbar(&mut img, (w / 30).max(10));

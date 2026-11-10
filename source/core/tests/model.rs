@@ -104,3 +104,38 @@ fn derivative_signs() {
     b.eval(u, v, 2, &mut w);
     for j in 0..b.ai { println!("col {j}: Ylm_u {:.6} fd {:.6}", w.y[b.ai + j], (yp[j] - ym[j]) / (2.0 * d)); }
 }
+
+#[test]
+fn exact_hvp_vs_finite_differences() {
+    use memrbcv_core::geom::*;
+    let l = 6;
+    let b = Basis::new(l, false);
+    let ai = b.ai;
+    let m = Model::new(b.clone(), Grid::gls(grid_n(l)), Params::default(), aref_standard());
+    let mut a = vec![0.0; 3 * ai];
+    let r = aref_standard();
+    for i in 0..3 { for c in 0..3 { a[c * ai + i] = r[i][c]; } }
+    let mut s = 7u64;
+    let mut rnd = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((s >> 11) as f64 / (1u64 << 53) as f64) - 0.5 };
+    for j in 3..ai { for c in 0..3 { a[c * ai + j] = 0.5 * rnd() / (b.l[j] * b.l[j]) as f64; } }
+    let v: Vec<f64> = (0..3 * ai).map(|_| rnd()).collect();
+    let lam = [0.13, -0.09, 0.02];
+    let c0 = 1.1;
+    // value part of the dual evaluation = analytic gradient of L
+    let ev = m.evaluate(&a, c0, true);
+    let g = m.lagrangian_gradient(&a, c0, &lam);
+    for i in 0..3 * ai {
+        let gl = ev.grad_e[i] - lam[0] * ev.grad_a[i] - lam[1] * ev.grad_v[i] - lam[2] * ev.grad_c[i];
+        assert!((g[i] - gl).abs() < 1e-10 * gl.abs().max(1.0), "gradient {i}: {} vs {}", g[i], gl);
+    }
+    let hv = m.lagrangian_hvp(&a, &v, c0, &lam);
+    let h = 1e-5;
+    let ap: Vec<f64> = a.iter().zip(&v).map(|(x, y)| x + h * y).collect();
+    let am: Vec<f64> = a.iter().zip(&v).map(|(x, y)| x - h * y).collect();
+    let (gp, gm) = (m.lagrangian_gradient(&ap, c0, &lam), m.lagrangian_gradient(&am, c0, &lam));
+    let scale = hv.iter().fold(0.0f64, |x, y| x.max(y.abs()));
+    for i in 0..3 * ai {
+        let fd = (gp[i] - gm[i]) / (2.0 * h);
+        assert!((hv[i] - fd).abs() < 1e-6 * scale, "HVP {i}: exact {} fd {}", hv[i], fd);
+    }
+}

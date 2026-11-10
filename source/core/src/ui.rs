@@ -165,6 +165,17 @@ pub struct View {
     /// last selected main shape (chain member); shape >= n shows a $LA snapshot
     pub main: usize,
     pub show_tips: bool,
+    /// spicule tracks drawn on the surface (Q on, q off); over the minimisation steps of the current shape, or
+    /// over the chain frames (Ctrl+Q switches)
+    pub show_tracks: bool,
+    pub tracks_frames: bool,
+    /// (key, number of tracks, snapshots, surface polylines)
+    tracks_cache: Option<(u64, usize, usize, Arc<Vec<Vec<[f32; 3]>>>)>,
+    /// spicule tip parameters per minimisation step of the current shape (copied with the trace)
+    tips_cache: Vec<Vec<[f64; 2]>>,
+    /// trace and tips copied by the minimisation thread after each step (the session is locked again at once
+    /// for the next step, so the window would miss it)
+    min_live: Arc<Mutex<Option<(usize, Vec<crate::minimize::TraceRow>, Vec<Vec<[f64; 2]>>)>>>,
     min_status: Arc<Mutex<Option<String>>>,
     min_busy: bool,
     /// repeat count typed as digits before s / S / n (e.g. "9S": 9 x PRSD_BB)
@@ -233,6 +244,11 @@ impl View {
             section: None,
             main: shape.min(n.saturating_sub(1)),
             show_tips: true,
+            show_tracks: false,
+            tracks_frames: false,
+            tracks_cache: None,
+            tips_cache: Vec::new(),
+            min_live: Arc::new(Mutex::new(None)),
             min_status: Arc::new(Mutex::new(None)),
             min_busy: false,
             repeat: None,
@@ -356,14 +372,28 @@ impl View {
 
     /// copy the minimisation trace of the current shape for drawing
     fn refresh_trace(&mut self) {
-        self.trace_cache = None;
-        let Some(doc) = &self.doc else { return };
+        let Some(doc) = &self.doc else {
+            self.trace_cache = None;
+            return;
+        };
         if !doc.has_session(self.shape) {
+            self.trace_cache = None;
+            self.tips_cache.clear();
             return;
         }
         if let Some(ses) = doc.session(self.shape) {
-            if let Ok(g) = ses.try_lock() {
-                self.trace_cache = Some((self.shape, g.trace.clone()));
+            match ses.try_lock() {
+                Ok(g) => {
+                    self.trace_cache = Some((self.shape, g.trace.clone()));
+                    self.tips_cache = g.tips.iter().flatten().cloned().collect();
+                }
+                // a step is running on this shape: keep the last copy (the monitor stays visible)
+                Err(_) => {
+                    if self.trace_cache.as_ref().map_or(true, |t| t.0 != self.shape) {
+                        self.trace_cache = None;
+                        self.tips_cache.clear();
+                    }
+                }
             }
         }
     }
@@ -373,8 +403,11 @@ impl View {
         match n {
             Notify::Status => Resp::redraw(),
             Notify::MinStep(j) => {
-                if j == self.shape {
-                    self.refresh_trace();
+                if let Some((jj, tr, tips)) = self.min_live.lock().unwrap().take() {
+                    if jj == self.shape && j == jj {
+                        self.trace_cache = Some((jj, tr));
+                        self.tips_cache = tips;
+                    }
                 }
                 Resp::redraw()
             }
@@ -450,26 +483,35 @@ impl View {
             self.message = Some("a minimisation step is still running".into());
             return Resp::redraw();
         }
-        if kind == 'N' {
-            self.message = Some("N: Newton with exact Hessian-vector products comes in the next version; n uses finite differences".into());
-            return Resp::redraw();
-        }
         if doc.min_model().is_none() {
             return Resp::none();
         }
         let j = self.shape;
         let count = count.max(1);
+        // create the session (start point of the trace) here, so the |Gp| monitor shows from the first step on
+        let Some(ses0) = doc.session(j) else { return Resp::none() };
+        // spicule tips of the start point (for the tracks)
+        if let Some(sp) = doc.spicules(j) {
+            if let Ok(mut g) = ses0.lock() {
+                if g.tips.is_empty() {
+                    g.tips.push(Some(sp.tips_uv.clone()));
+                }
+            }
+        }
+        self.refresh_trace();
         self.min_busy = true;
         self.message = None;
         self.min_cancel.store(false, Ordering::Relaxed);
         let name = match kind {
             's' => "PRSD step",
             'S' => "PRSD_BB 10 steps",
+            'N' => "Newton (exact HVP)",
             _ => "Newton (FD)",
         };
         *self.min_status.lock().unwrap() = Some(if count > 1 { format!("{name} 1 / {count} ...") } else { format!("{name} ...") });
         let status = self.min_status.clone();
         let cancel = self.min_cancel.clone();
+        let live = self.min_live.clone();
         let nf = self.notifier.clone();
         let guard = BusyGuard::new();
         std::thread::spawn(move || {
@@ -495,16 +537,27 @@ impl View {
                         let row = match kind {
                             's' => g.prsd_step(mm, &progress),
                             'S' => g.prsd_bb(mm, &progress),
+                            'N' => g.newton_exact(mm, &progress),
                             _ => g.newton_fd(mm, &progress),
                         };
                         doc.set_coef(j, Some(g.a.clone()));
                         row
                     };
-                    println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}{tag}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
-                    if k < count {
-                        if let Some(f) = &nf {
-                            f(Notify::MinStep(j));
+                    // spicule tips after the step (for the tracks), computed outside the session lock
+                    {
+                        let sp = doc.spicules(j);
+                        let mut g = ses.lock().unwrap();
+                        let k = g.trace.len();
+                        g.tips.resize(k, None);
+                        if let Some(sp) = sp {
+                            g.tips[k - 1] = Some(sp.tips_uv.clone());
                         }
+                        // hand the trace to the window (|Gp| monitor and tracks updated every step)
+                        *live.lock().unwrap() = Some((j, g.trace.clone(), g.tips.iter().flatten().cloned().collect()));
+                    }
+                    println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}{tag}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
+                    if let Some(f) = &nf {
+                        f(Notify::MinStep(j));
                     }
                 }
                 Some(())
@@ -735,6 +788,15 @@ impl View {
                     self.show_profile = !self.show_profile;
                     Resp::redraw()
                 }
+                'Q' if m.ctrl => {
+                    self.tracks_frames = !self.tracks_frames;
+                    self.show_tracks = true;
+                    Resp::redraw()
+                }
+                'Q' => {
+                    self.show_tracks = m.shift;
+                    Resp::redraw()
+                }
                 'T' => {
                     self.show_tips = !self.show_tips;
                     Resp::redraw()
@@ -782,9 +844,10 @@ impl View {
 
         let doc = self.doc.clone();
         let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
-        let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && t.1.len() > 1);
-        // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones)
-        let plot_rect: Option<(i32, i32, i32, i32)> = if self.show_profile && (n > 1 || has_trace) {
+        let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && (t.1.len() > 1 || self.min_busy));
+        // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones);
+        // the |Gp| monitor is always shown while a minimisation runs
+        let plot_rect: Option<(i32, i32, i32, i32)> = if (self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace) {
             if wi >= 520 && hi >= 220 {
                 let pw = ((wi as f32 * 0.38) as i32).clamp(260, 560);
                 Some((wi - pw, 0, pw, hi))
@@ -820,7 +883,8 @@ impl View {
             let r = self.radius as f64;
             let usable = (vw.min(vh) as f64) * if vw > 200 { 0.42 } else { 0.46 };
             self.px_per_unit = usable / r.max(1e-9) * zoom;
-            d.render_ex(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks)
+            let lines = if self.show_tracks { self.track_lines(d) } else { Arc::new(Vec::new()) };
+            d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines)
         });
         if let Some((px, py, pw, ph)) = plot_rect {
             let c = crate::render::rgb(if dark { [0.12, 0.12, 0.13] } else { [0.995, 0.995, 0.995] });
@@ -885,6 +949,9 @@ impl View {
                             } else {
                                 lines.extend(d.shape_lines(self.shape));
                                 lines.push(format!("colour: {}", self.field.label()));
+                                if self.show_tracks {
+                                    lines.push(self.tracks_line());
+                                }
                                 if set.n_la > 0 {
                                     lines.push(format!("Shift+\u{2190}\u{2192}: {} coefficient snapshots in $LA", set.n_la));
                                 }
@@ -954,9 +1021,9 @@ impl View {
         if rendered.is_some() && hi > 200 && self.show_info {
             let chain = n > 1;
             let long = if chain {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: play \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             } else {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             };
             let short = if chain {
                 "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} I info"
@@ -1101,6 +1168,53 @@ impl View {
         }
     }
 
+    /// spicule tip snapshots for the tracks: per minimisation step of the current shape, or per chain frame
+    fn track_snaps(&self, d: &Doc) -> Vec<Vec<[f64; 2]>> {
+        if self.tracks_frames {
+            (0..d.n_shapes()).filter_map(|k| d.cached_spicules(k).map(|sp| sp.tips_uv.clone())).collect()
+        } else if self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape) {
+            self.tips_cache.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// spicule tracks as polylines on the current surface (cached)
+    fn track_lines(&mut self, d: &Doc) -> Arc<Vec<Vec<[f32; 3]>>> {
+        use std::hash::{Hash, Hasher};
+        let snaps = self.track_snaps(d);
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (self.shape, self.tracks_frames, d.is_edited(self.shape)).hash(&mut hs);
+        for s in &snaps {
+            s.len().hash(&mut hs);
+            for p in s {
+                p[0].to_bits().hash(&mut hs);
+                p[1].to_bits().hash(&mut hs);
+            }
+        }
+        if let Some(c) = d.coef(self.shape) {
+            for x in c.iter().take(8) {
+                x.to_bits().hash(&mut hs);
+            }
+        }
+        let key = hs.finish();
+        if let Some(c) = self.tracks_cache.as_ref().filter(|c| c.0 == key) {
+            return c.3.clone();
+        }
+        let tr = crate::spicules::tracks(&snaps, crate::spicules::TRACK_CUTOFF);
+        let pts = Arc::new(d.track_points(self.shape, &tr));
+        self.tracks_cache = Some((key, tr.len(), snaps.len(), pts.clone()));
+        pts
+    }
+
+    fn tracks_line(&self) -> String {
+        let src = if self.tracks_frames { "chain frames" } else { "minimisation steps" };
+        match &self.tracks_cache {
+            Some((_, nt, ns, _)) => format!("spicule tracks (green): {nt} over {ns} {src}   q off \u{b7} Ctrl+Q {}", if self.tracks_frames { "steps" } else { "frames" }),
+            None => format!("spicule tracks (green): {src}"),
+        }
+    }
+
     /// minimisation trace of the current shape: log10 |Gp| per step (points coloured by method)
     fn draw_trace(&mut self, g: &mut Image, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
         let Some((_, tr)) = self.trace_cache.clone() else { return };
@@ -1112,6 +1226,7 @@ impl View {
                 "PRSD" => 0x3060C0,
                 "PRSD_BB" => 0x209050,
                 "Newton-FD" => 0xD03020,
+                "Newton-HVP" => 0x8030B0,
                 _ => 0x808080,
             }
         };
@@ -1157,11 +1272,16 @@ impl View {
         }
         text(g, rx + 14, ry + 8, "minimisation: |Gp| per step", fsize, FontKind::Normal, fg, Align::Left);
         if !compact {
-            text(g, rx + 14, ry + 8 + fh + 5, "s PRSD (blue) \u{b7} S BB (green) \u{b7} n Newton (red) \u{b7} Ctrl+Z undo \u{b7} V save", ssize, FontKind::Normal, fg, Align::Left);
+            text(g, rx + 14, ry + 8 + fh + 5, "s PRSD (blue) \u{b7} S BB (green) \u{b7} n Newton FD (red) \u{b7} N exact (violet) \u{b7} Ctrl+Z undo \u{b7} V save", ssize, FontKind::Normal, fg, Align::Left);
         }
         if let Some(t) = tr.last() {
             let first = &tr[0];
             text(g, rx + 14, ry + 8 + if compact { fh + 5 } else { 2 * (fh + 5) }, &format!("step {}: E/Es {:.10} ({:+.3e})", t.step, t.e_es, t.e_es - first.e_es), fsize, FontKind::Normal, 0xD03020, Align::Left);
+        }
+        if self.min_busy && !compact {
+            if let Some(st) = self.min_status.lock().unwrap().clone() {
+                text(g, rx + 14, ry + rh - fh - 8, &format!("running: {st}  (Esc: stop)"), ssize, FontKind::Normal, 0xC07010, Align::Left);
+            }
         }
         text(g, x0, y1 + 6, "0", ssize, FontKind::Normal, fg, Align::Center);
         text(g, x1, y1 + 6, &format!("{}", n - 1), ssize, FontKind::Normal, fg, Align::Center);

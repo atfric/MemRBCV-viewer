@@ -27,7 +27,7 @@ options
   --phi DEG          elevation in view_matrix() convention (default -60)
   --plot Q           quantity of the chain plot: ees (E/Es, default), wb, ws, c, v, nsp (spicules)
   --steps SEQ        minimisation steps on --shape without window, e.g. s,s,S,n,n (s PRSD step, S PRSD_BB
-                     10 steps, n Newton with finite-difference Hessian), prints the trace
+                     10 steps, n Newton with finite-difference Hessian, N Newton with exact Hessian), prints the trace
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
@@ -259,8 +259,9 @@ fn run() -> i32 {
                 "s" => ses.prsd_step(mm, &quiet),
                 "S" => ses.prsd_bb(mm, &quiet),
                 "n" => ses.newton_fd(mm, &quiet),
+                "N" => ses.newton_exact(mm, &quiet),
                 _ => {
-                    eprintln!("unknown step '{c}' (s, S, n)");
+                    eprintln!("unknown step '{c}' (s, S, n, N)");
                     continue;
                 }
             };

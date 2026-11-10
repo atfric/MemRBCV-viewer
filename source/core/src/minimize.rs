@@ -181,6 +181,8 @@ pub struct Session {
     pub target_from_file: bool,
     pub trace: Vec<TraceRow>,
     pub undo: Vec<(Vec<f64>, usize)>,
+    /// spicule tip parameters (u, v) per trace row (filled by the viewer after each step; None: not computed)
+    pub tips: Vec<Option<Vec<[f64; 2]>>>,
     bb: BbState,
     delta: Option<(f64, f64)>,
     newton_started: bool,
@@ -231,7 +233,7 @@ impl Session {
             None => ([en.area, en.volume], false),
         };
         let target_c = if fix_c { Some(en.curv) } else { None };
-        let mut s = Session { a, c0, target, target_c, target_from_file: from_file, trace: Vec::new(), undo: Vec::new(), bb: BbState::default(), delta: None, newton_started: false, settings: MinSettings::default() };
+        let mut s = Session { a, c0, target, target_c, target_from_file: from_file, trace: Vec::new(), undo: Vec::new(), tips: Vec::new(), bb: BbState::default(), delta: None, newton_started: false, settings: MinSettings::default() };
         let st = s.state(mm, &s.a.clone());
         s.trace.push(TraceRow { step: 0, method: "start", e_es: st.e / mm.model.par.es, gpn: st.gpn, cmax: st.cmax, info: String::new(), seconds: 0.0 });
         s
@@ -277,6 +279,7 @@ impl Session {
             Some((a, n)) => {
                 self.a = a;
                 self.trace.truncate(n);
+                self.tips.truncate(n);
                 self.bb = BbState::default();
                 self.delta = None;
                 true
@@ -372,6 +375,16 @@ impl Session {
     /// one constrained Newton (SQP trust-region) iteration as Newton_Chain, Hessian-vector products by central
     /// finite differences of the analytic gradient of the Lagrangian
     pub fn newton_fd(&mut self, mm: &MinModel, progress: &dyn Fn(&str)) -> TraceRow {
+        self.newton(mm, progress, false)
+    }
+
+    /// one Newton iteration as [Session::newton_fd], with exact Hessian-vector products (forward-mode dual numbers
+    /// through the analytic gradient, see hvp.rs) instead of finite differences
+    pub fn newton_exact(&mut self, mm: &MinModel, progress: &dyn Fn(&str)) -> TraceRow {
+        self.newton(mm, progress, true)
+    }
+
+    fn newton(&mut self, mm: &MinModel, progress: &dyn Fn(&str), exact: bool) -> TraceRow {
         let t0 = std::time::Instant::now();
         self.push_undo();
         let st = self.settings;
@@ -424,6 +437,9 @@ impl Session {
                 return vec![0.0; n];
             }
             nhvp.set(nhvp.get() + 1);
+            if exact {
+                return mm.model.lagrangian_hvp(&a, v, c0, &lam);
+            }
             let h = st.fd_eps * anorm.max(1e-12) / nv;
             let ap: Vec<f64> = a.iter().zip(v).map(|(x, y)| x + h * y).collect();
             let am: Vec<f64> = a.iter().zip(v).map(|(x, y)| x - h * y).collect();
@@ -513,7 +529,7 @@ impl Session {
         if ok {
             self.a = at;
         }
-        self.record(mm, "Newton-FD", format!("{} rho {:.3}, CG {ncg} ({stop}), HVP {nhvp}, Delta {:.2e}", if ok { "accepted" } else { "rejected" }, rho, delta, nhvp = nhvp.get()), t0)
+        self.record(mm, if exact { "Newton-HVP" } else { "Newton-FD" }, format!("{} rho {:.3}, CG {ncg} ({stop}), HVP {nhvp}, Delta {:.2e}", if ok { "accepted" } else { "rejected" }, rho, delta, nhvp = nhvp.get()), t0)
     }
 }
 

@@ -31,6 +31,8 @@ pub struct Spicules {
     pub polarity: f64,
     /// tip positions
     pub tips: Vec<[f32; 3]>,
+    /// tip parameters (u = polar angle, v = azimuth) when the mesh vertices have them
+    pub tips_uv: Vec<[f64; 2]>,
     /// all local maxima (count)
     pub n_maxima: usize,
     /// mesh used: "stored grid ..." or "GLS display mesh"
@@ -55,7 +57,8 @@ pub fn neighbours(n: usize, faces: &[[u32; 3]]) -> Vec<Vec<u32>> {
     nb
 }
 
-pub fn count(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str) -> Spicules {
+/// `uv`: (u, v) of the mesh vertices, to report the tip parameters
+pub fn count(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str, uv: Option<(&[f64], &[f64])>) -> Spicules {
     let n = hfield.len().min(x.len()).min(nb.len());
     let h: Vec<f64> = (0..n).map(|i| st.sign * hfield[i] as f64).collect();
     // max over the closed ring-neighbourhood
@@ -117,7 +120,103 @@ pub fn count(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettin
         h_next: if below.is_finite() { st.sign * below } else { f64::NAN },
         polarity: if tips.is_empty() { f64::NAN } else { (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt() },
         tips: tips.iter().map(|&t| x[t]).collect(),
+        tips_uv: match uv {
+            Some((u, v)) if u.len() >= n && v.len() >= n => tips.iter().map(|&t| [u[t], v[t]]).collect(),
+            _ => Vec::new(),
+        },
         n_maxima: maxima.len(),
         mesh: mesh.to_string(),
     }
+}
+
+/// unit vector of the parameter point (u = polar angle, v = azimuth)
+pub fn uv_dir(p: [f64; 2]) -> [f64; 3] {
+    let (su, cu) = p[0].sin_cos();
+    let (sv, cv) = p[1].sin_cos();
+    [su * cv, su * sv, cu]
+}
+
+/// parameter point of a unit vector
+pub fn dir_uv(d: [f64; 3]) -> [f64; 2] {
+    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-300);
+    [(d[2] / r).clamp(-1.0, 1.0).acos(), d[1].atan2(d[0])]
+}
+
+/// angle between two parameter points on the unit sphere
+pub fn uv_angle(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (p, q) = (uv_dir(a), uv_dir(b));
+    let c = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let x = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt().atan2(c)
+}
+
+/// default largest parameter-sphere angle (rad) a tip may move between two snapshots and stay on its track
+pub const TRACK_CUTOFF: f64 = 0.35;
+
+/// link the tips of successive snapshots (minimisation steps or chain frames) into tracks: closest pairs first,
+/// each tip at most once, pairs farther apart than `cutoff` (rad on the parameter sphere) are not linked. A tip
+/// without a predecessor starts a track, a track without a successor ends. Returns the tracks with >= 2 points.
+pub fn tracks(snaps: &[Vec<[f64; 2]>], cutoff: f64) -> Vec<Vec<[f64; 2]>> {
+    let mut all: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    for snap in snaps {
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (ai, &t) in active.iter().enumerate() {
+            let last = *all[t].last().unwrap();
+            for (k, &p) in snap.iter().enumerate() {
+                let d = uv_angle(last, p);
+                if d <= cutoff {
+                    pairs.push((d, ai, k));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut used_a = vec![false; active.len()];
+        let mut next: Vec<Option<usize>> = vec![None; snap.len()];
+        for (_, ai, k) in pairs {
+            if !used_a[ai] && next[k].is_none() {
+                used_a[ai] = true;
+                next[k] = Some(active[ai]);
+            }
+        }
+        let mut new_active = Vec::with_capacity(snap.len());
+        for (k, &p) in snap.iter().enumerate() {
+            let t = match next[k] {
+                Some(t) => t,
+                None => {
+                    all.push(Vec::new());
+                    all.len() - 1
+                }
+            };
+            all[t].push(p);
+            new_active.push(t);
+        }
+        active = new_active;
+    }
+    all.into_iter().filter(|t| t.len() >= 2).collect()
+}
+
+/// points along a track on the parameter sphere, great-circle segments subdivided to steps <= `max_step` rad
+pub fn densify(track: &[[f64; 2]], max_step: f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for w in track.windows(2) {
+        let (p, q) = (uv_dir(w[0]), uv_dir(w[1]));
+        let ang = uv_angle(w[0], w[1]);
+        let m = ((ang / max_step).ceil() as usize).max(1);
+        let s = ang.sin();
+        for i in 0..m {
+            let t = i as f64 / m as f64;
+            let d = if s < 1e-9 {
+                [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2])]
+            } else {
+                let (fa, fb) = (((1.0 - t) * ang).sin() / s, (t * ang).sin() / s);
+                [fa * p[0] + fb * q[0], fa * p[1] + fb * q[1], fa * p[2] + fb * q[2]]
+            };
+            out.push(dir_uv(d));
+        }
+    }
+    if let Some(l) = track.last() {
+        out.push(*l);
+    }
+    out
 }
