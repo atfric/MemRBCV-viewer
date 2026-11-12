@@ -94,6 +94,7 @@ These work in the preview pane and in the window:
 | ↑ ↓ | elevation |
 | Space | switch between the minimisation \|Gp\| plot and the chain energy plot (a new minimisation step switches back to \|Gp\|) |
 | Shift+Space | play the chain as an animation |
+| Ctrl+← / Ctrl+→ | move the boundary between the 3D view and the plot panel (wider / narrower plot) |
 | Del | remove the current chain member (press Del twice; any other key cancels); V then saves the shorter chain |
 | left + middle button drag | cross-section: moves a plane parallel to the screen through the shape (drag up = deeper). The cut-open inside is grey, and the intersection contour is black. |
 | X | cross-section on (at the centre) / off |
@@ -113,6 +114,7 @@ These work in the preview pane and in the window:
 | digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
 | Shift+I | insert a chain member after the current one (C0 and coefficients: means of it and the next member) |
 | A / a | add a chain member after the last / before the first (C0 extrapolated, coefficients of the boundary member) |
+| Ctrl+Shift+A / Ctrl+A | add a copy of the last member after it with C0 + 0.05 / of the first member before it with C0 − 0.05 (works for a single shape, too) |
 | Ctrl+Z | undo the last minimisation step |
 | Ctrl+E | save the current coefficients as `.rds` next to the file |
 | V | save the whole object with the minimised coefficients as `<file>-viewer.qs2` |
@@ -156,6 +158,8 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - The info panel shows the last step: E in aJ (15 significant figures), |Gp| and max|c|.
 - The console prints one line per step.
 
+**Stopping criterion.** Repeated steps stop as soon as |Gp| is below 5e-10: in the window for a repeat count (`9S` stops early and says "converged"), in `--steps`, and in `--overall-process`, where a converged member gets no further steps. A single step typed in the window (s, S, n, N without count) is always done. Set the value with `--gp-tol X` (e.g. `--gp-tol 1e-11`; `--gp-tol 0` switches the criterion off); it also applies to the window opened with that option.
+
 **Undo and saving.** Ctrl+Z undoes the last step. Ctrl+E writes the coefficients as `<file>_shape<k>_step<m>.rds`: a matrix [K, 3] with attribute `C0`, readable by `readRDS()` and by the viewer.
 
 **Saving one member (W).** Writes the current chain member alone as a MemChain with one member to `<file>-member-<k>.qs2` next to the input (k = its number in the chain as shown; `-2`, `-3`, … if the name exists; a `--keep` selection tag is part of the name). It contains the current, possibly minimised, coefficients, its C0 and target, and its recorded `$spicule_tracks` and `$min_trace` including this session's steps, so Q and the |Gp| history work when it is opened later. Everything else, including `$LA`, is copied from the file.
@@ -178,6 +182,11 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - Command line: `--insert-after LIST` inserts before anything else runs, e.g. `--insert-after 3 --overall-process` or `--insert-after 3 --save-object longer.qs2`.
 - The numbers are applied one after the other in the given order, each referring to the chain as it is after the insertions before it. Sorted odd numbers 1, 3, …, 2N−3 therefore halve every interval of an N-member chain, for hierarchical refinement: a 2-member chain becomes 3 members with `1`, then 5 with `1,3`, then 9 with `1,3,5,7`, then 17 with `1,3,5,…,15`.
 - In step sequences (`--steps`, `--overall-command`) `I<k>` inserts a member between members k and k + 1, numbered as the chain is at that point of the sequence (see below).
+
+**Joining files into a chain.** Given two (or more) files, e.g. `memrbcv-view.exe shapeA-member-3.qs2 shapeB.qs2`, the viewer connects them into one chain: the members of each further file are appended after those of the first, in the order given, with their coefficients, C0, targets, recorded spicule tracks and minimisation history. Two single-shape files thus become a two-member chain, ready for Shift+I / `--insert-after` refinement and minimisation.
+- All files must have the same L (and point symmetry). Grid, parameters and SEN reference are those of the first file; a note is printed when a further file has other parameters or reference.
+- The first file must be a MemChain or a MemRBC 0.7.0 object with a stored grid. Saved files carry the join in their name: `<first>-join-<second>-viewer.qs2`.
+- Joining happens before `--keep`, `--insert-after`, `--steps` and `--overall-process`, which then work on the joined chain.
 
 **Keeping part of a chain (`--keep`).** Removes all other chain members before anything else runs; the window, `--steps`, `--insert-after` and `--overall-process` then work on the kept members (numbered 1 … in their new order).
 - `--keep "C0:10.232143,11.23932"` keeps the members with 10.232143 ≤ C0 ≤ 11.23932.

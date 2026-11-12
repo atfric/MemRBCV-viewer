@@ -821,6 +821,42 @@ impl Doc {
         Ok((W::named(items).class(&["MemChain"]), changed))
     }
 
+    /// a new document with the main members of `other` appended after the last member (coefficients, C0, targets,
+    /// recorded tracks and history); grid, parameters and reference stay those of this document. `tag` (e.g. the
+    /// other file's name) is added to the names of saved files.
+    pub fn append_from(&self, other: &Doc, tag: &str) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let o = other.set.as_ref().map_err(|e| format!("{}: {e}", other.name))?;
+        if s.chain_nodes.is_none() && s.conv.is_none() {
+            return Err(format!("{}: joining needs a MemChain or MemRBC 0.7.0 object as the first file", self.name));
+        }
+        if (o.l, o.pointsym, o.k) != (s.l, s.pointsym, s.k) {
+            return Err(format!("{}: L = {}{} does not match L = {}{} of {}", other.name, o.l, if o.pointsym { " (point-sym.)" } else { "" }, s.l, if s.pointsym { " (point-sym.)" } else { "" }, self.name));
+        }
+        if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
+            return Err(format!("the chain cannot be written back with a new member: {b}"));
+        }
+        let mut d: Option<Doc> = None;
+        for j in 0..o.n {
+            let cur = d.as_ref().unwrap_or(self);
+            let pos = cur.n_shapes();
+            let mut nd = cur.with_member(pos, other.coef(j).ok_or("no coefficients")?, o.c0[j], o.targets[j].or(s.targets.first().copied().flatten()));
+            if let Ok(ns) = nd.set.as_mut() {
+                ns.tips_hist[pos] = o.tips_hist.get(j).cloned().unwrap_or_default();
+                ns.min_hist[pos] = o.min_hist.get(j).cloned().unwrap_or_default();
+            }
+            d = Some(nd);
+        }
+        let mut d = d.ok_or_else(|| format!("{}: no members", other.name))?;
+        if !tag.is_empty() {
+            d.save_tag = Some(match &self.save_tag {
+                Some(t) => format!("{t}-{tag}"),
+                None => tag.to_string(),
+            });
+        }
+        Ok(d)
+    }
+
     /// a MemRBC 0.7.0 object read as a chain (saved as a new MemChain)
     pub fn is_converted(&self) -> bool {
         self.set.as_ref().map_or(false, |s| s.conv.is_some())
@@ -870,20 +906,30 @@ impl Doc {
     /// linearly from the two boundary members (2 C0(last) - C0(last-1), or 2 C0(1) - C0(2)); coefficients and
     /// constraint targets taken over from the boundary member
     pub fn extend_chain(&self, at_end: bool) -> Result<Doc, String> {
+        self.extend_chain_by(at_end, None)
+    }
+
+    /// as [Doc::extend_chain]; with `dc0` the new C0 is that of the boundary member plus `dc0` (after the last) or
+    /// minus `dc0` (before the first) instead of the linear extrapolation (works for one member, too)
+    pub fn extend_chain_by(&self, at_end: bool, dc0: Option<f64>) -> Result<Doc, String> {
         let s = self.set.as_ref().map_err(|e| e.clone())?;
         if s.chain_nodes.is_none() && s.conv.is_none() {
             return Err("adding frames needs a MemChain object".into());
         }
-        if s.n < 2 {
+        if s.n < 2 && dc0.is_none() {
             return Err("C0 can only be extrapolated from at least 2 members".into());
         }
         if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
             return Err(format!("the chain cannot be written back with a new member: {b}"));
         }
         let n = s.n;
-        let (b, nb, pos) = if at_end { (n - 1, n - 2, n) } else { (0, 1, 0) };
+        let (b, pos) = if at_end { (n - 1, n) } else { (0, 0) };
+        let c0 = match dc0 {
+            Some(d) => s.c0[b] + if at_end { d } else { -d },
+            None => 2.0 * s.c0[b] - s.c0[if at_end { n - 2 } else { 1 }],
+        };
         let a = self.coef(b).ok_or("no coefficients")?;
-        Ok(self.with_member(pos, a, 2.0 * s.c0[b] - s.c0[nb], s.targets[b]))
+        Ok(self.with_member(pos, a, c0, s.targets[b]))
     }
 
     /// a new document with a member (coefficients `a`, `c0`, targets) inserted at main position `pos`

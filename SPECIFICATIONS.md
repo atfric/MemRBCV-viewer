@@ -41,6 +41,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 4.1 | Instead of the play function alone: an energy plot next to the 3D view for chains with N > 1 (not a gallery). | Plot panel; click or drag selects a member; E cycles the quantity; P hides the plot |
 | 4.2 | Show the shapes of coefficient snapshots stored in the list `$LA`. | Shift+← / Shift+→ |
 | 4.3 | Toggle between the minimisation plot and the chain energy plot with the space key. | Space (the chain animation moved to Shift+Space) |
+| 4.4 | The boundary between the left 3D view and the right main 2D plot is movable with Ctrl+← / Ctrl+→. | Plot width 12 % … 80 % of the window, steps of 4 % |
 
 ## 5. Spicules
 
@@ -68,6 +69,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.8 | The \|Gp\| monitor window stays visible during minimisation steps. | Trace panel, shown while a step runs |
 | 6.9 | The monitor is updated after every step, also while e.g. "100S" is processed. | Per-step update of the trace |
 | 6.10 | Undo of a minimisation step. | Ctrl+Z |
+| 6.11 | Stopping criterion for minimiser steps: stop when \|Gp\| is below 5e-10, value settable from the command line; single interactive steps are still accepted. | `--gp-tol X` (default 5e-10); applies to repeat counts, `--steps`, `--overall-process` |
 
 ## 7. Saving
 
@@ -95,6 +97,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 9.2a | Multiple `--insert-after` numbers, e.g. "1,3,5,7", inserted one after the other with the indices updated after every insertion, so that a chain (starting from 2 members) can be refined hierarchically with sorted odd numbers in increments of 2. | `--insert-after 1,3,5,7` |
 | 9.2b | Append a new C0 frame after the last shape with C0 = 2·C0(last) − C0(last−1), key "A"; likewise a new frame before the first, key "a" (C0 = 2·C0(1) − C0(2)). Both take over the coefficients of the corresponding current boundary frame. | A / a in the window; tokens `A` / `a` in `--steps` and `--overall-command` |
 | 9.2c | Delete function for removal of the current shape, with the Del key. | Del, pressed twice to confirm |
+| 9.2d | When the viewer is called with two file names, each a separate shape, connect them as a two-member chain (more files: more members). | `memrbcv-view a.qs2 b.qs2`; saved as `a-join-b-…` |
+| 9.2e | Ctrl+Shift+A adds a new shape at the end as a copy of the last, with C0 increased by 0.05; Ctrl+A the same with the first member, inserted before it, C0 lowered by 0.05. | Ctrl+Shift+A / Ctrl+A |
 | 9.3 | `--keep "C0:A,B"` erases all frames outside the C0 range A … B. | `--keep C0:10.232143,11.23932` |
 | 9.4 | `--keep "N:1,32,128"` keeps frames 1, 32 and 128 for interactive processing afterwards. | `--keep N:…` (ranges like `1-10` also work) |
 | 9.5 | Files saved afterwards carry the keep command in their name. | `<file>-keep-C0_A_B-viewer.qs2`, `<file>-keep-N_…-overall-….qs2` |

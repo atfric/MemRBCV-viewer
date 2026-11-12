@@ -153,6 +153,25 @@ impl Ev {
     }
 }
 
+/// stopping criterion of repeated minimisation steps: no further step once |Gp| is below this value (bits of an
+/// f64; set with `--gp-tol`); single steps typed in the window are always done
+static GP_TOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3E01_2E0B_E826_D695); // 5e-10
+
+pub fn gp_tol() -> f64 {
+    f64::from_bits(GP_TOL.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_gp_tol(x: f64) {
+    GP_TOL.store(x.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Session {
+    /// |Gp| of the current point is below the stopping criterion [gp_tol]
+    pub fn converged(&self) -> bool {
+        self.trace.last().map_or(false, |r| r.gpn.is_finite() && r.gpn < gp_tol())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TraceRow {
     pub step: usize,

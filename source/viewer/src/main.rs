@@ -34,6 +34,9 @@ options
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
+  --gp-tol X         stopping criterion: no further minimisation steps once |Gp| < X (default 5e-10); applies
+                     to --steps, --overall-process and repeated steps in the window (e.g. 9S); a single step typed in
+                     the window is always done. 0 switches the criterion off
   --overall-process  minimise all chain members (images) one after the other without window, with the step
                      sequence of --overall-command, then save the whole object (as key V) as
                      <file>-overall-<command>.qs2 next to the input (RData input: .RData); the file is also
@@ -58,6 +61,8 @@ options
   --tips             mark the spicule tips in the PNG
   --la K             render the K-th coefficient snapshot of $LA instead of a main shape
   --section FRAC     cross-section plane at screen depth FRAC x radius (1 = front, 0 = centre, -1 = back)
+  FILE2 ...          further files: their members are appended to the chain of FILE (same L), e.g. two
+                     single shapes become a two-member chain; saved files are named <FILE>-join-<FILE2>-...
   -h, --help         this text
 
 window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | double click reset
@@ -69,13 +74,16 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Shift+I: insert a chain member after the current one (C0 and coefficients: means of it and the next)
   A / a: add a chain member after the last / before the first (C0 = 2 C0(last) - C0(last-1), resp.
          2 C0(1) - C0(2); coefficients of the boundary member)
+  Ctrl+Shift+A / Ctrl+A: copy of the last / first member added after / before it with C0 +/- 0.05
   Left/Right, PgUp/PgDn, Home/End: member | Space: |Gp| / energy plot | Shift+Space: play chain |
-  Del (twice): remove the current member | F: field | I: info | C: copy info
+  Del (twice): remove the current member | Ctrl+Left/Right: move the 3D / plot boundary | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
 #[derive(Clone)]
 pub struct Opts {
     pub file: Option<PathBuf>,
+    /// further files: their members are appended to the chain of the first
+    pub more_files: Vec<PathBuf>,
     pub window: bool,
     pub table: bool,
     pub grad: bool,
@@ -101,7 +109,7 @@ pub struct Opts {
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -142,6 +150,10 @@ fn parse_args() -> Result<Opts, String> {
                 o.window = false;
             }
             "--steps" => o.steps = Some(val(&mut i)?),
+            "--gp-tol" => {
+                let x: f64 = val(&mut i)?.parse().map_err(|_| "--gp-tol X (e.g. 1e-11)")?;
+                memrbcv_core::minimize::set_gp_tol(x);
+            }
             "--overall-process" => {
                 if o.overall.is_none() {
                     o.overall = Some("1000S".into());
@@ -169,6 +181,8 @@ fn parse_args() -> Result<Opts, String> {
             s => {
                 if o.file.is_none() {
                     o.file = Some(PathBuf::from(s));
+                } else {
+                    o.more_files.push(PathBuf::from(s));
                 }
             }
         }
@@ -281,6 +295,32 @@ fn run() -> i32 {
         }
     };
     let mut doc = doc;
+    // several files: one chain, the members of each further file appended in order
+    for f in &o.more_files {
+        let other = match Doc::from_path(f) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+        let stem = f.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+        let tag: String = format!("join-{stem}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
+        match doc.append_from(&other, &tag) {
+            Ok(d) => {
+                let n0 = doc.n_shapes();
+                if other.set.as_ref().map_or(false, |o| o.par.values() != doc.set.as_ref().map(|s| s.par.values()).unwrap_or_default() || o.aref != doc.set.as_ref().map(|s| s.aref).unwrap_or_default()) {
+                    println!("note: {} has other parameters or SEN reference; those of {} are used", other.name, doc.name);
+                }
+                println!("joined {}: member(s) {} .. {} of the chain (C0 {})", other.name, n0 + 1, d.n_shapes(), (n0..d.n_shapes()).map(|j| memrbcv_core::rser::fmt_g(d.c0(j))).collect::<Vec<_>>().join(", "));
+                doc = Arc::new(d);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
     if let Some(spec) = &o.keep {
         match keep_members(&doc, spec) {
             Ok((sel, tag)) => match doc.keep(&sel, &tag) {
@@ -409,6 +449,10 @@ fn run() -> i32 {
                     let quiet = |_: &str| {};
                     let mut ses = ses_arc.lock().unwrap();
                     for _ in 0..count {
+                        if ses.converged() {
+                            println!("     |Gp| below {:.1e}: no further {k} steps", memrbcv_core::minimize::gp_tol());
+                            break;
+                        }
                         let r = match k {
                             's' => ses.prsd_step(mm, &quiet),
                             'S' => ses.prsd_bb(mm, &quiet),
@@ -699,6 +743,10 @@ fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u6
             // a progress line about every 5 % of a long group, and the last step
             let every = (count / 20).max(1);
             for i in 1..=count {
+                if ses.converged() {
+                    println!("  |Gp| {:.4e} below {:.1e}: no further steps for this member", ses.trace.last().map_or(0.0, |r| r.gpn), memrbcv_core::minimize::gp_tol());
+                    break 'groups;
+                }
                 let r = match k {
                     's' => ses.prsd_step(mm, &quiet),
                     'S' => ses.prsd_bb(mm, &quiet),

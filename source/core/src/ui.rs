@@ -168,6 +168,8 @@ pub struct View {
     pub show_tips: bool,
     /// Space: show the chain energy plot instead of the minimisation |Gp| plot
     prefer_profile: bool,
+    /// width of the plot panel as a fraction of the window (Ctrl+Left / Ctrl+Right move the boundary)
+    pub plot_frac: f32,
     /// Del pressed once: member waiting for the confirming second Del
     pending_delete: Option<usize>,
     /// spicule tracks drawn on the surface (Q on, q off); over the minimisation steps of the current shape, or
@@ -250,6 +252,7 @@ impl View {
             main: shape.min(n.saturating_sub(1)),
             show_tips: true,
             prefer_profile: false,
+            plot_frac: 0.38,
             pending_delete: None,
             show_tracks: false,
             tracks_frames: false,
@@ -312,6 +315,7 @@ impl View {
         let mut v = View::new(doc, self.field, 0, self.init_theta, self.init_phi, Some(p), self.top_level);
         v.bg = self.bg;
         v.show_profile = self.show_profile;
+        v.plot_frac = self.plot_frac;
         v.quantity = self.quantity;
         let nf = self.notifier.clone();
         *self = v; // dropping the old state cancels its prefetch
@@ -532,6 +536,12 @@ impl View {
                         println!("{}: stopped after {} of {count} steps", doc.shape_label(j), k - 1);
                         break;
                     }
+                    // repeated steps stop at the |Gp| criterion (a single step is always done)
+                    if count > 1 && ses.lock().unwrap().converged() {
+                        println!("{}: |Gp| below {:.1e} after {} of {count} steps: stopped", doc.shape_label(j), crate::minimize::gp_tol(), k - 1);
+                        *status.lock().unwrap() = Some(format!("converged (|Gp| < {:.1e})", crate::minimize::gp_tol()));
+                        break;
+                    }
                     let tag = if count > 1 { format!(" [{k} / {count}]") } else { String::new() };
                     let progress = |t: &str| {
                         *status.lock().unwrap() = Some(format!("{t}{tag}"));
@@ -627,13 +637,13 @@ impl View {
 
     /// A: add a member after the last one, a: before the first one (C0 extrapolated, coefficients of the boundary
     /// member)
-    fn extend_frame(&mut self, at_end: bool) -> Resp {
+    fn extend_frame(&mut self, at_end: bool, dc0: Option<f64>) -> Resp {
         let Some(doc) = self.doc.clone() else { return Resp::none() };
         if self.min_busy {
             self.message = Some("a minimisation step is still running".into());
             return Resp::redraw();
         }
-        match doc.extend_chain(at_end) {
+        match doc.extend_chain_by(at_end, dc0) {
             Ok(nd) => {
                 if let Some(c) = self.prefetch.take() {
                     c.store(true, Ordering::Relaxed);
@@ -923,6 +933,16 @@ impl View {
 
     fn key_inner(&mut self, k: Key, m: Mods, count: u32) -> Resp {
         match k {
+            // move the boundary between the 3D view and the plot panel
+            Key::Left if m.ctrl => {
+                self.plot_frac = (self.plot_frac + 0.04).min(0.8);
+                self.show_profile = true;
+                Resp::redraw()
+            }
+            Key::Right if m.ctrl => {
+                self.plot_frac = (self.plot_frac - 0.04).max(0.12);
+                Resp::redraw()
+            }
             Key::Left if m.shift => self.step_la(-1),
             Key::Right if m.shift => self.step_la(1),
             Key::Left | Key::PageUp => self.set_shape(self.main as isize - if self.shape >= self.n() { 0 } else { 1 }),
@@ -960,7 +980,9 @@ impl View {
                     Resp::redraw()
                 }
                 'I' if m.shift => self.insert_frame(),
-                'A' if !m.ctrl => self.extend_frame(m.shift),
+                'A' if !m.ctrl => self.extend_frame(m.shift, None),
+                // Ctrl+Shift+A / Ctrl+A: copy of the last / first member with C0 + / - 0.05
+                'A' => self.extend_frame(m.shift, Some(0.05)),
                 'I' => {
                     self.show_info = !self.show_info;
                     Resp::redraw()
@@ -1031,7 +1053,7 @@ impl View {
         // the |Gp| monitor is always shown while a minimisation runs
         let plot_rect: Option<(i32, i32, i32, i32)> = if (self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace) {
             if wi >= 520 && hi >= 220 {
-                let pw = ((wi as f32 * 0.38) as i32).clamp(260, 560);
+                let pw = ((wi as f32 * self.plot_frac) as i32).clamp(160.min(wi - 160), (wi - 160).max(160));
                 Some((wi - pw, 0, pw, hi))
             } else if hi >= 320 {
                 let ph = ((hi as f32 * 0.36) as i32).clamp(150, 300);
@@ -1204,7 +1226,7 @@ impl View {
         if rendered.is_some() && hi > 200 && self.show_info {
             let chain = n > 1;
             let long = if chain {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: |Gp| / energy plot \u{b7} Shift+Space: play \u{b7} Del: delete member \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: |Gp| / energy plot \u{b7} Shift+Space: play \u{b7} Del: delete member \u{b7} Ctrl+\u{2190}\u{2192}: plot width \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             } else {
                 "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
             };
