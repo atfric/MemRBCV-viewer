@@ -20,6 +20,8 @@ The geometry and energy code is ported from the R package MemRBCV 0.2.0:
 
 It reads MemRBC 0.7.0, MemRBC4 and MemRBC.CUDA objects (`MemRBC`, `MemChain`, `MemRBC_Ens`) as well as plain coefficient arrays.
 
+Implementation details (file formats, numerics, automatic differentiation, threads) are in [IMPLEMENTATION.md](IMPLEMENTATION.md). The minimisation methods s, S, n and N are explained in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md). The change log of the implementation steps is [ImplementaionSteps.md](ImplementaionSteps.md).
+
 ## Install
 
 1.  Double-click `install.cmd`. You can start it from any copy of the folder, including this git checkout. It does three things:
@@ -115,6 +117,8 @@ These work in the preview pane and in the window:
 | Shift+I | insert a chain member after the current one (C0 and coefficients: means of it and the next member) |
 | A / a | add a chain member after the last / before the first (C0 extrapolated, coefficients of the boundary member) |
 | Ctrl+Shift+A / Ctrl+A | add a copy of the last member after it with C0 + 0.05 / of the first member before it with C0 − 0.05 (works for a single shape, too) |
+| Ctrl+P | 3D scatter plot instead of the shape: (H, α, β) of every display-mesh point of all chain members, coloured by the member's C0 (colour bar); rotate and zoom as the shape; Ctrl+P again shows the shape |
+| Alt+Z | pole axis on / off: a straight line along the direction from X(u = 0) to X(u = π) of the parametrisation, centred between the two poles, 1.2 times as long as the z-range of the shape (magenta; solid where visible, dashed where hidden by the surface); the info panel gives the pole distance and the unit direction |
 | Ctrl+Z | undo the last minimisation step |
 | Ctrl+E | save the current coefficients as `.rds` next to the file |
 | V | save the whole object with the minimised coefficients as `<file>-viewer.qs2` |
@@ -157,6 +161,8 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - The plot panel shows |Gp| per step on a log scale: blue = s, green = S, red = n, violet = N. It appears when a step starts, even if the plot is hidden (P), and is updated after every step, also during a repeated run such as `100S` (one point per S, i.e. per 10 BB iterations).
 - The info panel shows the last step: E in aJ (15 significant figures), |Gp| and max|c|.
 - The console prints one line per step.
+
+**Threads.** Energies, gradients and minimisation steps use all logical CPUs (at most 16). `--threads N` limits them, e.g. `--threads 4` to leave cores free for other work; it applies to command-line runs and to the window.
 
 **Stopping criterion.** Repeated steps stop as soon as |Gp| is below 5e-10: in the window for a repeat count (`9S` stops early and says "converged"), in `--steps`, and in `--overall-process`, where a converged member gets no further steps. A single step typed in the window (s, S, n, N without count) is always done. Set the value with `--gp-tol X` (e.g. `--gp-tol 1e-11`; `--gp-tol 0` switches the criterion off); it also applies to the window opened with that option.
 
@@ -232,7 +238,9 @@ The viewer shows:
 
 **Spicule tracks (Q).** Q shows how the tips moved, as green lines drawn on the current surface; q hides them. By default the tracks follow the minimisation steps of the current shape (the tips are recorded after every step, and Ctrl+Z removes them with the step). Ctrl+Q switches to tracks over the chain frames 1 … N and back. Tips of successive snapshots are linked closest pair first, up to 0.35 rad on the parameter sphere (u, v); a tip without a partner starts a new track, so spicules that appear, merge or vanish give tracks that start or end. Tips sit on grid vertices, so a tip that moves less than the grid spacing gives no visible line.
 
-**The minimisation history is saved too.** Each saved file also gets `$min_trace`: per chain member NULL or a matrix [r, 7] with columns run, step, method (0 start, 1 PRSD, 2 PRSD_BB, 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c| and spicule count (NA where not recorded). When the minimisation of a member is continued in a later session, the |Gp| plot shows the whole history: the earlier runs, a dashed vertical line labelled "restart" where each new run begins, and an orange tick with the new count ("19 sp") wherever the spicule count changes (the first known count is labelled at the start). The plot title gives the total step and the run number.
+**The minimisation history is saved too.** Each saved file also gets `$min_trace`: per chain member NULL or a matrix [r, 8] with columns run, step, method (0 start, 1 PRSD, 2 PRSD_BB, 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c|, spicule count (NA where not recorded) and the computing time of the step in seconds (files written before 2026-11-12 have 7 columns, without the time). When the minimisation of a member is continued in a later session, the |Gp| plot shows the whole history: the earlier runs, a dashed vertical line labelled "restart" where each new run begins, and an orange tick with the new count ("19 sp") wherever the spicule count changes (the first known count is labelled at the start). The plot title gives the total step and the run number.
+
+**Elapsed minimisation time (TEMT / temt).** The info panel shows **TEMT**, the total elapsed minimisation time of all s / S / n / N steps of all members, counted from the first recorded step on: earlier sessions (stored in the file) plus this session; both values change at the end of each step, not while a step runs. Undo (Ctrl+Z) does not reduce it: the time was spent. The footer of the plot panel on the right shows **temt**, the same for the current member. Saved files keep it in `$min_time` (seconds per member), so reopening continues the count; for files without `$min_time` the step times of `$min_trace` are summed. `--overall-process` prints the per-member value in its summary ("all runs").
 
 **Tracks are saved with the object.** The tips recorded during minimisation are written into the saved file (V, `--overall-process`, `--steps … --save-object`) as a new list element `$spicule_tracks`, so a later session shows them with Q right after opening, and further minimisation appends to them.
 - `$spicule_tracks` is a list with one entry per chain member: `NULL`, or a numeric matrix [m, 3] with columns snapshot, u, v (one row per tip; a snapshot without tips is a row with u = v = NA). In R: `split(as.data.frame(x), x[, 1])` gives the tips per snapshot.

@@ -203,6 +203,8 @@ pub struct Session {
     pub undo: Vec<(Vec<f64>, usize)>,
     /// spicule tip parameters (u, v) per trace row (filled by the viewer after each step; None: not computed)
     pub tips: Vec<Option<Vec<[f64; 2]>>>,
+    /// computing time of steps undone in this session (still counted in the total elapsed minimisation time)
+    pub undone_seconds: f64,
     bb: BbState,
     delta: Option<(f64, f64)>,
     newton_started: bool,
@@ -253,7 +255,7 @@ impl Session {
             None => ([en.area, en.volume], false),
         };
         let target_c = if fix_c { Some(en.curv) } else { None };
-        let mut s = Session { a, c0, target, target_c, target_from_file: from_file, trace: Vec::new(), undo: Vec::new(), tips: Vec::new(), bb: BbState::default(), delta: None, newton_started: false, settings: MinSettings::default() };
+        let mut s = Session { a, c0, target, target_c, target_from_file: from_file, trace: Vec::new(), undo: Vec::new(), tips: Vec::new(), undone_seconds: 0.0, bb: BbState::default(), delta: None, newton_started: false, settings: MinSettings::default() };
         let st = s.state(mm, &s.a.clone());
         s.trace.push(TraceRow { step: 0, method: "start", e_es: st.e / mm.model.par.es, gpn: st.gpn, cmax: st.cmax, info: String::new(), seconds: 0.0 });
         s
@@ -297,6 +299,7 @@ impl Session {
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
             Some((a, n)) => {
+                self.undone_seconds += self.trace.iter().skip(n).map(|r| r.seconds).sum::<f64>();
                 self.a = a;
                 self.trace.truncate(n);
                 self.tips.truncate(n);

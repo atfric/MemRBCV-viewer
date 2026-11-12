@@ -34,6 +34,8 @@ options
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
+  --threads N        worker threads for energies, gradients and minimisation (default: all logical CPUs, at most
+                     16; 0 = automatic). Applies to the window as well
   --gp-tol X         stopping criterion: no further minimisation steps once |Gp| < X (default 5e-10); applies
                      to --steps, --overall-process and repeated steps in the window (e.g. 9S); a single step typed in
                      the window is always done. 0 switches the criterion off
@@ -76,7 +78,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
          2 C0(1) - C0(2); coefficients of the boundary member)
   Ctrl+Shift+A / Ctrl+A: copy of the last / first member added after / before it with C0 +/- 0.05
   Left/Right, PgUp/PgDn, Home/End: member | Space: |Gp| / energy plot | Shift+Space: play chain |
-  Del (twice): remove the current member | Ctrl+Left/Right: move the 3D / plot boundary | F: field | I: info | C: copy info
+  Del (twice): remove the current member | Alt+Z: pole axis | Ctrl+P: (H, alpha, beta) scatter | Ctrl+Left/Right: move the 3D / plot boundary | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
 #[derive(Clone)]
@@ -150,6 +152,10 @@ fn parse_args() -> Result<Opts, String> {
                 o.window = false;
             }
             "--steps" => o.steps = Some(val(&mut i)?),
+            "--threads" => {
+                let n: usize = val(&mut i)?.parse().map_err(|_| "--threads N (1, 2, ...; 0 = automatic)")?;
+                memrbcv_core::geom::set_nthreads(n);
+            }
             "--gp-tol" => {
                 let x: f64 = val(&mut i)?.parse().map_err(|_| "--gp-tol X (e.g. 1e-11)")?;
                 memrbcv_core::minimize::set_gp_tol(x);
@@ -767,9 +773,11 @@ fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u6
             }
         }
         let last = ses.trace.last().cloned().unwrap_or(first.clone());
+        // computing time of all recorded steps of the member: earlier runs in the file and this one
+        let total = doc.stored_seconds(j) + ses.trace.iter().skip(1).map(|r| r.seconds).sum::<f64>();
         doc.set_coef(j, Some(ses.a.clone()));
         drop(ses);
-        summary.push(format!("{:>4}{} {:>8}  {:.10}  {:.10}  {:.3e}  {:.3e}  {:>8.1}", j + 1, if doc.is_inserted(j) { "*" } else { " " }, memrbcv_core::rser::fmt_g(doc.c0(j)), first.e_es, last.e_es, first.gpn, last.gpn, t0.elapsed().as_secs_f64()));
+        summary.push(format!("{:>4}{} {:>8}  {:.10}  {:.10}  {:.3e}  {:.3e}  {:>8.1}  {}", j + 1, if doc.is_inserted(j) { "*" } else { " " }, memrbcv_core::rser::fmt_g(doc.c0(j)), first.e_es, last.e_es, first.gpn, last.gpn, t0.elapsed().as_secs_f64(), memrbcv_core::ui::fmt_hms(total)));
         // checkpoint: the object with all members finished so far
         if let Err(e) = doc.save_object(out) {
             eprintln!("error: {}: {e}", out.display());
@@ -777,7 +785,7 @@ fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u6
         }
         println!("  saved {} ({} of {n} member(s) done)", out.display(), j + 1);
     }
-    println!("\nmember         C0  E/Es start     E/Es end       |Gp| start  |Gp| end    seconds   (* inserted)");
+    println!("\nmember         C0  E/Es start     E/Es end       |Gp| start  |Gp| end    seconds   all runs   (* inserted)");
     for l in &summary {
         println!("{l}");
     }

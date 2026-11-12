@@ -155,6 +155,9 @@ pub struct ShapeSet {
     pub chain_nodes: Option<ChainNodes>,
     /// per main member: spicule tip parameters (u, v) per recorded minimisation snapshot, from $spicule_tracks
     pub tips_hist: Vec<Vec<Vec<[f64; 2]>>>,
+    /// per main member: total elapsed minimisation time of earlier sessions in seconds (incl. undone steps), from
+    /// $min_time; None: not stored (then the step times of $min_trace are summed)
+    pub min_time: Vec<Option<f64>>,
     /// per main member: minimisation trace of earlier sessions, from $min_trace
     pub min_hist: Vec<Vec<HistRow>>,
     /// MemRBC 0.7.0 object read as a chain (as MemRBC.CUDA Chain_from_MemRBC): saved as a new MemChain
@@ -190,6 +193,9 @@ fn min_data_memrbc(obj: &RObj, k: usize) -> Option<MinData> {
     Some(MinData { u, v, w, refs: None, wf: Some(wf), kind })
 }
 
+/// name of the list element with the total elapsed minimisation time per member (seconds)
+pub const TIME_NAME: &str = "min_time";
+
 /// name of the list element with the recorded minimisation trace
 pub const TRACE_NAME: &str = "min_trace";
 
@@ -206,6 +212,8 @@ pub struct HistRow {
     pub cmax: f64,
     /// spicule count after the step, if recorded
     pub nsp: Option<usize>,
+    /// computing time of the step in seconds (0 if not recorded)
+    pub seconds: f64,
 }
 
 pub fn method_code(m: &str) -> f64 {
@@ -230,17 +238,20 @@ pub fn method_name(c: f64) -> &'static str {
     }
 }
 
-/// $min_trace: per member NULL or a numeric matrix [r, 7]: session, step, method (0 start, 1 PRSD, 2 PRSD_BB,
-/// 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c|, spicule count (NA if not recorded)
+/// $min_trace: per member NULL or a numeric matrix [r, 8]: session, step, method (0 start, 1 PRSD, 2 PRSD_BB,
+/// 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c|, spicule count (NA if not recorded), seconds ([r, 7] without
+/// seconds in files written before 2026-11-12)
 fn min_hist(obj: &RObj, n: usize) -> Vec<Vec<HistRow>> {
     let mut out = vec![Vec::new(); n];
     let Some(l) = obj.get_exact(TRACE_NAME) else { return out };
     for (j, e) in l.elements().iter().enumerate().take(n) {
         let Some(v) = e.num() else { continue };
-        if v.len() % 7 != 0 {
+        // 8 columns (with seconds) since 2026-11-12, 7 before; the dim attribute tells
+        let nc = e.dim().filter(|d| d.len() == 2 && (d[1] == 7 || d[1] == 8)).map(|d| d[1]).unwrap_or(if v.len() % 8 == 0 { 8 } else { 7 });
+        if v.len() % nc != 0 {
             continue;
         }
-        let r = v.len() / 7;
+        let r = v.len() / nc;
         out[j] = (0..r)
             .map(|i| HistRow {
                 session: v[i].max(0.0) as u32,
@@ -250,6 +261,7 @@ fn min_hist(obj: &RObj, n: usize) -> Vec<Vec<HistRow>> {
                 gpn: v[4 * r + i],
                 cmax: v[5 * r + i],
                 nsp: if v[6 * r + i].is_finite() { Some(v[6 * r + i].max(0.0) as usize) } else { None },
+                seconds: if nc == 8 && v[7 * r + i].is_finite() { v[7 * r + i].max(0.0) } else { 0.0 },
             })
             .collect();
     }
@@ -686,9 +698,13 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         }
     }
     let tips_hist = tips_hist(obj, n);
+    let min_time: Vec<Option<f64>> = match obj.get_exact(TIME_NAME).and_then(|x| x.num()) {
+        Some(v) if v.len() == n => v.into_iter().map(|x| if x.is_finite() { Some(x.max(0.0)) } else { None }).collect(),
+        _ => vec![None; n],
+    };
     let min_hist = min_hist(obj, n);
     let l0 = lp.l0;
-    Ok(ShapeSet { conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

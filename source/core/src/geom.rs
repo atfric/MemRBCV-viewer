@@ -413,8 +413,18 @@ pub struct Model {
 /// coefficient matrix A [ai, 3] stored column-major as in R (A[k + c * ai])
 pub type Coef<'a> = &'a [f64];
 
-pub(crate) fn nthreads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
+/// number of worker threads set with `--threads` (0: automatic)
+static NTHREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// limit the worker threads of the energy / gradient evaluations (0: automatic, all logical CPUs up to 16)
+pub fn set_nthreads(n: usize) {
+    NTHREADS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// worker threads used per evaluation
+pub fn nthreads() -> usize {
+    match NTHREADS.load(std::sync::atomic::Ordering::Relaxed) {
+    }
 }
 
 /// run `f(lo, hi)` over 0..n in parallel and return the results in index order. The range is cut into about 8

@@ -3,6 +3,7 @@
 //! The window layers (Win32: winview.rs, X11: linview.rs) only translate input events, show the image and provide
 //! clipboard, file dialog and title.
 
+use std::time::Instant;
 use crate::render::Image;
 use crate::{Doc, Field};
 use std::collections::HashMap;
@@ -102,6 +103,7 @@ pub enum Key {
 pub struct Mods {
     pub shift: bool,
     pub ctrl: bool,
+    pub alt: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,6 +172,19 @@ pub struct View {
     prefer_profile: bool,
     /// width of the plot panel as a fraction of the window (Ctrl+Left / Ctrl+Right move the boundary)
     pub plot_frac: f32,
+    /// Alt+Z: pole-to-pole axis of the parametrisation, 1.2 times the z-range of the shape long
+    pub show_axis: bool,
+    /// computing time of this session's steps per member, as last seen (the session is locked during a step)
+    elapsed_cache: std::collections::HashMap<usize, f64>,
+    /// member being minimised and start of its current step (for the running time counter)
+    min_job: Option<usize>,
+    step_t0: Instant,
+    /// Ctrl+P: 3D scatter plot of (H, alpha, beta) of all chain members, coloured by C0, instead of the shape
+    pub scatter: bool,
+    /// scatter data: (key, normalised points, C0 per point, axis ranges, C0 range, members included)
+    scatter_cache: Option<(u64, Arc<Vec<[f32; 3]>>, Arc<Vec<f32>>, [(f32, f32); 3], (f32, f32), usize)>,
+    /// elapsed minimisation time of the current member (plot footer "temt") and of all members ("TEMT"), seconds
+    temt: (f64, f64),
     /// Del pressed once: member waiting for the confirming second Del
     pending_delete: Option<usize>,
     /// spicule tracks drawn on the surface (Q on, q off); over the minimisation steps of the current shape, or
@@ -253,6 +268,13 @@ impl View {
             show_tips: true,
             prefer_profile: false,
             plot_frac: 0.38,
+            show_axis: false,
+            elapsed_cache: std::collections::HashMap::new(),
+            min_job: None,
+            step_t0: Instant::now(),
+            temt: (0.0, 0.0),
+            scatter: false,
+            scatter_cache: None,
             pending_delete: None,
             show_tracks: false,
             tracks_frames: false,
@@ -414,7 +436,9 @@ impl View {
         match n {
             Notify::Status => Resp::redraw(),
             Notify::MinStep(j) => {
+                self.step_t0 = Instant::now();
                 if let Some((jj, tr, tips)) = self.min_live.lock().unwrap().take() {
+                    self.elapsed_cache.insert(jj, tr.iter().skip(1).map(|r| r.seconds).sum());
                     if jj == self.shape && j == jj {
                         self.trace_cache = Some((jj, tr));
                         self.tips_cache = tips;
@@ -424,6 +448,7 @@ impl View {
             }
             Notify::MinDone(_) => {
                 self.min_busy = false;
+                self.min_job = None;
                 *self.min_status.lock().unwrap() = None;
                 self.refresh_trace();
                 self.ensure_grad();
@@ -512,6 +537,8 @@ impl View {
         self.refresh_trace();
         self.prefer_profile = false;
         self.min_busy = true;
+        self.min_job = Some(j);
+        self.step_t0 = Instant::now();
         self.message = None;
         self.min_cancel.store(false, Ordering::Relaxed);
         let name = match kind {
@@ -657,6 +684,7 @@ impl View {
                 self.trace_cache = None;
                 self.tips_cache.clear();
                 self.tracks_cache = None;
+                self.elapsed_cache.clear();
                 self.playing = false;
                 let r = self.set_shape(pos as isize);
                 self.start_prefetch();
@@ -698,6 +726,7 @@ impl View {
                 self.trace_cache = None;
                 self.tips_cache.clear();
                 self.tracks_cache = None;
+                self.elapsed_cache.clear();
                 self.playing = false;
                 let r = self.set_shape(j as isize + 1);
                 self.start_prefetch();
@@ -716,6 +745,172 @@ impl View {
                 Resp::redraw()
             }
         }
+    }
+
+    /// computing time of all finished minimisation steps (recorded in the file and of this session)
+    /// of the current member and of all main members
+    fn elapsed(&mut self, d: &Doc) -> (f64, f64) {
+        let n = d.n_shapes();
+        let mut cur = 0.0;
+        let mut all = 0.0;
+        for j in 0..n {
+            let ses = match d.session_seconds(j) {
+                Some(x) if self.min_job != Some(j) => {
+                    self.elapsed_cache.insert(j, x);
+                    x
+                }
+                Some(x) => x.max(self.elapsed_cache.get(&j).copied().unwrap_or(0.0)),
+                None => self.elapsed_cache.get(&j).copied().unwrap_or(0.0),
+            };
+            // finished steps only: the values change at the end of each step, not while one runs
+            let t = d.stored_seconds(j) + ses;
+            all += t;
+            if j == self.shape {
+                cur = t;
+            }
+        }
+        (cur, all)
+    }
+
+    /// (H, alpha, beta) of every display-mesh point of all main members whose geometry is computed, normalised to
+    /// [-1, 1] per axis, with the C0 of each point (cached until the set of computed members changes)
+    fn scatter_data(&mut self, d: &Doc) -> (Arc<Vec<[f32; 3]>>, Arc<Vec<f32>>, [(f32, f32); 3], (f32, f32), usize) {
+        use std::hash::{Hash, Hasher};
+        let n = d.n_shapes();
+        let views: Vec<(usize, Arc<crate::ShapeView>)> = (0..n).filter_map(|j| d.cached_view(j).map(|v| (j, v))).collect();
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (d as *const Doc as usize, n).hash(&mut hs);
+        for (j, v) in &views {
+            (*j, Arc::as_ptr(v) as usize).hash(&mut hs);
+        }
+        let key = hs.finish();
+        if let Some(c) = self.scatter_cache.as_ref().filter(|c| c.0 == key) {
+            return (c.1.clone(), c.2.clone(), c.3, c.4, c.5);
+        }
+        let mut rng = [(f32::INFINITY, f32::NEG_INFINITY); 3];
+        let mut crng = (f32::INFINITY, f32::NEG_INFINITY);
+        for (j, v) in &views {
+            let c0 = d.c0(*j) as f32;
+            crng = (crng.0.min(c0), crng.1.max(c0));
+            for i in 0..v.h.len().min(v.alpha.len()).min(v.beta.len()) {
+                for (k, x) in [v.h[i], v.alpha[i], v.beta[i]].into_iter().enumerate() {
+                    if x.is_finite() {
+                        rng[k] = (rng[k].0.min(x), rng[k].1.max(x));
+                    }
+                }
+            }
+        }
+        for r in rng.iter_mut() {
+            if !(r.1 > r.0) {
+                *r = (r.0.min(0.0) - 0.5, r.1.max(0.0) + 0.5);
+            }
+        }
+        let mut pts = Vec::new();
+        let mut cs = Vec::new();
+        for (j, v) in &views {
+            let c0 = d.c0(*j) as f32;
+            for i in 0..v.h.len().min(v.alpha.len()).min(v.beta.len()) {
+                let p = [v.h[i], v.alpha[i], v.beta[i]];
+                if p.iter().all(|x| x.is_finite()) {
+                    pts.push([0, 1, 2].map(|k| 2.0 * (p[k] - rng[k].0) / (rng[k].1 - rng[k].0) - 1.0));
+                    cs.push(c0);
+                }
+            }
+        }
+        let r = (Arc::new(pts), Arc::new(cs), rng, crng, views.len());
+        self.scatter_cache = Some((key, r.0.clone(), r.1.clone(), r.2, r.3, r.4));
+        r
+    }
+
+    /// Ctrl+P: 3D scatter plot of (H, alpha, beta) over all members, coloured by C0, rotated / zoomed like the shape
+    fn render_scatter(&mut self, d: &Doc, w: usize, h: usize, fh: i32) -> Image {
+        let (pts, cs, rng, crng, nm) = self.scatter_data(d);
+        let mut g = Image::new(w, h, [1.0; 3]);
+        match self.bg {
+            Some(c) => g.px.fill(crate::render::rgb(c)),
+            None => g.fill_gradient([0.97, 0.97, 0.98], [0.84, 0.86, 0.89]),
+        }
+        let dark = self.bg.map(|c| luminance(c) < 0.45).unwrap_or(false);
+        let fg: u32 = if dark { 0xF0F0F0 } else { 0x202020 };
+        let gridc: u32 = if dark { 0x707078 } else { 0x9090A0 };
+        let ssize = (fh - 3).max(11) as f32;
+        let r = self.rot;
+        let bar_w = 60.0;
+        let sc = ((w as f64 - bar_w).min(h as f64) * 0.30 * self.zoom).max(1.0);
+        let (cx, cy) = ((w as f64 - bar_w) * 0.5 + self.pan.0, h as f64 * 0.5 + self.pan.1);
+        let proj = |p: [f64; 3]| -> (f64, f64, f64) {
+            (
+                cx + sc * (r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2]),
+                cy - sc * (r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2]),
+                r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2],
+            )
+        };
+        // bounding box
+        let corner = |m: usize| [if m & 1 != 0 { 1.0 } else { -1.0 }, if m & 2 != 0 { 1.0 } else { -1.0 }, if m & 4 != 0 { 1.0 } else { -1.0 }];
+        for a in 0..8usize {
+            for bit in [1usize, 2, 4] {
+                if a & bit == 0 {
+                    let (p, q) = (proj(corner(a)), proj(corner(a | bit)));
+                    line(&mut g, p.0 as i32, p.1 as i32, q.0 as i32, q.1 as i32, gridc, false);
+                }
+            }
+        }
+        // points with a z-buffer, 2 x 2 px
+        let mut zb = vec![f32::NEG_INFINITY; w * h];
+        let (c0a, c0b) = crng;
+        for (p, &c) in pts.iter().zip(cs.iter()) {
+            let (x, y, z) = proj([p[0] as f64, p[1] as f64, p[2] as f64]);
+            let t = if c0b > c0a { (c - c0a) / (c0b - c0a) } else { 0.5 };
+            let col = crate::render::rgb(crate::render::palette(t));
+            let (ix, iy) = (x as i64, y as i64);
+            for (dx, dy) in [(0i64, 0i64), (1, 0), (0, 1), (1, 1)] {
+                let (xx, yy) = (ix + dx, iy + dy);
+                if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
+                    let k = yy as usize * w + xx as usize;
+                    if z as f32 > zb[k] {
+                        zb[k] = z as f32;
+                        g.px[k] = col;
+                    }
+                }
+            }
+        }
+        // axis labels at the three edges from the corner (-1, -1, -1), with their ranges
+        let names = ["H", "\u{3b1}", "\u{3b2}"];
+        for k in 0..3 {
+            let mut e = [-1.0; 3];
+            e[k] = 1.0;
+            let p0 = proj([-1.0; 3]);
+            let p1 = proj(e);
+            let mut mid = [-1.0; 3];
+            mid[k] = 1.15;
+            let pm = proj(mid);
+            text(&mut g, pm.0 as i32, pm.1 as i32 - fh / 2, names[k], fh as f32, FontKind::Bold, fg, Align::Center);
+            text(&mut g, p1.0 as i32 + 4, p1.1 as i32 + 2, &crate::rser::fmt_g(rng[k].1 as f64), ssize, FontKind::Normal, fg, Align::Left);
+            if k == 0 {
+                // minima of H / alpha / beta at the common corner, kept inside the image
+                let lab = format!("min {} / {} / {}", crate::rser::fmt_g(rng[0].0 as f64), crate::rser::fmt_g(rng[1].0 as f64), crate::rser::fmt_g(rng[2].0 as f64));
+                let x = (p0.0 as i32 - 4).max(text_width(&lab, ssize, FontKind::Normal) + 6);
+                text(&mut g, x, p0.1 as i32 + 2, &lab, ssize, FontKind::Normal, fg, Align::Right);
+            }
+        }
+        // C0 colour bar
+        let bw = 14i32;
+        let x0 = w as i32 - 44;
+        let (y0, y1) = (h as i32 / 5, h as i32 - h as i32 / 5);
+        for y in y0..=y1 {
+            let t = (y1 - y) as f32 / (y1 - y0).max(1) as f32;
+            let c = crate::render::rgb(crate::render::palette(t));
+            for x in x0..x0 + bw {
+                put(&mut g, x, y, c);
+            }
+        }
+        frame(&mut g, x0 - 1, y0 - 1, x0 + bw, y1 + 1, gridc, 1);
+        text(&mut g, x0 + bw / 2, y0 - 2 * fh - 4, "C0", fh as f32, FontKind::Bold, fg, Align::Center);
+        text(&mut g, x0 - 4, y0 - fh / 2, &crate::rser::fmt_g(c0b as f64), ssize, FontKind::Normal, fg, Align::Right);
+        text(&mut g, x0 - 4, y1 - fh / 2, &crate::rser::fmt_g(c0a as f64), ssize, FontKind::Normal, fg, Align::Right);
+        let msg = if nm < d.n_shapes() { format!("(H, \u{3b1}, \u{3b2}) of {nm} of {} members (computing ...)  \u{b7}  Ctrl+P: shape", d.n_shapes()) } else { format!("(H, \u{3b1}, \u{3b2}) of all {nm} members, {} points  \u{b7}  Ctrl+P: shape", pts.len()) };
+        text(&mut g, 10, h as i32 - fh - 26, &msg, ssize, FontKind::Normal, fg, Align::Left);
+        g
     }
 
     /// Del: remove the current chain member (asks for a second Del first); saved files then lack it
@@ -752,6 +947,7 @@ impl View {
                 self.trace_cache = None;
                 self.tips_cache.clear();
                 self.tracks_cache = None;
+                self.elapsed_cache.clear();
                 self.playing = false;
                 let r = self.set_shape(j.min(n - 2) as isize);
                 self.start_prefetch();
@@ -987,6 +1183,10 @@ impl View {
                     self.show_info = !self.show_info;
                     Resp::redraw()
                 }
+                'P' if m.ctrl => {
+                    self.scatter = !self.scatter;
+                    Resp::redraw()
+                }
                 'P' if self.n() > 1 || self.trace_cache.is_some() => {
                     self.show_profile = !self.show_profile;
                     Resp::redraw()
@@ -1002,6 +1202,10 @@ impl View {
                 }
                 'T' => {
                     self.show_tips = !self.show_tips;
+                    Resp::redraw()
+                }
+                'Z' if m.alt => {
+                    self.show_axis = !self.show_axis;
                     Resp::redraw()
                 }
                 'Z' if m.ctrl => self.min_undo(),
@@ -1074,6 +1278,9 @@ impl View {
             if d.n_shapes() == 0 {
                 return None;
             }
+            if self.scatter {
+                return Some((self.render_scatter(d, vw.max(1) as usize, vh.max(1) as usize, fh), None));
+            }
             let v = d.view(self.shape)?;
             self.radius = self.radius.max(v.radius);
             // keep the shape clear of the info panel
@@ -1088,7 +1295,8 @@ impl View {
             let usable = (vw.min(vh) as f64) * if vw > 200 { 0.42 } else { 0.46 };
             self.px_per_unit = usable / r.max(1e-9) * zoom;
             let lines = if self.show_tracks { self.track_lines(d) } else { Arc::new(Vec::new()) };
-            d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines)
+            let axis = if self.show_axis { d.pole_axis(self.shape, 1.2) } else { None };
+            d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines, axis)
         });
         if let Some((px, py, pw, ph)) = plot_rect {
             let c = crate::render::rgb(if dark { [0.12, 0.12, 0.13] } else { [0.995, 0.995, 0.995] });
@@ -1120,11 +1328,19 @@ impl View {
             None => g.rect(0, 0, vw as i64, vh as i64, crate::render::rgb(bgc)),
         }
         self.profile = None;
+        if let Some(d) = &doc {
+            self.temt = self.elapsed(d);
+        }
         if let (Some(r), Some(d)) = (plot_rect, &doc) {
             if has_trace {
                 self.draw_trace(&mut g, d, r, fh, dark);
             } else {
                 self.draw_profile(&mut g, d, r, fh, dark);
+            }
+            // footer: elapsed minimisation time of the current member
+            if self.temt.0 > 0.0 {
+                let (rx, ry, rw, rh) = r;
+                text(&mut g, rx + rw - 10, ry + rh - fh - 8, &format!("temt {}", fmt_hms(self.temt.0)), (fh - 3).max(11) as f32, FontKind::Normal, if dark { 0xB0B0B0 } else { 0x606060 }, Align::Right);
             }
         }
 
@@ -1156,6 +1372,16 @@ impl View {
                                 lines.push(format!("colour: {}", self.field.label()));
                                 if self.show_tracks {
                                     lines.push(self.tracks_line());
+                                }
+                                if self.temt.1 > 0.0 {
+                                    lines.push(format!("TEMT {}", fmt_hms(self.temt.1)));
+                                }
+                                if self.show_axis {
+                                    if let Some((p, q)) = d.poles(self.shape) {
+                                        let dv = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                                        let l = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt().max(1e-300);
+                                        lines.push(format!("pole axis (magenta, Alt+Z): pole distance {:.6}, direction ({:.6}, {:.6}, {:.6}); drawn 1.2 x z-range", l, dv[0] / l, dv[1] / l, dv[2] / l));
+                                    }
                                 }
                                 if set.n_la > 0 {
                                     lines.push(format!("Shift+\u{2190}\u{2192}: {} coefficient snapshots in $LA", set.n_la));
@@ -1732,4 +1958,17 @@ pub fn text(g: &mut Image, x: i32, y: i32, s: &str, size: f32, kind: FontKind, c
         pen += m.advance_width;
     }
     wdt
+}
+
+/// seconds as "12.3 s", "4 min 05 s" or "2 h 03 min 04 s"
+pub fn fmt_hms(t: f64) -> String {
+    if t < 60.0 {
+        return format!("{t:.1} s");
+    }
+    let s = t.round() as u64;
+    if s < 3600 {
+        format!("{} min {:02} s", s / 60, s % 60)
+    } else {
+        format!("{} h {:02} min {:02} s", s / 3600, (s % 3600) / 60, s % 60)
+    }
 }

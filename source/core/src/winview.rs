@@ -217,7 +217,7 @@ unsafe fn apply(h: HWND, r: Resp) {
 }
 
 fn mods() -> Mods {
-    unsafe { Mods { shift: (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0, ctrl: (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 } }
+    unsafe { Mods { shift: (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0, ctrl: (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0, alt: (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 } }
 }
 
 fn map_key(k: u16) -> Option<Key> {
@@ -342,6 +342,16 @@ extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 0
             }
+            // Alt + letter (e.g. Alt+Z); Alt+F4, Alt+Space etc. stay with the system
+            WM_SYSKEYDOWN if matches!(map_key(wp as u16), Some(Key::Char(c)) if c.is_ascii_alphabetic()) => {
+                if let Some(k) = map_key(wp as u16) {
+                    let r = s.key(k, mods());
+                    apply(h, r);
+                }
+                0
+            }
+            // no menu beep for the Alt + letter keys handled above
+            WM_SYSCHAR if (wp as u8 as char).is_ascii_alphabetic() => 0,
             WM_TIMER => {
                 if wp == TIMER_PLAY {
                     let r = s.tick();

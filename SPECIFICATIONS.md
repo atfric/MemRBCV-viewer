@@ -33,6 +33,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 3.3 | Horizontal mouse movement rotates about the screen y axis (trackball-like). | Left drag |
 | 3.4 | Cross-section tool: shift a plane in screen depth with middle + left mouse button. | Left+middle drag; X toggles the section |
 | 3.5 | In the main information on the 3D graphics, the energy is printed only in aJ, with 15 significant figures; no normalised energy (E/Es) is printed. | Info panel lines "E = … aJ" and "min. step …: E = … aJ" |
+| 3.6 | For symmetry checks: an axis plotted pole to pole, 120 % of the total z-range of the displayed shape long, toggled with Alt+Z. | Alt+Z; axis along X(u = 0) → X(u = π), centred between the poles; info line with pole distance and direction |
+| 3.7 | A 3D scatter plot replacing the shape plot on Ctrl+P, showing all (H, α, β) data across frames, coloured by their C0 with a colour-bar legend. | Ctrl+P |
 
 ## 4. Chain display
 
@@ -111,9 +113,15 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 10.2 | They are displayed when the minimisation is continued. | The trace panel shows the earlier runs followed by the current one |
 | 10.3 | A vertical line marks where the minimisation was restarted. | Dashed line labelled "restart" |
 | 10.4 | The plot also marks where the spicule count changed. | Orange tick with the new count ("19 sp") |
+| 10.5 | An elapsed-time counter for all s, S, n, N processing, per shape and in total, from the beginning of the processing on, not reset when the viewer is reopened. | Info panel "processing time"; step times saved in `$min_trace` (8th column) |
+| 10.6 | Ctrl+Z does not subtract from the total elapsed minimisation time, reported as TEMT in the main info panel; the time of the individual shape is shown in the footer of the right-side plot panel with the label "temt". | TEMT in the info panel, "temt" in the plot footer, `$min_time` in saved files |
+| 10.7 | TEMT and temt are not updated while a single s, S, n or N step is processed, only at the end of each step. | Values from finished steps only |
 
 ## 11. Performance
 
 | # | Requirement | Implemented as |
 |---|---|---|
 | 11.1 | Find out why minimisation in the Linux executable seemed slower than in the Windows one, and fix what the viewer causes. | The Linux window no longer redraws while idle; parallel work is split into chunks that free threads pick up |
+| 11.2 | Limit the number of threads on the command line. | `--threads N` (default: all logical CPUs, at most 16) |
+| 11.3 | A document summarising the technicalities of the implementation (parallelisation, threads, automatic differentiation, …). | [IMPLEMENTATION.md](IMPLEMENTATION.md) |
+| 11.4 | A document on the numerical methods, explaining s, S, n and N in detail. | [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md) |

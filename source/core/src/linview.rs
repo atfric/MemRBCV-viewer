@@ -130,7 +130,7 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
     win.set_target_fps(60);
     let keyq = Arc::new(Mutex::new(Vec::<(K, bool)>::new()));
     win.set_input_callback(Box::new(KeyQueue(keyq.clone())));
-    let (mut shift, mut ctrl) = (false, false);
+    let (mut shift, mut ctrl, mut alt) = (false, false, false);
     let (tx, rx) = mpsc::channel::<Notify>();
     let tx = Mutex::new(tx);
     v.start(Arc::new(move |n| {
@@ -148,7 +148,7 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
 
     while win.is_open() {
         let mut resps: Vec<Resp> = Vec::new();
-        let m = Mods { shift: win.is_key_down(K::LeftShift) || win.is_key_down(K::RightShift), ctrl: win.is_key_down(K::LeftCtrl) || win.is_key_down(K::RightCtrl) };
+        let m = Mods { shift: win.is_key_down(K::LeftShift) || win.is_key_down(K::RightShift), ctrl: win.is_key_down(K::LeftCtrl) || win.is_key_down(K::RightCtrl), alt: win.is_key_down(K::LeftAlt) || win.is_key_down(K::RightAlt) };
         // mouse
         let (mx, my) = win.get_mouse_pos(MouseMode::Pass).map(|(x, y)| (x as i32, y as i32)).unwrap_or(last_pos);
         let cur = (win.get_mouse_down(MouseButton::Left), win.get_mouse_down(MouseButton::Middle), win.get_mouse_down(MouseButton::Right));
@@ -193,9 +193,10 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
             match k {
                 K::LeftShift | K::RightShift => shift = down,
                 K::LeftCtrl | K::RightCtrl => ctrl = down,
+                K::LeftAlt | K::RightAlt => alt = down,
                 _ if down => {
                     if let Some(key) = map_key(k) {
-                        resps.push(v.key(key, Mods { shift, ctrl }));
+                        resps.push(v.key(key, Mods { shift, ctrl, alt }));
                     }
                 }
                 _ => {}

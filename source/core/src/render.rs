@@ -138,11 +138,13 @@ pub struct RenderOpts {
     /// polylines on the surface (spicule tracks), model coordinates, drawn where visible
     pub lines: Vec<Vec<[f32; 3]>>,
     pub line_color: [f32; 3],
+    /// a straight axis (pole to pole, extended): solid where visible, dashed where hidden by the surface
+    pub axis: Option<[[f32; 3]; 2]>,
 }
 
 impl Default for RenderOpts {
     fn default() -> Self {
-        RenderOpts { r: view_matrix(0.0, -60.0), center: [0.0; 3], scale: 1.0, cx: 0.0, cy: 0.0, light: [-0.4, 0.5, 1.0], ambient: 0.36, specular: 0.25, clip: None, section_color: [0.80, 0.78, 0.74], contour_color: [0.05, 0.05, 0.05], markers: Vec::new(), lines: Vec::new(), line_color: [0.05, 0.75, 0.15] }
+        RenderOpts { r: view_matrix(0.0, -60.0), center: [0.0; 3], scale: 1.0, cx: 0.0, cy: 0.0, light: [-0.4, 0.5, 1.0], ambient: 0.36, specular: 0.25, clip: None, section_color: [0.80, 0.78, 0.74], contour_color: [0.05, 0.05, 0.05], markers: Vec::new(), lines: Vec::new(), line_color: [0.05, 0.75, 0.15], axis: None }
     }
 }
 
@@ -284,6 +286,44 @@ pub fn render(img: &mut Image, x: &[[f32; 3]], nrm: &[[f32; 3]], col: &[[f32; 3]
                         }
                     }
                 }
+            }
+        }
+    }
+    // axis: 3 px solid where visible, 1 px dashed where behind / inside the surface
+    if let Some([p0, p1]) = o.axis {
+        let zr = sz.iter().fold(0.0f64, |m, &z| m.max(z.abs()));
+        let tol = 0.01 * zr.max(1e-9);
+        let col = rgb([0.85, 0.10, 0.85]);
+        let proj = |q: &[f32; 3]| {
+            let p = [q[0] as f64 - o.center[0], q[1] as f64 - o.center[1], q[2] as f64 - o.center[2]];
+            (
+                0.5 * w as f64 + o.cx + o.scale * (r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2]),
+                0.5 * h as f64 + o.cy - o.scale * (r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2]),
+                r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2],
+            )
+        };
+        let (a, b) = (proj(&p0), proj(&p1));
+        let m = ((b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil() as usize).clamp(1, 8192);
+        for i in 0..=m {
+            let t = i as f64 / m as f64;
+            let (x, y, z) = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1), a.2 + t * (b.2 - a.2));
+            let (ix, iy) = (x.round() as i64, y.round() as i64);
+            if ix < 0 || iy < 0 || ix as usize >= w || iy as usize >= h {
+                continue;
+            }
+            let cut = clip.map_or(false, |cz| z > cz);
+            let visible = !cut && z >= zb[iy as usize * w + ix as usize] - tol;
+            if visible {
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let (xx, yy) = (ix + dx, iy + dy);
+                        if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
+                            img.px[yy as usize * w + xx as usize] = col;
+                        }
+                    }
+                }
+            } else if (i / 5) % 2 == 0 {
+                img.px[iy as usize * w + ix as usize] = col;
             }
         }
     }

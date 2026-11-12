@@ -564,9 +564,31 @@ impl Doc {
                 }
                 continue;
             }
-            h.push(shapes::HistRow { session: ses, step: r.step, method: r.method, e_es: r.e_es, gpn: r.gpn, cmax: r.cmax, nsp: tips.get(i).and_then(|t| t.as_ref().map(|v| v.len())) });
+            h.push(shapes::HistRow { session: ses, step: r.step, method: r.method, e_es: r.e_es, gpn: r.gpn, cmax: r.cmax, nsp: tips.get(i).and_then(|t| t.as_ref().map(|v| v.len())), seconds: r.seconds });
         }
         h
+    }
+
+    /// computing time of the minimisation steps of main member j recorded in the file (all earlier sessions)
+    pub fn stored_seconds(&self, j: usize) -> f64 {
+        match self.set.as_ref().ok().and_then(|s| s.min_time.get(j).copied().flatten()) {
+            Some(t) => t,
+            None => self.stored_trace(j).iter().map(|r| r.seconds).filter(|x| x.is_finite()).sum(),
+        }
+    }
+
+    /// computing time of this session's steps of member j (None while a step holds the session)
+    pub fn session_seconds(&self, j: usize) -> Option<f64> {
+        let ses = self.sessions.lock().unwrap().get(&j).cloned();
+        match ses {
+            Some(s) => s.try_lock().ok().map(|g| g.trace.iter().skip(1).map(|r| r.seconds).sum::<f64>() + g.undone_seconds),
+            None => Some(0.0),
+        }
+    }
+
+    /// total elapsed minimisation time of member j: earlier sessions (file) and this one, including undone steps
+    pub fn total_seconds(&self, j: usize) -> f64 {
+        self.stored_seconds(j) + self.session_seconds(j).unwrap_or(0.0)
     }
 
     fn session_trace(&self, j: usize) -> (Vec<minimize::TraceRow>, Vec<Option<Vec<[f64; 2]>>>) {
@@ -601,8 +623,8 @@ impl Doc {
             }
             tracks.push((0..3).flat_map(|c| rows.iter().map(move |r| r[c])).collect());
             let th = self.trace_history(j, &tr, &tips);
-            let rows: Vec<[f64; 7]> = th.iter().map(|r| [r.session as f64, r.step as f64, shapes::method_code(r.method), r.e_es, r.gpn, r.cmax, r.nsp.map_or(f64::NAN, |x| x as f64)]).collect();
-            traces.push((0..7).flat_map(|c| rows.iter().map(move |r| r[c])).collect());
+            let rows: Vec<[f64; 8]> = th.iter().map(|r| [r.session as f64, r.step as f64, shapes::method_code(r.method), r.e_es, r.gpn, r.cmax, r.nsp.map_or(f64::NAN, |x| x as f64), r.seconds]).collect();
+            traces.push((0..8).flat_map(|c| rows.iter().map(move |r| r[c])).collect());
         }
         (tracks, traces)
     }
@@ -610,7 +632,10 @@ impl Doc {
     fn write_tracks(&self, payload: &mut [u8], s: &shapes::ShapeSet, xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
         let Some(top) = &self.top else { return Ok(()) };
         let (tracks, traces) = self.track_matrices(s);
-        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 7usize)];
+        let tot: Vec<f64> = (0..s.n).map(|j| self.total_seconds(j)).collect();
+        let times: Vec<Vec<f64>> = if tot.iter().any(|&t| t > 0.0) { tot.iter().map(|&t| vec![t]).collect() } else { vec![Vec::new(); s.n] };
+        // ncol 0: a plain numeric vector with one value per member
+        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 8usize), (shapes::TIME_NAME, times, 0usize)];
         let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let rd_i = |p: &[u8], off: usize| -> Result<i32, String> {
@@ -631,6 +656,13 @@ impl Doc {
             };
             let dim = top.dim_sym.filter(|d| d.1 <= at).map(|d| d.0);
             let mut b = Vec::new();
+            if ncol == 0 {
+                wi(&mut b, 14);
+                wi(&mut b, s.n as i32);
+                for d in &data {
+                    wf(&mut b, d.first().copied().unwrap_or(0.0));
+                }
+            } else {
             wi(&mut b, 19);
             wi(&mut b, s.n as i32);
             for d in &data {
@@ -657,6 +689,7 @@ impl Doc {
                     wi(&mut b, ncol as i32);
                     wi(&mut b, 254);
                 }
+            }
             }
             match idx {
                 Some(i) => {
@@ -816,7 +849,8 @@ impl Doc {
             items.push((shapes::TRACKS_NAME, mat(tracks, 3)));
         }
         if traces.iter().any(|t| !t.is_empty()) {
-            items.push((shapes::TRACE_NAME, mat(traces, 7)));
+            items.push((shapes::TRACE_NAME, mat(traces, 8)));
+            items.push((shapes::TIME_NAME, W::real((0..n).map(|j| self.total_seconds(j)).collect())));
         }
         Ok((W::named(items).class(&["MemChain"]), changed))
     }
@@ -844,6 +878,7 @@ impl Doc {
             if let Ok(ns) = nd.set.as_mut() {
                 ns.tips_hist[pos] = o.tips_hist.get(j).cloned().unwrap_or_default();
                 ns.min_hist[pos] = o.min_hist.get(j).cloned().unwrap_or_default();
+                ns.min_time[pos] = Some(other.total_seconds(j));
             }
             d = Some(nd);
         }
@@ -943,6 +978,7 @@ impl Doc {
         ns.src_nodes.insert(pos, None);
         ns.tips_hist.insert(pos, Vec::new());
         ns.min_hist.insert(pos, Vec::new());
+        ns.min_time.insert(pos, None);
         ns.n += 1;
         let mut entries: Vec<std::sync::RwLock<Arc<Entry>>> = self.entries.iter().map(|e| std::sync::RwLock::new(e.read().unwrap().clone())).collect();
         entries.insert(pos, std::sync::RwLock::new(Arc::new(Entry { coef: Some(Arc::new(a)), ..Default::default() })));
@@ -1008,6 +1044,7 @@ impl Doc {
         ns.src_nodes = all.iter().map(|&j| s.src_nodes[j]).collect();
         ns.tips_hist = keep.iter().map(|&j| s.tips_hist.get(j).cloned().unwrap_or_default()).collect();
         ns.min_hist = keep.iter().map(|&j| s.min_hist.get(j).cloned().unwrap_or_default()).collect();
+        ns.min_time = keep.iter().map(|&j| s.min_time.get(j).copied().flatten()).collect();
         ns.n = keep.len();
         let entries = all.iter().map(|&j| std::sync::RwLock::new(self.entries[j].read().unwrap().clone())).collect();
         let shape_off = all.iter().map(|&j| self.shape_off[j]).collect();
@@ -1341,7 +1378,7 @@ impl Doc {
 
     /// as [Doc::render], optionally without the colour bar (thumbnails)
     pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]]) -> Option<(Image, Option<(f32, f32)>)> {
-        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[])
+        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[], None)
     }
 
     /// surface points of shape j at the parameter points of each track (great-circle segments subdivided, so the
@@ -1369,8 +1406,38 @@ impl Doc {
             .collect()
     }
 
+    /// the poles X(u = 0) and X(u = pi) of the parametrisation of shape j
+    pub fn poles(&self, j: usize) -> Option<([f64; 3], [f64; 3])> {
+        let (m, a) = (self.model.as_ref()?, self.coef(j)?);
+        let ai = m.basis.ai;
+        let mut w = m.basis.work();
+        let mut at = |u: f64| {
+            m.basis.eval(u, 0.0, 0, &mut w);
+            let mut x = [0.0f64; 3];
+            for c in 0..3 {
+                x[c] = a[c * ai..(c + 1) * ai].iter().zip(&w.y[..ai]).map(|(p, q)| p * q).sum();
+            }
+            x
+        };
+        Some((at(0.0), at(std::f64::consts::PI)))
+    }
+
+    /// the pole-to-pole axis of shape j: along the direction from X(u = 0) to X(u = pi), centred at the middle of the
+    /// two poles, with the length `frac` times the z-range of the displayed shape
+    pub fn pole_axis(&self, j: usize, frac: f64) -> Option<[[f32; 3]; 2]> {
+        let (p, q) = self.poles(j)?;
+        let v = self.view(j)?;
+        let (zlo, zhi) = v.x.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(x[2]), b.max(x[2])));
+        let len = frac * (zhi - zlo) as f64;
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-300);
+        let m = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 0.5 * (p[2] + q[2])];
+        let h = 0.5 * len / dl;
+        Some([[0, 1, 2].map(|k| (m[k] - h * d[k]) as f32), [0, 1, 2].map(|k| (m[k] + h * d[k]) as f32)])
+    }
+
     /// as [Doc::render_ex], with polylines (spicule tracks) drawn on the surface
-    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>]) -> Option<(Image, Option<(f32, f32)>)> {
+    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], axis: Option<[[f32; 3]; 2]>) -> Option<(Image, Option<(f32, f32)>)> {
         let v = self.view(j)?;
         let mut img = Image::new(w, h, [1.0; 3]);
         match bg {
@@ -1386,7 +1453,7 @@ impl Doc {
         let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
         let bar = with_bar && zl.is_some() && w > 200;
         let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
-        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), ..Default::default() };
+        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), axis, ..Default::default() };
         render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
         if bar {
             render::colorbar(&mut img, (w / 30).max(10));
