@@ -424,6 +424,8 @@ pub fn set_nthreads(n: usize) {
 /// worker threads used per evaluation
 pub fn nthreads() -> usize {
     match NTHREADS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16),
+        n => n,
     }
 }
 
