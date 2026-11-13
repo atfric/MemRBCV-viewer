@@ -30,7 +30,9 @@ options
                      S PRSD_BB 10 steps, n Newton with finite-difference Hessian, N Newton with exact Hessian; a
                      count repeats), prints the trace. I<k> inserts a member between k and k+1 (I alone: after
                      the member being minimised); the following steps minimise the new member, e.g.
-                     --shape 10 --steps 5N,I10,5N. A / a add a member after the last / before the first.
+                     --shape 10 --steps 5N,I10,5N. A / a add a copy of the last / first member with
+                     C0 + / - 0.05 (as Ctrl+Shift+A / Ctrl+A) and minimise it next; x<k> selects member k
+                     for the following steps, e.g. --steps x19,5S,A,10N
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
   --show             with --steps: open the window afterwards (with the trace)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
@@ -45,8 +47,8 @@ options
                      written after each member, so an interrupted run keeps the finished ones
   --overall-command SEQ  steps for --overall-process (implies it), counts as typed in the window:
                      e.g. 9000S,20N = 9000 x S (PRSD_BB, 10 steps each), then 20 x N (default 1000S).
-                     A / a add a member after the last / before the first (C0 extrapolated, coefficients of
-                     the boundary member; 2A = twice). I<k> inserts a member between k and k+1 (numbering at
+                     A / a add a copy of the last / first member with C0 + / - 0.05 (as Ctrl+Shift+A /
+                     Ctrl+A; 2A = twice). I<k> inserts a member between k and k+1 (numbering at
                      that point of the sequence), e.g.
                      I10,9000S,20N; steps before an I run on all members first, the I uses their results
   --keep SPEC        keep only some chain members, remove the others (before anything else runs):
@@ -73,6 +75,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   left+middle drag: move a cross-section plane in screen depth (drag up = deeper) | X: section on/off
   Shift+Left/Right: coefficient snapshots in $LA (if present)
   s / S / n: minimisation step (PRSD, PRSD_BB, Newton) | Ctrl+Z undo | V: save the object | W: save the member alone | Ctrl+E: save .rds
+  Ctrl+Q: quit (Esc only stops a running minimisation) | Alt+Q: tracks over steps / frames
   Shift+I: insert a chain member after the current one (C0 and coefficients: means of it and the next)
   A / a: add a chain member after the last / before the first (C0 = 2 C0(last) - C0(last-1), resp.
          2 C0(1) - C0(2); coefficients of the boundary member)
@@ -439,17 +442,28 @@ fn run() -> i32 {
                 Op::Extend(at_end) => {
                     // add a member at the end / start from the boundary member; the following steps minimise it
                     doc.set_coef(j, Some(ses_arc.lock().unwrap().a.clone()));
-                    match doc.extend_chain(at_end) {
+                    match doc.extend_chain_by(at_end, Some(0.05)) {
                         Ok(d) => {
                             doc = Arc::new(d);
                             let n = doc.n_shapes();
                             j = if at_end { n - 1 } else { 0 };
-                            println!("added member {} / {n} {} (C0 {}, coefficients of the boundary member)", j + 1, if at_end { "after the last" } else { "before the first" }, memrbcv_core::rser::fmt_g(doc.c0(j)));
+                            println!("added member {} / {n} {} (C0 {} = boundary C0 {} 0.05, coefficients of the boundary member)", j + 1, if at_end { "after the last" } else { "before the first" }, memrbcv_core::rser::fmt_g(doc.c0(j)), if at_end { "+" } else { "-" });
                             let Some(sa) = begin(&doc, j) else { return 1 };
                             ses_arc = sa;
                         }
                         Err(e) => eprintln!("{}: {e}", if at_end { "A" } else { "a" }),
                     }
+                }
+                Op::Select(k) => {
+                    // continue with member k: the current one keeps its coefficients
+                    if k > doc.n_shapes() {
+                        eprintln!("x{k}: the chain has {} members", doc.n_shapes());
+                        continue;
+                    }
+                    doc.set_coef(j, Some(ses_arc.lock().unwrap().a.clone()));
+                    j = k - 1;
+                    let Some(sa) = begin(&doc, j) else { return 1 };
+                    ses_arc = sa;
                 }
                 Op::Step(count, k) => {
                     let quiet = |_: &str| {};
@@ -570,8 +584,11 @@ enum Op {
     Step(u64, char),
     /// insert a member after member k (1-based, numbering of the chain at that point); None: after the current one
     Insert(Option<usize>),
-    /// add a member after the last one (true, "A") or before the first one (false, "a")
+    /// add a copy of the last member after it with C0 + 0.05 (true, "A" = Ctrl+Shift+A) or of the first member
+    /// before it with C0 - 0.05 (false, "a" = Ctrl+A)
     Extend(bool),
+    /// select member k (1-based) for the following steps ("x19"; --steps only)
+    Select(usize),
 }
 
 /// parse "I10,9000S,20N" (items separated by commas / blanks; a count before s, S, n, N repeats it, as typed in
@@ -590,6 +607,14 @@ fn parse_seq(cmd: &str, opt: &str) -> Result<Vec<Op>, String> {
                 Some(k)
             };
             out.push(Op::Insert(k));
+            continue;
+        }
+        if let Some(rest) = item.strip_prefix(['x', 'X']) {
+            let k: usize = rest.parse().map_err(|_| format!("{opt}: bad member number in '{item}' (e.g. x19)"))?;
+            if k == 0 {
+                return Err(format!("{opt}: '{item}': members are numbered from 1"));
+            }
+            out.push(Op::Select(k));
             continue;
         }
         if let Some(rest) = item.strip_suffix(['A', 'a']) {
@@ -648,6 +673,10 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
             return 2;
         }
     };
+    if seq.iter().any(|o| matches!(o, Op::Select(_))) {
+        eprintln!("error: --overall-command: x<k> (select a member) only applies to --steps; the overall process runs all members");
+        return 2;
+    }
     if seq.iter().any(|o| matches!(o, Op::Insert(None))) {
         eprintln!("error: --overall-command: I needs a member number, e.g. I10 (insert between 10 and 11)");
         return 2;
@@ -668,8 +697,9 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
         .map(|o| match o {
             Op::Step(c, k) => format!("{c} x {}", step_name(*k)),
             Op::Insert(k) => format!("insert a member after member {}", k.unwrap_or(0)),
-            Op::Extend(true) => "add a member after the last".to_string(),
-            Op::Extend(false) => "add a member before the first".to_string(),
+            Op::Extend(true) => "add a copy of the last member with C0 + 0.05".to_string(),
+            Op::Extend(false) => "add a copy of the first member with C0 - 0.05".to_string(),
+            Op::Select(k) => format!("select member {k}"),
         })
         .collect();
     println!("command {cmd}: {}", desc.join(", then "));
@@ -683,6 +713,7 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
     for (oi, op) in ops.into_iter().enumerate() {
         match op {
             Op::Step(c, k) => stage.push((c, k)),
+            Op::Select(_) => {}
             Op::Insert(_) | Op::Extend(_) => {
                 if !stage.is_empty() {
                     if let Err(code) = run_stage(&doc, mm, &stage, &out) {
@@ -698,7 +729,7 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
                         let k = k.unwrap_or(1);
                         (doc.insert_after(k - 1), k)
                     }
-                    Op::Extend(at_end) => (doc.extend_chain(at_end), 0),
+                    Op::Extend(at_end) => (doc.extend_chain_by(at_end, Some(0.05)), 0),
                     _ => unreachable!(),
                 };
                 match res {
@@ -707,7 +738,7 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
                         match op {
                             Op::Extend(at_end) => {
                                 let j = if at_end { doc.n_shapes() - 1 } else { 0 };
-                                println!("\n== added member {} / {} {}: C0 = {} (coefficients of the boundary member)", j + 1, doc.n_shapes(), if at_end { "after the last" } else { "before the first" }, memrbcv_core::rser::fmt_g(doc.c0(j)));
+                                println!("\n== added member {} / {} {}: C0 = {} (copy of the boundary member, C0 {} 0.05)", j + 1, doc.n_shapes(), if at_end { "after the last" } else { "before the first" }, memrbcv_core::rser::fmt_g(doc.c0(j)), if at_end { "+" } else { "-" });
                             }
                             _ => println!("\n== inserted member {} / {} between {k} and {}: C0 = {} (means of the two)", k + 1, doc.n_shapes(), k + 2, memrbcv_core::rser::fmt_g(doc.c0(k))),
                         }

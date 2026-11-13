@@ -457,13 +457,13 @@ impl Doc {
                         Some((m, nb)) => {
                             let ev = m.evaluate(&a, self.c0(j), false);
                             let kind = s.sp_grid.as_ref().map(|g| g.kind.clone()).unwrap_or_default();
-                            Arc::new(spicules::count(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len()), Some((&m.grid.u, &m.grid.v))))
+                            Arc::new(spicules::count_ab(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len()), Some((&m.grid.u, &m.grid.v)), Some((&ev.alpha, &ev.beta))))
                         }
                         None => match self.view(j) {
                             Some(v) => {
                                 let nb = self.sp_disp_nb.get_or_init(|| spicules::neighbours(v.x.len(), self.faces()));
                                 let dm = self.disp.as_ref().or(self.model.as_ref());
-                                Arc::new(spicules::count(&v.h, &v.x, nb, st, "GLS display mesh", dm.map(|d| (&d.grid.u[..], &d.grid.v[..]))))
+                                Arc::new(spicules::count_ab(&v.h, &v.x, nb, st, "GLS display mesh", dm.map(|d| (&d.grid.u[..], &d.grid.v[..])), Some((&v.alpha, &v.beta))))
                             }
                             None => Arc::new(spicules::Spicules::default()),
                         },

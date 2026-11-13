@@ -33,6 +33,8 @@ pub struct Spicules {
     pub tips: Vec<[f32; 3]>,
     /// tip parameters (u = polar angle, v = azimuth) when the mesh vertices have them
     pub tips_uv: Vec<[f64; 2]>,
+    /// (H, alpha, beta) at the tips when the strain fields are given (for the scatter plot)
+    pub tips_hab: Vec<[f32; 3]>,
     /// all local maxima (count)
     pub n_maxima: usize,
     /// mesh used: "stored grid ..." or "GLS display mesh"
@@ -59,6 +61,11 @@ pub fn neighbours(n: usize, faces: &[[u32; 3]]) -> Vec<Vec<u32>> {
 
 /// `uv`: (u, v) of the mesh vertices, to report the tip parameters
 pub fn count(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str, uv: Option<(&[f64], &[f64])>) -> Spicules {
+    count_ab(hfield, x, nb, st, mesh, uv, None)
+}
+
+/// as [count]; `ab`: alpha and beta per mesh point, to report (H, alpha, beta) at the tips
+pub fn count_ab(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str, uv: Option<(&[f64], &[f64])>, ab: Option<(&[f32], &[f32])>) -> Spicules {
     let n = hfield.len().min(x.len()).min(nb.len());
     let h: Vec<f64> = (0..n).map(|i| st.sign * hfield[i] as f64).collect();
     // max over the closed ring-neighbourhood
@@ -120,6 +127,10 @@ pub fn count(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettin
         h_next: if below.is_finite() { st.sign * below } else { f64::NAN },
         polarity: if tips.is_empty() { f64::NAN } else { (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt() },
         tips: tips.iter().map(|&t| x[t]).collect(),
+        tips_hab: match ab {
+            Some((a, b)) if a.len() >= n && b.len() >= n => tips.iter().map(|&t| [hfield[t], a[t], b[t]]).collect(),
+            _ => Vec::new(),
+        },
         tips_uv: match uv {
             Some((u, v)) if u.len() >= n && v.len() >= n => tips.iter().map(|&t| [u[t], v[t]]).collect(),
             _ => Vec::new(),

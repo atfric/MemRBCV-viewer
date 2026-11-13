@@ -100,9 +100,10 @@ These work in the preview pane and in the window:
 | Del | remove the current chain member (press Del twice; any other key cancels); V then saves the shorter chain |
 | left + middle button drag | cross-section: moves a plane parallel to the screen through the shape (drag up = deeper). The cut-open inside is grey, and the intersection contour is black. |
 | X | cross-section on (at the centre) / off |
-| T | spicule tip markers on / off |
+| T | spicule tip markers on / off (in the scatter plot of Ctrl+P: the tips as bigger black dots) |
 | Q / q | spicule tracks (green lines on the surface) on / off |
-| Ctrl+Q | tracks over minimisation steps ↔ over chain frames |
+| Alt+Q | tracks over minimisation steps ↔ over chain frames |
+| Ctrl+Q | quit the viewer (Esc does not close it; Esc only stops a running minimisation or clears a typed count) |
 | Shift + ← → | coefficient snapshots stored in the list `$LA` (e.g. MMC / MALA runs). Shown after the main shapes; plain ← → returns to the main shapes. |
 | F | colouring: mean curvature H → SEN α → SEN β → none |
 | I | show or hide the info overlay |
@@ -178,6 +179,8 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 
 **Without a window.** Run `memrbcv-view.exe --shape K --steps s,S,n,n [--save-object out.qs2] [--save-rds out.rds] [--show] file`.
 - A count repeats a step, as typed in the window: `--steps 5S,3N`.
+- `x<k>` selects member k for the following steps, e.g. `--steps x19,5S,10N`.
+- `A` / `a` add a copy of the last / first member with C0 + / − 0.05 (as Ctrl+Shift+A / Ctrl+A); the following steps minimise it.
 - `I<k>` inserts a member between k and k + 1 from the current coefficients; `I` alone inserts after the member being minimised. The steps after an insertion minimise the new member, e.g. `--shape 3 --steps 2N,I,3N` minimises member 3, inserts member 4 from it and member 5, and minimises that.
 
 **Inserting chain members (Shift+I).** Shift+I inserts a new member between the current member and the next one; plain I still toggles the info panel.
@@ -200,7 +203,7 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - Files saved afterwards carry the selection in their name: V writes `<file>-keep-C0_10.232143_11.23932-viewer.qs2`, `--overall-process` writes `<file>-keep-N_1_32_128-overall-<command>.qs2`. `--save-object FILE` uses the name given.
 - The saved chain has only the kept members in `$phi`, `$C0` and `$target`; `$LA` snapshots and everything else are copied unchanged.
 
-**Extending a chain (A / a).** A (Shift+A) adds a member after the last one with C0 = 2·C0(last) − C0(last−1); a adds one before the first with C0 = 2·C0(1) − C0(2). The new member takes over the current coefficients and Area / Volume targets of the boundary member next to it and is selected for minimisation. It needs at least 2 members; saving works as for inserted members. In step sequences (`--steps`, `--overall-command`) the tokens `A` and `a` do the same (`3A` = three times); in `--steps` the following steps minimise the new member.
+**Extending a chain (A / a).** A (Shift+A) adds a member after the last one with C0 = 2·C0(last) − C0(last−1); a adds one before the first with C0 = 2·C0(1) − C0(2). The new member takes over the current coefficients and Area / Volume targets of the boundary member next to it and is selected for minimisation. It needs at least 2 members; saving works as for inserted members. In step sequences (`--steps`, `--overall-command`) the tokens `A` and `a` work like Ctrl+Shift+A and Ctrl+A (copy of the boundary member with C0 ± 0.05; `3A` = three times); in `--steps` the following steps minimise the new member.
 
 **All members in one run (`--overall-process`).** `memrbcv-view.exe --overall-process --overall-command "9000S,20N" file.qs2` minimises every chain member, one after the other, without a window:
 - The command uses the window's key counts: `9000S` means 9000 × S (PRSD_BB, 10 BB steps each), then `20N` means 20 Newton iterations with exact Hessian. `s`, `S`, `n`, `N` and counts can be combined freely, separated by commas. The default is `1000S`; `--overall-command` alone also starts the run.
@@ -232,11 +235,11 @@ The viewer shows:
 | Where | What |
 |----|----|
 | Info overlay | n, H range at the tips, the highest maximum below H_crit ("next", the threshold margin), and the polarity P |
-| 3D view | visible tips marked with dots (T toggles them); tracks of the tips as green lines (Q / q, Ctrl+Q) |
+| 3D view | visible tips marked with dots (T toggles them); tracks of the tips as green lines (Q / q, Alt+Q) |
 | Energy plot | n along the chain (press E until "number of spicules" appears) |
 | Console table | columns `Nsp H_tipmin H_tipmax H_next P` |
 
-**Spicule tracks (Q).** Q shows how the tips moved, as green lines drawn on the current surface; q hides them. By default the tracks follow the minimisation steps of the current shape (the tips are recorded after every step, and Ctrl+Z removes them with the step). Ctrl+Q switches to tracks over the chain frames 1 … N and back. Tips of successive snapshots are linked closest pair first, up to 0.35 rad on the parameter sphere (u, v); a tip without a partner starts a new track, so spicules that appear, merge or vanish give tracks that start or end. Tips sit on grid vertices, so a tip that moves less than the grid spacing gives no visible line.
+**Spicule tracks (Q).** Q shows how the tips moved, as green lines drawn on the current surface; q hides them. By default the tracks follow the minimisation steps of the current shape (the tips are recorded after every step, and Ctrl+Z removes them with the step). Alt+Q switches to tracks over the chain frames 1 … N and back. Tips of successive snapshots are linked closest pair first, up to 0.35 rad on the parameter sphere (u, v); a tip without a partner starts a new track, so spicules that appear, merge or vanish give tracks that start or end. Tips sit on grid vertices, so a tip that moves less than the grid spacing gives no visible line.
 
 **The minimisation history is saved too.** Each saved file also gets `$min_trace`: per chain member NULL or a matrix [r, 8] with columns run, step, method (0 start, 1 PRSD, 2 PRSD_BB, 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c|, spicule count (NA where not recorded) and the computing time of the step in seconds (files written before 2026-11-12 have 7 columns, without the time). When the minimisation of a member is continued in a later session, the |Gp| plot shows the whole history: the earlier runs, a dashed vertical line labelled "restart" where each new run begins, and an orange tick with the new count ("19 sp") wherever the spicule count changes (the first known count is labelled at the start). The plot title gives the total step and the run number.
 

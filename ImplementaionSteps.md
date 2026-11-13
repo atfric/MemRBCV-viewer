@@ -218,3 +218,18 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 
 ### 39. This change log
 - `ImplementaionSteps.md` (this file).
+
+---
+
+## Phase 4 – Command-line steps and keys (13 November 2026)
+
+### 40. More `--steps` commands, quitting, tips in the scatter plot
+- **`--steps` and `--overall-command`:**
+  - `a` and `A` now work like Ctrl+A and Ctrl+Shift+A: a copy of the first / last member with C0 − / + 0.05. Before, they extrapolated C0 like the keys a / A.
+  - `I` and `I<k>` insert members, as before.
+- **New in `--steps`:** `x<k>` selects member k for the following steps, e.g. `--steps x19,5S,A,10N`. It is not allowed in `--overall-command`.
+- **Quitting:**
+  - Esc no longer closes the viewer; it only stops a running minimisation or clears a typed count.
+  - Ctrl+Q quits.
+  - The switch of the spicule tracks between steps and frames moved from Ctrl+Q to Alt+Q.
+- **Scatter plot (Ctrl+P):** T shows the spicule tips of all members as bigger black dots at their (H, α, β).

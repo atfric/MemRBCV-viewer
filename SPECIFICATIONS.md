@@ -35,6 +35,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 3.5 | In the main information on the 3D graphics, the energy is printed only in aJ, with 15 significant figures; no normalised energy (E/Es) is printed. | Info panel lines "E = … aJ" and "min. step …: E = … aJ" |
 | 3.6 | For symmetry checks: an axis plotted pole to pole, 120 % of the total z-range of the displayed shape long, toggled with Alt+Z. | Alt+Z; axis along X(u = 0) → X(u = π), centred between the poles; info line with pole distance and direction |
 | 3.7 | A 3D scatter plot replacing the shape plot on Ctrl+P, showing all (H, α, β) data across frames, coloured by their C0 with a colour-bar legend. | Ctrl+P |
+| 3.8 | Spicule tips shown as bigger black dots in the (H, α, β) scatter plot, toggled with T. | T in the scatter plot |
+| 3.9 | Esc pressed outside the app's focus must not close the viewer; Ctrl+Q quits. | Esc no longer closes; Ctrl+Q quits; tracks steps ↔ frames moved to Alt+Q |
 
 ## 4. Chain display
 
@@ -89,6 +91,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 8.2 | `--overall-command "…"` gives the steps, e.g. "9000S,20N" for 9000 S steps and then 20 N steps; the default is "1000S". | `--overall-command` |
 | 8.3 | As the last step, "V" runs automatically and saves under a file name that contains the overall command. | `<file>-overall-<command>.qs2`, also written after each member |
 | 8.4 | Single-shape step sequences on the command line. | `--shape K --steps …` |
+| 8.5 | More `--steps` commands: `a` (as Ctrl+A), `A` (as Ctrl+Shift+A), `I`, and `x19` to select shape 19 for the following steps. | `--steps` tokens `a`, `A`, `I[k]`, `x<k>` |
 
 ## 9. Inserting and removing frames
 

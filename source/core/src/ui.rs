@@ -188,7 +188,7 @@ pub struct View {
     /// Del pressed once: member waiting for the confirming second Del
     pending_delete: Option<usize>,
     /// spicule tracks drawn on the surface (Q on, q off); over the minimisation steps of the current shape, or
-    /// over the chain frames (Ctrl+Q switches)
+    /// over the chain frames (Alt+Q switches)
     pub show_tracks: bool,
     pub tracks_frames: bool,
     /// (key, number of tracks, snapshots, surface polylines)
@@ -874,6 +874,18 @@ impl View {
                 }
             }
         }
+        // spicule tips (T): bigger black dots on top
+        if self.show_tips {
+            for j in 0..d.n_shapes() {
+                let Some(sp) = d.cached_spicules(j) else { continue };
+                for t in &sp.tips_hab {
+                    let p = [0, 1, 2].map(|k| 2.0 * ((t[k] - rng[k].0) / (rng[k].1 - rng[k].0)) as f64 - 1.0);
+                    let (x, y, _) = proj(p);
+                    disc(&mut g, x as i32, y as i32, 4, 0xFFFFFF);
+                    disc(&mut g, x as i32, y as i32, 3, 0x000000);
+                }
+            }
+        }
         // axis labels at the three edges from the corner (-1, -1, -1), with their ranges
         let names = ["H", "\u{3b1}", "\u{3b2}"];
         for k in 0..3 {
@@ -1168,7 +1180,7 @@ impl View {
             }
             Key::Plus => self.wheel(1.0),
             Key::Minus => self.wheel(-1.0),
-            Key::Escape if self.top_level => Resp { close: true, ..Default::default() },
+            // Esc does not close the window (Ctrl+Q does)
             Key::Escape => Resp::none(),
             Key::Char(c) => match c {
                 'F' => {
@@ -1191,7 +1203,8 @@ impl View {
                     self.show_profile = !self.show_profile;
                     Resp::redraw()
                 }
-                'Q' if m.ctrl => {
+                'Q' if m.ctrl && self.top_level => Resp { close: true, ..Default::default() },
+                'Q' if m.alt => {
                     self.tracks_frames = !self.tracks_frames;
                     self.show_tracks = true;
                     Resp::redraw()
@@ -1641,7 +1654,7 @@ impl View {
     fn tracks_line(&self) -> String {
         let src = if self.tracks_frames { "chain frames" } else { "minimisation steps" };
         match &self.tracks_cache {
-            Some((_, nt, ns, _)) => format!("spicule tracks (green): {nt} over {ns} {src}   q off \u{b7} Ctrl+Q {}", if self.tracks_frames { "steps" } else { "frames" }),
+            Some((_, nt, ns, _)) => format!("spicule tracks (green): {nt} over {ns} {src}   q off \u{b7} Alt+Q {}", if self.tracks_frames { "steps" } else { "frames" }),
             None => format!("spicule tracks (green): {src}"),
         }
     }
