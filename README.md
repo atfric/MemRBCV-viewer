@@ -108,7 +108,9 @@ These work in the preview pane and in the window:
 | F | colouring: mean curvature H → SEN α → SEN β → none |
 | I | show or hide the info overlay |
 | C | copy the info (parameters, energies, structure) to the clipboard |
-| Ctrl+S (window) | save a PNG next to the file |
+| Ctrl+S | spiculated / transition / non-spiculated areas of the current shape on / off: the shape is coloured red / yellow / green, the info panel gives the area fractions; in the scatter plot (Ctrl+P) only the current shape's (H, α, β) points are shown in these colours, with a legend |
+| Ctrl+R | as Ctrl+S, with the tip-based estimate: spicules and the area between neighbouring spicules count as spiculated (see Spicules) |
+| Ctrl+Shift+S (window) | save a PNG next to the file |
 | O (window) | open a file |
 | s | minimisation: one PRSD step (projected Sobolev steepest descent, `del` = 1e-3) |
 | S | minimisation: PRSD_BB, 10 Barzilai-Borwein steps |
@@ -258,6 +260,20 @@ The port is checked against the reference values in `Spicules.R` (D2E22p series)
 | 11  | 9 tips, H 2.29 … 2.60             |
 | 14  | 22 tips, H 3.92 … 5.56, next 0.33 |
 | 15  | 24 tips, H 5.46 … 7.13, next 1.51 |
+
+**Spiculated area (Ctrl+S).** An estimate of how much of the surface belongs to spicules, from the local data (H, α, β) of the display mesh of the current shape:
+- The points are standardised and fitted with an area-weighted mixture of two Gaussian distributions (full covariances, EM). The component with the larger mean H is the spiculated one.
+- Each point gets the probability p of belonging to it: p ≥ 0.75 spiculated (red), p ≤ 0.25 non-spiculated (green), in between transition (yellow).
+- The fractions are the vertex areas per class divided by the total area; the soft estimate is Σ p dA / A.
+- A shape without spicule tips (count 0) is non-spiculated as a whole.
+- The estimate depends on the method: the boundary between spicule and body is where the two fitted distributions are equally likely, not a physical definition.
+
+**Spiculated area by linked tips (Ctrl+R).** A second estimate based on the positions of the spicule tips:
+- The typical tip distance is the median of the Euclidean nearest-neighbour distances between the tips. Tips closer than 1.5 times that distance are neighbours (linked); tips farther apart are not.
+- Surface points are compared by their direction from the centroid of the shape, which ignores the depth of the valleys between spicules. For a point with nearest tip i and a linked tip k nearby at angles θᵢ, θₖ: θᵢ + θₖ ≤ 1.3 · angle(i, k) is spiculated (the area between neighbouring spicules), up to 1.5 · angle(i, k) transition.
+- Around every tip, also an isolated one, the cap up to half the typical nearest-neighbour angle is spiculated, up to 1.25 times that transition.
+- Everything else, including the area between tips farther apart than 1.5 times the typical distance, is non-spiculated. The info panel also gives the number of tips, the typical distance, the links and the clusters of linked tips.
+- Ctrl+S and Ctrl+R switch between the two methods; pressing the same key again hides the colouring.
 
 ## File formats
 

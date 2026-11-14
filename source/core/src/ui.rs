@@ -181,6 +181,9 @@ pub struct View {
     step_t0: Instant,
     /// Ctrl+P: 3D scatter plot of (H, alpha, beta) of all chain members, coloured by C0, instead of the shape
     pub scatter: bool,
+    /// spiculated (red) / transition (yellow) / non-spiculated (green) areas of the current shape:
+    /// 0 off, 1 Gaussian mixture on (H, alpha, beta) (Ctrl+S), 2 linked spicule tips (Ctrl+R)
+    pub region_mode: u8,
     /// scatter data: (key, normalised points, C0 per point, axis ranges, C0 range, members included)
     scatter_cache: Option<(u64, Arc<Vec<[f32; 3]>>, Arc<Vec<f32>>, [(f32, f32); 3], (f32, f32), usize)>,
     /// elapsed minimisation time of the current member (plot footer "temt") and of all members ("TEMT"), seconds
@@ -274,6 +277,7 @@ impl View {
             step_t0: Instant::now(),
             temt: (0.0, 0.0),
             scatter: false,
+            region_mode: 0,
             scatter_cache: None,
             pending_delete: None,
             show_tracks: false,
@@ -824,7 +828,28 @@ impl View {
 
     /// Ctrl+P: 3D scatter plot of (H, alpha, beta) over all members, coloured by C0, rotated / zoomed like the shape
     fn render_scatter(&mut self, d: &Doc, w: usize, h: usize, fh: i32) -> Image {
-        let (pts, cs, rng, crng, nm) = self.scatter_data(d);
+        // Ctrl+S: only the current shape, coloured by area class
+        let reg = self.cur_regions(d).zip(d.view(self.shape));
+        let (pts, cs, rng, crng, nm) = match &reg {
+            Some((rg, v)) => {
+                let n = v.h.len().min(rg.class.len());
+                let mut rng = [(f32::INFINITY, f32::NEG_INFINITY); 3];
+                for i in 0..n {
+                    for (k, x) in [v.h[i], v.alpha[i], v.beta[i]].into_iter().enumerate() {
+                        rng[k] = (rng[k].0.min(x), rng[k].1.max(x));
+                    }
+                }
+                for r in rng.iter_mut() {
+                    if !(r.1 > r.0) {
+                        *r = (r.0 - 0.5, r.1 + 0.5);
+                    }
+                }
+                let pts: Vec<[f32; 3]> = (0..n).map(|i| { let p = [v.h[i], v.alpha[i], v.beta[i]]; [0, 1, 2].map(|k| 2.0 * (p[k] - rng[k].0) / (rng[k].1 - rng[k].0) - 1.0) }).collect();
+                let cs: Vec<f32> = rg.class[..n].iter().map(|&c| c as f32).collect();
+                (Arc::new(pts), Arc::new(cs), rng, (0.0, 2.0), 1)
+            }
+            None => self.scatter_data(d),
+        };
         let mut g = Image::new(w, h, [1.0; 3]);
         match self.bg {
             Some(c) => g.px.fill(crate::render::rgb(c)),
@@ -860,8 +885,12 @@ impl View {
         let (c0a, c0b) = crng;
         for (p, &c) in pts.iter().zip(cs.iter()) {
             let (x, y, z) = proj([p[0] as f64, p[1] as f64, p[2] as f64]);
-            let t = if c0b > c0a { (c - c0a) / (c0b - c0a) } else { 0.5 };
-            let col = crate::render::rgb(crate::render::palette(t));
+            let col = if reg.is_some() {
+                crate::render::rgb(crate::regions::class_color(c as u8))
+            } else {
+                let t = if c0b > c0a { (c - c0a) / (c0b - c0a) } else { 0.5 };
+                crate::render::rgb(crate::render::palette(t))
+            };
             let (ix, iy) = (x as i64, y as i64);
             for (dx, dy) in [(0i64, 0i64), (1, 0), (0, 1), (1, 1)] {
                 let (xx, yy) = (ix + dx, iy + dy);
@@ -877,6 +906,9 @@ impl View {
         // spicule tips (T): bigger black dots on top
         if self.show_tips {
             for j in 0..d.n_shapes() {
+                if reg.is_some() && j != self.shape {
+                    continue;
+                }
                 let Some(sp) = d.cached_spicules(j) else { continue };
                 for t in &sp.tips_hab {
                     let p = [0, 1, 2].map(|k| 2.0 * ((t[k] - rng[k].0) / (rng[k].1 - rng[k].0)) as f64 - 1.0);
@@ -904,6 +936,22 @@ impl View {
                 let x = (p0.0 as i32 - 4).max(text_width(&lab, ssize, FontKind::Normal) + 6);
                 text(&mut g, x, p0.1 as i32 + 2, &lab, ssize, FontKind::Normal, fg, Align::Right);
             }
+        }
+        if let Some((rg, _)) = &reg {
+            // legend: the three classes with their area fractions
+            let x0 = w as i32 - 200;
+            let mut y = h as i32 - 5 * (fh + 6) - 2 * fh - 40;
+            text(&mut g, x0, y - fh - 6, if self.region_mode == 2 { "area (Ctrl+R, tips)" } else { "area (Ctrl+S, H \u{3b1} \u{3b2})" }, fh as f32, FontKind::Bold, fg, Align::Left);
+            for (c, lab) in [(2u8, "spiculated"), (1, "transition"), (0, "non-spiculated")] {
+                disc(&mut g, x0 + 6, y + fh / 2, 6, crate::render::rgb(crate::regions::class_color(c)));
+                text(&mut g, x0 + 18, y, &format!("{lab} {:.1} %", 100.0 * rg.frac[c as usize]), ssize, FontKind::Normal, fg, Align::Left);
+                y += fh + 6;
+            }
+            text(&mut g, x0, y + 4, &format!("soft estimate {:.1} %", 100.0 * rg.soft), ssize, FontKind::Normal, fg, Align::Left);
+            let msg = format!("(H, \u{3b1}, \u{3b2}) of {} ({} points)  \u{b7}  {}: all members  \u{b7}  Ctrl+P: shape", d.shape_label(self.shape), pts.len(), if self.region_mode == 2 { "Ctrl+R" } else { "Ctrl+S" });
+            text(&mut g, 10, h as i32 - fh - 26, &msg, ssize, FontKind::Normal, fg, Align::Left);
+            let _ = (crng, nm);
+            return g;
         }
         // C0 colour bar
         let bw = 14i32;
@@ -972,6 +1020,29 @@ impl View {
                 Resp::redraw()
             }
         }
+    }
+
+    /// the area estimate shown (Ctrl+S / Ctrl+R) for the current shape
+    fn cur_regions(&self, d: &Doc) -> Option<Arc<crate::regions::Regions>> {
+        match self.region_mode {
+            1 => d.regions(self.shape),
+            2 => d.regions_tips(self.shape),
+            _ => None,
+        }
+    }
+
+    /// Ctrl+S (mode 1) / Ctrl+R (mode 2): show / hide the area estimate; switching between the two methods
+    fn toggle_regions(&mut self, mode: u8) -> Resp {
+        self.region_mode = if self.region_mode == mode { 0 } else { mode };
+        if let Some(d) = self.doc.clone() {
+            if let Some(r) = self.cur_regions(&d) {
+                println!("{}: {}", d.shape_label(self.shape), regions_line(&r, self.region_mode));
+                if !r.info.is_empty() && self.region_mode == 2 {
+                    println!("  {}", r.info);
+                }
+            }
+        }
+        Resp::redraw()
     }
 
     /// W: write the current member alone as a one-member chain (with its recorded tracks and minimisation
@@ -1223,7 +1294,9 @@ impl View {
                 }
                 'Z' if m.ctrl => self.min_undo(),
                 'E' if m.ctrl => self.export_coef(),
-                'S' if m.ctrl => self.save_png(),
+                'S' if m.ctrl && m.shift => self.save_png(),
+                'S' if m.ctrl => self.toggle_regions(1),
+                'R' if m.ctrl => self.toggle_regions(2),
                 'V' => self.save_object(),
                 'W' if !m.ctrl => self.save_member(),
                 'S' => self.run_min(if m.shift { 'S' } else { 's' }, count),
@@ -1309,7 +1382,8 @@ impl View {
             self.px_per_unit = usable / r.max(1e-9) * zoom;
             let lines = if self.show_tracks { self.track_lines(d) } else { Arc::new(Vec::new()) };
             let axis = if self.show_axis { d.pole_axis(self.shape, 1.2) } else { None };
-            d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines, axis)
+            let vcols: Option<Vec<[f32; 3]>> = self.cur_regions(d).map(|rg| rg.class.iter().map(|&c| crate::regions::class_color(c)).collect());
+            d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines, axis, vcols.as_deref())
         });
         if let Some((px, py, pw, ph)) = plot_rect {
             let c = crate::render::rgb(if dark { [0.12, 0.12, 0.13] } else { [0.995, 0.995, 0.995] });
@@ -1385,6 +1459,12 @@ impl View {
                                 lines.push(format!("colour: {}", self.field.label()));
                                 if self.show_tracks {
                                     lines.push(self.tracks_line());
+                                }
+                                if let Some(rg) = self.cur_regions(d) {
+                                    lines.push(regions_line(&rg, self.region_mode));
+                                    if self.region_mode == 2 && !rg.info.is_empty() {
+                                        lines.push(format!("  {}", rg.info));
+                                    }
                                 }
                                 if self.temt.1 > 0.0 {
                                     lines.push(format!("TEMT {}", fmt_hms(self.temt.1)));
@@ -1984,4 +2064,19 @@ pub fn fmt_hms(t: f64) -> String {
     } else {
         format!("{} h {:02} min {:02} s", s / 3600, (s % 3600) / 60, s % 60)
     }
+}
+
+/// one line with the area estimate of [crate::regions::Regions] (mode 1: Ctrl+S, 2: Ctrl+R)
+pub fn regions_line(r: &crate::regions::Regions, mode: u8) -> String {
+    let key = if mode == 2 { "Ctrl+R, tips" } else { "Ctrl+S, H \u{3b1} \u{3b2}" };
+    if !r.fitted {
+        return format!("areas ({key}): no spicules \u{2013} non-spiculated 100 %");
+    }
+    format!(
+        "areas ({key}): spiculated {:.1} % (red) \u{b7} transition {:.1} % (yellow) \u{b7} non-spiculated {:.1} % (green) \u{b7} soft {:.1} %",
+        100.0 * r.frac[2],
+        100.0 * r.frac[1],
+        100.0 * r.frac[0],
+        100.0 * r.soft
+    )
 }

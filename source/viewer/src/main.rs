@@ -81,7 +81,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
          2 C0(1) - C0(2); coefficients of the boundary member)
   Ctrl+Shift+A / Ctrl+A: copy of the last / first member added after / before it with C0 +/- 0.05
   Left/Right, PgUp/PgDn, Home/End: member | Space: |Gp| / energy plot | Shift+Space: play chain |
-  Del (twice): remove the current member | Alt+Z: pole axis | Ctrl+P: (H, alpha, beta) scatter | Ctrl+Left/Right: move the 3D / plot boundary | F: field | I: info | C: copy info
+  Del (twice): remove the current member | Alt+Z: pole axis | Ctrl+P: (H, alpha, beta) scatter | Ctrl+S / Ctrl+R: spiculated areas (H-alpha-beta / linked tips) | Ctrl+Shift+S: PNG | Ctrl+Left/Right: move the 3D / plot boundary | F: field | I: info | C: copy info
   O: open file | also drag and drop files onto the window";
 
 #[derive(Clone)]

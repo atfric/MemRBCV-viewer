@@ -7,13 +7,13 @@ This document explains how the viewer is built inside. It is for developers and 
 The viewer is about 9 900 lines of Rust in a Cargo workspace under `source/`. It runs without R and without a GPU. All numerics run on the CPU in double precision (`f64`); only the display mesh and the image are `f32`.
 
 | Crate | Output | Purpose |
-|---|---|---|
+|----|----|----|
 | `core` (`memrbcv-core`) | library | reading and writing R data, geometry, energy, minimisation, rendering, user interface, window adapters |
 | `viewer` (`memrbcv-view`) | `memrbcv-view.exe`, `bin/linux/memrbcv-view` | command line and the standalone window |
 | `preview` (`memrbcv-preview`) | `memrbcv_preview.dll` | Windows Explorer preview handler and thumbnail provider (COM) |
 
 | Module in `core/src` | Content |
-|---|---|
+|----|----|
 | `rser.rs` | reader for R serialization streams and their containers; records stream positions; writes the patched streams back |
 | `qdata.rs` | reader for `qs2::qd_save` files |
 | `rwrite.rs` | small writer for new R serialization streams (used for converted MemRBC objects) |
@@ -29,15 +29,15 @@ The viewer is about 9 900 lines of Rust in a Cargo workspace under `source/`. It
 
 Dependencies, all pure Rust:
 
-| Crate | Used for |
-|---|---|
-| `ruzstd` 0.8 | zstd: qs2 blocks; compression when writing qs2 |
-| `flate2` (Rust backend) | gzip for rds and RData |
-| `lzma-rs` | xz-compressed rds |
-| `bzip2-rs` | bzip2-compressed rds |
-| `fontdue` | text rendering with the embedded DejaVu fonts |
-| `windows-sys` | Win32 API (Windows only) |
-| `minifb` (X11 only) | Linux window (Linux only) |
+| Crate                   | Used for                                       |
+|-------------------------|------------------------------------------------|
+| `ruzstd` 0.8            | zstd: qs2 blocks; compression when writing qs2 |
+| `flate2` (Rust backend) | gzip for rds and RData                         |
+| `lzma-rs`               | xz-compressed rds                              |
+| `bzip2-rs`              | bzip2-compressed rds                           |
+| `fontdue`               | text rendering with the embedded DejaVu fonts  |
+| `windows-sys`           | Win32 API (Windows only)                       |
+| `minifb` (X11 only)     | Linux window (Linux only)                      |
 
 ## 2. Reading R data
 
@@ -57,7 +57,7 @@ Dependencies, all pure Rust:
 ### MemRBC objects (`shapes.rs`)
 
 | Class | Members (shapes) | Minimisation model |
-|---|---|---|
+|----|----|----|
 | `MemChain` (MemRBC.CUDA) | columns of `$phi` [3K, N], `$C0` | stored grid `$grid` (weights `wp` on WGrid), stored reference `$ref`, Sobolev weights `$basis$wf`, `$target` |
 | `MemRBC` 0.7.0 with `$grd` | images of `$StringTrans$phi`, otherwise `$A` | built as MemRBC.CUDA `Chain_from_MemRBC()` builds it: stored grid, reference from the l = 1 rows of ARef, weights 1, targets `$bas$Target` |
 | `MemRBC_Ens`, plain matrices | `$Aens_save` or the matrix | standard GLS grid, reference from ARef |
@@ -68,16 +68,16 @@ The `$LA` coefficient snapshots are added as extra, view-only members. The recor
 
 Saving keeps everything the viewer does not change byte for byte as in the file. The method depends on the change.
 
-1. **Only coefficients changed:** the new doubles are written over the old ones at the recorded offsets in the decompressed stream.
-2. **Members inserted, removed or joined** (MemChain):
-   - `$phi`, `$C0` and `$target` are rewritten with their new length.
-   - The `dim` attributes are updated in place.
-   - The new vectors are spliced into the stream, from the last position to the first so that the recorded offsets stay valid.
-3. **New list elements** (`$spicule_tracks`, `$min_trace`):
-   - They are appended to the object's top-level list, and the list length and `names` vector are extended.
-   - The matrices refer back to the existing `dim` symbol (`REFSXP`) instead of defining it again. This keeps R's reference table unchanged for everything that follows in the stream.
-   - An element that already exists is replaced in place.
-4. **Converted MemRBC 0.7.0 objects:** a new MemChain object is built in `rwrite.rs`, a minimal writer for XDR version-3 streams with its own symbol table. It contains `phi`, `C0`, `grid`, `basis` without the Ylm matrices, `ref`, `target`, `par`, `device`, `dtype`, `history`, `proc_time`, `LA` and the track elements.
+1.  **Only coefficients changed:** the new doubles are written over the old ones at the recorded offsets in the decompressed stream.
+2.  **Members inserted, removed or joined** (MemChain):
+    - `$phi`, `$C0` and `$target` are rewritten with their new length.
+    - The `dim` attributes are updated in place.
+    - The new vectors are spliced into the stream, from the last position to the first so that the recorded offsets stay valid.
+3.  **New list elements** (`$spicule_tracks`, `$min_trace`):
+    - They are appended to the object's top-level list, and the list length and `names` vector are extended.
+    - The matrices refer back to the existing `dim` symbol (`REFSXP`) instead of defining it again. This keeps R's reference table unchanged for everything that follows in the stream.
+    - An element that already exists is replaced in place.
+4.  **Converted MemRBC 0.7.0 objects:** a new MemChain object is built in `rwrite.rs`, a minimal writer for XDR version-3 streams with its own symbol table. It contains `phi`, `C0`, `grid`, `basis` without the Ylm matrices, `ref`, `target`, `par`, `device`, `dtype`, `history`, `proc_time`, `LA` and the track elements.
 
 **Containers:** qs2 and rds input is written as qs2, compressed with `ruzstd` at its fastest level, with no checksum and no byte shuffle. RData stays RData. qdata files cannot be written back.
 
@@ -111,23 +111,23 @@ Saving keeps everything the viewer does not change byte for byte as in the file.
 ### Analytic gradients
 
 - **Derivation:** all gradients with respect to the coefficients are derived by hand and accumulated per point as weighted sums over the basis columns.
-- **Volume:** the volume gradient is the exact derivative of the discrete quadrature sum, with terms in Y·N_r, Y_u·(X_v × X) and Y_v·(X × X_u). The continuum formula δV = ∫ δX·N dA differs from it by the quadrature error, which left |Gp| ≈ 3e-4 at converged points.
-- **Agreement with R:** the result reproduces the gradient norms stored by R, e.g. |Gp| = 2.109e-12 for D2E22f-C0_1.
-- **Projected gradient:** |Gp| is the gradient in the Sobolev metric (diagonal weights `wf` per row), projected onto the tangent space of the constraints. This is the quantity shown in the plots and used by the stopping criterion.
+- **Volume:** the volume gradient is the exact derivative of the discrete quadrature sum, with terms in Y·N_r, Y_u·(X_v × X) and Y_v·(X × X_u). The continuum formula δV = ∫ δX·N dA differs from it by the quadrature error, which left \|Gp\| ≈ 3e-4 at converged points.
+- **Agreement with R:** the result reproduces the gradient norms stored by R, e.g. \|Gp\| = 2.109e-12 for D2E22f-C0_1.
+- **Projected gradient:** \|Gp\| is the gradient in the Sobolev metric (diagonal weights `wf` per row), projected onto the tangent space of the constraints. This is the quantity shown in the plots and used by the stopping criterion.
 
 ## 5. Minimisation (`minimize.rs`)
 
 This is a port of MemRBC.CUDA's chain minimisers to the CPU. Each member is minimised on its own. The methods are explained in detail in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md).
 
 | Part | Method |
-|---|---|
+|----|----|
 | Constraints | Area and Volume (targets from the file or the start values); for the inner members of a chain with equal C0, also C at its start value |
 | Constraint iteration (`consiter`) | Newton iteration on the constraints along their gradients (as `.ch_consiter`) |
 | s: PRSD | one Sobolev-preconditioned projected gradient step with `del` = 1e-3, rejected if E rises, then constraint iteration |
 | S: PRSD_BB | 10 Barzilai–Borwein steps (step length switch at `bb_tau` = 0.1) with a non-monotone line search over the last `nm` = 8 energies; the step length carries over between calls |
 | n / N: Newton | trust-region SQP: normal step onto the constraints, then Steihaug projected CG (`cg_max` = 60, `cg_tol` = 0.1) with the rigid rotations projected out, a trial point brought back onto the constraints, the ratio ρ = actual / predicted reduction, and the trust radius Δ updated |
 | Hessian-vector products | n: central finite differences of the analytic gradient (`fd_eps` = 1e-5); N: exact, with dual numbers (section 6) |
-| Stopping | repeated steps stop when \|Gp\| < `--gp-tol` (default 5e-10); a single step in the window always runs |
+| Stopping | repeated steps stop when \|Gp\| \< `--gp-tol` (default 5e-10); a single step in the window always runs |
 | Sessions | one per member: current coefficients, trace (step, method, E/Es, \|Gp\|, max\|c\|, seconds), recorded spicule tips, undo stack of up to 200 steps |
 
 ## 6. Automatic differentiation (`hvp.rs`)
@@ -154,13 +154,13 @@ This is a port of MemRBC.CUDA's chain minimisers to the CPU. Each member is mini
 ### Background work in the window (`ui.rs`)
 
 | Thread | Work |
-|---|---|
+|----|----|
 | UI thread | input, drawing (the software renderer runs on one thread), redraw only on change |
 | Prefetch | energy, display mesh and spicules of all chain members, for the energy plot |
 | Gradient | \|G\|, \|Gp\| and spicules of the current member |
 | Minimisation | the requested steps, one at a time; the session is locked only during a step |
 
-- **Results to the window:** background threads send small notifications: a channel on Linux, `PostMessageW` with `WM_APP` on Windows. After each step the minimisation thread hands over a copy of the trace and tips, so the |Gp| monitor updates although the session is locked again right away.
+- **Results to the window:** background threads send small notifications: a channel on Linux, `PostMessageW` with `WM_APP` on Windows. After each step the minimisation thread hands over a copy of the trace and tips, so the \|Gp\| monitor updates although the session is locked again right away.
 - **Cancelling:** stopping a prefetch or a repeated minimisation (Esc) is done with atomic flags.
 - **Explorer DLL:** a busy counter tells Explorer whether the preview DLL may be unloaded (`DllCanUnloadNow`), so the DLL is never released while a background thread still runs.
 
@@ -197,7 +197,7 @@ This is a port of MemRBC.CUDA's chain minimisers to the CPU. Each member is mini
 ## 11. Validation
 
 | Test (`core/tests/model.rs`) | Checks |
-|---|---|
+|----|----|
 | `basis_orthonormal` | the basis is orthonormal under the grid quadrature |
 | `sphere_energy` | bending energy of a sphere |
 | `reference_has_no_sen_energy` | the SEN reference shape has zero SEN energy |
@@ -205,9 +205,4 @@ This is a port of MemRBC.CUDA's chain minimisers to the CPU. Each member is mini
 | `derivative_signs` | sign conventions of Y_u, Y_uv |
 | `exact_hvp_vs_finite_differences` | dual-number H·v against finite differences |
 
-Checks against R data:
-- |Gp| on converged files equals R's stored values (D2E22f-C0_1 2.109e-12, D2E22p-C0_11 3.020e-10 against 3.017e-10).
-- Spicule counts equal the reference values in `Spicules.R`.
-- For `Disco-Echino-Mf9-String.qs2`, C equals `$StringTrans$C` and |G| of the first image equals `$StringTrans$GN[1]`.
-- Written files read back with identical values.
-- Files written by the viewer have not yet been read in R in this environment.
+Checks against R data: - \|Gp\| on converged files equals R's stored values (D2E22f-C0_1 2.109e-12, D2E22p-C0_11 3.020e-10 against 3.017e-10). - Spicule counts equal the reference values in `Spicules.R`. - For `Disco-Echino-Mf9-String.qs2`, C equals `$StringTrans$C` and \|G\| of the first image equals `$StringTrans$GN[1]`. - Written files read back with identical values. - Files written by the viewer have not yet been read in R in this environment.

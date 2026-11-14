@@ -58,6 +58,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 5.5 | Tracks across minimisation steps (the default), with Ctrl+Q switching between minimisation steps and chain frames. | Ctrl+Q |
 | 5.6 | Spicule tracks from the minimisation are recorded in the data, saved in the written qs2 file, and displayed with Q in later sessions. | `$spicule_tracks` |
 | 5.7 | In `--overall-process` the spicule tracking is done every 2nd step (important for multi-step Newton). | Tips recorded every 2nd step of each member and after the last step of each group |
+| 5.8 | An estimate of the spiculated and non-spiculated area fraction from the (H, α, β) data; Ctrl+S toggles it: in the 3D scatter plot the data of the active shape are shown with the area fractions, spiculated in red, non-spiculated in green, transition in yellow; in the 3D shape view the three areas are shown in these colours. | Ctrl+S (PNG saving moved to Ctrl+Shift+S); two-component Gaussian mixture on (H, α, β) |
+| 5.9 | A second area method, toggled with Ctrl+R ("regions"): spicules, their neighbouring spicules and the transition area between them count as spiculated, based on the Euclidean distance between spicules; the area between spicules farther apart than 1.5 times the typical spicule–spicule distance is non-spiculated. | Ctrl+R; tips linked up to 1.5 × median nearest-neighbour distance |
 
 ## 6. Interactive minimisation (single object, single steps)
 

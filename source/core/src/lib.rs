@@ -10,6 +10,7 @@ pub mod spicules;
 pub mod minimize;
 pub mod hvp;
 pub mod rwrite;
+pub mod regions;
 #[cfg(windows)]
 pub mod winview;
 #[cfg(target_os = "linux")]
@@ -150,6 +151,8 @@ struct Entry {
     view: OnceLock<Arc<ShapeView>>,
     grad: OnceLock<GradNorms>,
     spic: OnceLock<Arc<spicules::Spicules>>,
+    reg: OnceLock<Arc<regions::Regions>>,
+    reg_tips: OnceLock<Arc<regions::Regions>>,
 }
 
 /// `<stem>-viewer.<ext>` next to `p` (`-viewer2`, `-viewer3`, ... if it exists)
@@ -437,6 +440,30 @@ impl Doc {
                 })
                 .clone(),
         )
+    }
+
+    /// spiculated / transition / non-spiculated areas of shape j on the display mesh (computed once per shape)
+    pub fn regions(&self, j: usize) -> Option<Arc<regions::Regions>> {
+        let e = self.entry(j)?;
+        if let Some(r) = e.reg.get() {
+            return Some(r.clone());
+        }
+        let v = self.view(j)?;
+        let nt = self.spicules(j).map(|s| s.n).unwrap_or(0);
+        let w = regions::vertex_areas(&v.x, self.faces());
+        Some(e.reg.get_or_init(|| Arc::new(regions::classify(&v.h, &v.alpha, &v.beta, &w, nt))).clone())
+    }
+
+    /// spiculated areas of shape j by linked spicule tips (Ctrl+R), on the display mesh (computed once per shape)
+    pub fn regions_tips(&self, j: usize) -> Option<Arc<regions::Regions>> {
+        let e = self.entry(j)?;
+        if let Some(r) = e.reg_tips.get() {
+            return Some(r.clone());
+        }
+        let v = self.view(j)?;
+        let tips = self.spicules(j).map(|s| s.tips.clone()).unwrap_or_default();
+        let w = regions::vertex_areas(&v.x, self.faces());
+        Some(e.reg_tips.get_or_init(|| Arc::new(regions::classify_tips(&v.x, &w, &tips))).clone())
     }
 
     pub fn cached_spicules(&self, j: usize) -> Option<Arc<spicules::Spicules>> {
@@ -1378,7 +1405,7 @@ impl Doc {
 
     /// as [Doc::render], optionally without the colour bar (thumbnails)
     pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]]) -> Option<(Image, Option<(f32, f32)>)> {
-        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[], None)
+        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[], None, None)
     }
 
     /// surface points of shape j at the parameter points of each track (great-circle segments subdivided, so the
@@ -1437,7 +1464,7 @@ impl Doc {
     }
 
     /// as [Doc::render_ex], with polylines (spicule tracks) drawn on the surface
-    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], axis: Option<[[f32; 3]; 2]>) -> Option<(Image, Option<(f32, f32)>)> {
+    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], axis: Option<[[f32; 3]; 2]>, vcols: Option<&[[f32; 3]]>) -> Option<(Image, Option<(f32, f32)>)> {
         let v = self.view(j)?;
         let mut img = Image::new(w, h, [1.0; 3]);
         match bg {
@@ -1446,8 +1473,9 @@ impl Doc {
         }
         let f = v.field(field);
         let zl = f.map(render::zlim);
-        let cols: Vec<[f32; 3]> = match (f, zl) {
-            (Some(f), Some((a, b))) => f.iter().map(|&x| render::palette((x - a) / (b - a))).collect(),
+        let cols: Vec<[f32; 3]> = match (vcols.filter(|c| c.len() == v.x.len()), f, zl) {
+            (Some(c), _, _) => c.to_vec(),
+            (None, Some(f), Some((a, b))) => f.iter().map(|&x| render::palette((x - a) / (b - a))).collect(),
             _ => vec![[0.80, 0.80, 0.80]; v.x.len()],
         };
         let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
@@ -1455,6 +1483,9 @@ impl Doc {
         let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
         let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), axis, ..Default::default() };
         render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
+        if vcols.is_some() {
+            return Some((img, None));
+        }
         if bar {
             render::colorbar(&mut img, (w / 30).max(10));
         }
