@@ -755,6 +755,10 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
             }
         }
     }
+    let csv = out.with_extension("csv");
+    if let Err(e) = final_report(&doc, &csv, cmd) {
+        eprintln!("error: {}: {e}", csv.display());
+    }
     println!("done in {:.1} s: {} ({} members{})", t_all.elapsed().as_secs_f64(), out.display(), doc.n_shapes(), if doc.restructured() { format!(": {} inserted, {} removed", doc.n_inserted(), doc.n_removed()) } else { String::new() });
     0
 }
@@ -778,7 +782,8 @@ fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u6
         let mut nstep: u64 = 0;
         'groups: for &(count, k) in stage {
             // a progress line about every 5 % of a long group, and the last step
-            let every = (count / 20).max(1);
+            // a progress line after every step of short groups, about every 1 % of long ones, and the last step
+            let every = if count <= 50 { 1 } else { (count / 100).max(1) };
             for i in 1..=count {
                 if ses.converged() {
                     println!("  |Gp| {:.4e} below {:.1e}: no further steps for this member", ses.trace.last().map_or(0.0, |r| r.gpn), memrbcv_core::minimize::gp_tol());
@@ -872,4 +877,76 @@ fn record_tips(doc: &Doc, j: usize, ses: &mut memrbcv_core::minimize::Session) {
         ses.tips.resize(k, None);
         ses.tips[k - 1] = Some(sp.tips_uv.clone());
     }
+}
+
+/// final state of all members after the overall process, recomputed from the final coefficients: printed as a table
+/// and written to `csv`
+fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let n = doc.n_shapes();
+    let head = "member,C0,inserted,E_aJ,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,steps,seconds,temt_s";
+    let mut rows: Vec<String> = Vec::with_capacity(n);
+    println!("\nfinal state (recomputed):");
+    println!("member        C0  E_aJ                 E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp  steps  temt");
+    for j in 0..n {
+        let Some(v) = doc.view(j) else { continue };
+        let e = &v.energy;
+        let g = doc.grad(j).unwrap_or_default();
+        let nsp = doc.spicules(j).map(|s| s.n as i64).unwrap_or(-1);
+        // minimiser view: |Gp| with all constraints of the member (incl. C), max|c|, steps and time of this run
+        let (gpm, cmax, steps, secs) = match doc.session(j).and_then(|s| s.lock().ok().map(|g| (g.trace.last().map(|r| (r.gpn, r.cmax)), g.trace.len().saturating_sub(1), g.trace.iter().skip(1).map(|r| r.seconds).sum::<f64>()))) {
+            Some((Some((gp, c)), st, sec)) => (gp, c, st, sec.max(0.0) + 0.0),
+            _ => (f64::NAN, f64::NAN, 0, 0.0),
+        };
+        let temt = doc.total_seconds(j);
+        println!(
+            "{:>4}{} {:>8}  {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4} {:>6}  {}",
+            j + 1,
+            if doc.is_inserted(j) { "*" } else { " " },
+            memrbcv_core::rser::fmt_g(doc.c0(j)),
+            memrbcv_core::rser::fmt_sig(e.e, 15),
+            e.e_es,
+            g.gn,
+            g.gp,
+            g.gp_euclid,
+            gpm,
+            cmax,
+            nsp,
+            steps,
+            memrbcv_core::ui::fmt_hms(temt)
+        );
+        rows.push(format!(
+            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{},{:.3},{:.3}",
+            j + 1,
+            doc.c0(j),
+            doc.is_inserted(j) as i32,
+            e.e,
+            e.e_es,
+            e.wb,
+            e.w_h,
+            e.w_ade,
+            e.ws,
+            e.area,
+            e.volume,
+            e.v_red,
+            e.curv,
+            g.gn,
+            g.gp,
+            g.gp_euclid,
+            gpm,
+            cmax,
+            if nsp < 0 { "NA".to_string() } else { nsp.to_string() },
+            steps,
+            secs,
+            temt
+        ));
+    }
+    let mut f = std::fs::File::create(csv)?;
+    writeln!(f, "# MemRBCV viewer --overall-process {} of {}; energies in aJ; G, Gp, Gp_eucl: Sobolev norms with the Area/Volume constraints; Gp_minimiser: with all constraints of the member (incl. C); steps, seconds: this run; temt_s: all runs", cmd, doc.name)?;
+    writeln!(f, "{head}")?;
+    for r in rows {
+        writeln!(f, "{}", r.replace("NaN", "NA"))?;
+    }
+    println!("report written to {}", csv.display());
+    Ok(())
 }

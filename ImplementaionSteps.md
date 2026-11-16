@@ -276,3 +276,9 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - Points are compared by their direction from the centroid of the shape.
 - The info panel gives the fractions plus the number of tips, the typical distance, the links and the clusters.
 - Ctrl+S and Ctrl+R switch between the two methods, in the shape view and in the scatter plot.
+
+### 43. Overall-process report
+- Progress lines of `--overall-process` after every step of short groups and about every 1 % of long ones (before: every 5 %).
+- At the end all members are recomputed from their final coefficients: a table with E (aJ), E/Es, |G|, |Gp|, |Gp|eucl, the minimiser's |Gp|, max|c|, Nsp, steps and TEMT.
+- The final report is written to `<file>-overall-<command>.csv`.
+- Fixed: "-0.0 s" for members without steps.

@@ -615,7 +615,7 @@ impl Doc {
 
     /// total elapsed minimisation time of member j: earlier sessions (file) and this one, including undone steps
     pub fn total_seconds(&self, j: usize) -> f64 {
-        self.stored_seconds(j) + self.session_seconds(j).unwrap_or(0.0)
+        (self.stored_seconds(j) + self.session_seconds(j).unwrap_or(0.0)).max(0.0) + 0.0
     }
 
     fn session_trace(&self, j: usize) -> (Vec<minimize::TraceRow>, Vec<Option<Vec<[f64; 2]>>>) {

@@ -2055,6 +2055,7 @@ pub fn text(g: &mut Image, x: i32, y: i32, s: &str, size: f32, kind: FontKind, c
 
 /// seconds as "12.3 s", "4 min 05 s" or "2 h 03 min 04 s"
 pub fn fmt_hms(t: f64) -> String {
+    let t = t.max(0.0) + 0.0; // no "-0.0"
     if t < 60.0 {
         return format!("{t:.1} s");
     }

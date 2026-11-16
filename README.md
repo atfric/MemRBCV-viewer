@@ -212,7 +212,9 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - `I<k>` in the command inserts a member between members k and k + 1 (numbered as the chain is at that point). The step groups before an `I` run on all members first, so the new member is the mean of their results; the groups after it run on all members of the longer chain. Examples: `I10,9000S,20N` inserts first and then minimises everything; `9000S,I10,20N` minimises, inserts from the minimised neighbours, then runs 20 N on all members. `I` needs a number here.
 - Inner frames of a chain with equal C0 keep the third constraint on C, as in the window.
 - At the end the whole object is saved, as with key V, to `<file>-overall-<command>.qs2` next to the input, e.g. `D2E22f-C0-series-overall-9000S_20N.qs2` (`-2`, `-3`, … if it exists; RData input stays `.RData`). The file is also written after each member, so an interrupted run keeps the members already finished.
-- The console prints a progress line about every 5 % of each group, and finally a table per member: E/Es and |Gp| at start and end, and the time.
+- The console prints a progress line after every step of short groups (up to 50 steps) and about every 1 % of longer ones, each with the current E/Es, |Gp| and max|c|; per stage a table with E/Es and |Gp| at start and end and the time.
+- At the end every member is recomputed from its final coefficients and printed as a table: E (aJ, 15 significant figures), E/Es, |G|, |Gp|, |Gp|eucl, the minimiser's |Gp| (with the C constraint where it applies), max|c|, spicule count, steps and TEMT.
+- The same final report is written to `<file>-overall-<command>.csv` next to the saved object: one row per member with C0, inserted flag, all energy terms (E, E/Es, Wb, W_H, W_ADE, Ws), Area, Volume, v, C, the gradient norms, max|c|, Nsp, steps and seconds of this run and the total elapsed minimisation time; missing values are `NA`.
 
 **Energies match R.** For MemChain objects the overlay energies and |Gp| are computed on the stored grid, as in R. On converged files the viewer reproduces R's stored Newton GpN:
 

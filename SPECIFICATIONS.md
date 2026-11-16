@@ -94,6 +94,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 8.3 | As the last step, "V" runs automatically and saves under a file name that contains the overall command. | `<file>-overall-<command>.qs2`, also written after each member |
 | 8.4 | Single-shape step sequences on the command line. | `--shape K --steps …` |
 | 8.5 | More `--steps` commands: `a` (as Ctrl+A), `A` (as Ctrl+Shift+A), `I`, and `x19` to select shape 19 for the following steps. | `--steps` tokens `a`, `A`, `I[k]`, `x<k>` |
+| 8.6 | During `--overall-process` the printed energies and gradient norms follow the steps; the final report is also written to a `.csv` file. | Progress after every step (≤ 50) or every 1 %; final recomputed table; `<file>-overall-<command>.csv` |
 
 ## 9. Inserting and removing frames
 
