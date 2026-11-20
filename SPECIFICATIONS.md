@@ -12,6 +12,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 1.4 | Read the files that are mainly in qs2 format, as well as rds, RData and qdata. | R serialization reader in `core/src/rser.rs` and `qdata.rs` |
 | 1.5 | Ubuntu / Linux version with an installer, and the 3D window ported to Linux. | `bin/linux/memrbcv-view`, `linux/install.sh`, `linux/uninstall.sh` |
 | 1.6 | MemRBC 0.7.0 data such as `samples/Disco-Echino-Mf9-String.qs2` (a string in `$StringTrans`) become a chain inside the viewer, with full functionality (minimisation, insert / append / delete / keep, tracks, saving). | Read as MemRBC.CUDA `Chain_from_MemRBC()` builds the chain; saved as a new MemChain qs2 |
+| 1.7 | A port for Apple macOS. | Same viewer on macOS (minifb/Cocoa window, Cmd = Ctrl, Option = Alt); `macos/build_app.sh` builds a universal `MemRBCV Viewer.app` with file associations; `macos/install.sh`, `uninstall.sh`; GitHub Actions workflow `macos.yml` |
 
 ## 2. Installation and repository
 
@@ -46,6 +47,10 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 4.2 | Show the shapes of coefficient snapshots stored in the list `$LA`. | Shift+← / Shift+→ |
 | 4.3 | Toggle between the minimisation plot and the chain energy plot with the space key. | Space (the chain animation moved to Shift+Space) |
 | 4.4 | The boundary between the left 3D view and the right main 2D plot is movable with Ctrl+← / Ctrl+→. | Plot width 12 % … 80 % of the window, steps of 4 % |
+| 4.5 | A toggle for the x coordinate of the energy profile: x = C0 (original) → x = s → x = C → back to C0. | Shift+X (plain x keeps the cross-section); for chain and string plots |
+| 4.6 | A toggle in the energy plot to show the energy without the C0 terms of the Helfrich energy (the ~C0² term and the C0-linear term, assumed cancelled by physico-chemical modification), to show actual barriers; the same values in the screen tables and CSV files as E_wo_C0. | Ctrl+N (Shift+N is the exact Newton step); E_wo_C0 = E + K_b C0 C − ½ K_b C0² A |
+| 4.7 | Animated GIF of a complete forward + backward sweep over the chain / string: 3D graphics only with Ctrl+M, 3D + energy graph with Ctrl+Shift+M (active image marked); current settings (info panel, scatter plot) kept; a dry run before writing with Ctrl+L / Ctrl+Shift+L. | Ctrl+M, Ctrl+Shift+M → `<file>-sweep[-plot].gif`; Ctrl+L, Ctrl+Shift+L dry run (Esc stops) |
+| 4.8 | During the GIF sweep / dry run the (H, α, β) scatter plot shows only the single current image's data, so the sweep is animated. | Fixed axes and colour range of all members; colour by member number when C0 is constant |
 
 ## 5. Spicules
 
@@ -76,6 +81,10 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.9 | The monitor is updated after every step, also while e.g. "100S" is processed. | Per-step update of the trace |
 | 6.10 | Undo of a minimisation step. | Ctrl+Z |
 | 6.11 | Stopping criterion for minimiser steps: stop when \|Gp\| is below 5e-10, value settable from the command line; single interactive steps are still accepted. | `--gp-tol X` (default 5e-10); applies to repeat counts, `--steps`, `--overall-process` |
+| 6.12 | String method for minimum energy paths at constant C0, without C as reaction coordinate: Ctrl+K sets up a new string (\$StringTrans) from the end points only, with 34 inserted members, revokes the C constraint, erases a previous \$StringTrans, runs the string (string:200 = 200 S per shape) and shows the energy profile. | Ctrl+K (count = iterations, default 200), Ctrl+Shift+K continue; `--string N`, `--string-continue N`; arc-length parametrisation, perpendicular PRSD_BB steps, climbing image; profile E over s |
+| 6.13 | Barrier reported in units of kT in the energy plot. | String plot: barrier in aJ and kT, right axis in kT; `--temperature T` (default 298.15 K); console and `.csv` (`dE_kT`) |
+| 6.14 | A reasonable convergence criterion for the string algorithm. | Stop when, 5 iterations in a row, the barrier changes < 10⁻³ kT, the profile E(s) < 0.1 kT RMS and the climbing image has \|Gp\| < 10⁻⁴; `--string-tol` |
+| 6.15 | A saved string shows its energy profile again when reopened. | `$StringTrans` read on opening; string plot with the members' current energies; C constraint off |
 
 ## 7. Saving
 

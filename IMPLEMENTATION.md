@@ -191,6 +191,7 @@ This is a port of MemRBC.CUDA's chain minimisers to the CPU. Each member is mini
   - The COM objects of the preview DLL are written by hand: class factory, preview handler, thumbnail provider and stream access.
   - The executable embeds the icon resource.
 - **Linux:** X11 through `minifb`, loaded at run time. The installer registers the `.qs2` MIME type, a thumbnailer and a desktop entry.
+- **macOS:** the same window layer as Linux (`linview.rs` with `minifb`, which uses Cocoa there); the Command key acts as Ctrl, Option as Alt, clipboard via `pbcopy`, dialogs via `osascript`. `macos/build_app.sh` builds a universal binary and an AppleScript applet `MemRBCV Viewer.app` that passes opened files to it. There is no Quick Look preview. A macOS binary needs Apple's SDK (for the Objective-C part of `minifb`), so it is built on a Mac or by the GitHub Actions workflow `macos.yml`, not cross-compiled.
 - **Cross-compiling:** both Windows binaries are built on Linux with `--target x86_64-pc-windows-gnu`, the mingw linker and `-Zbuild-std=std,panic_unwind`. Building natively on Windows with `cargo build --release` also works.
 - **Optimisation:** the release profile uses `opt-level = 3`, thin LTO, 4 codegen units and stripped symbols. It targets generic x86-64, without CPU-specific instructions. `RUSTFLAGS="-C target-cpu=native"` can be added for a local build.
 

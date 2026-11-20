@@ -421,8 +421,24 @@ pub fn set_nthreads(n: usize) {
     NTHREADS.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    /// evaluations on this thread run serially (set by callers that parallelise over shapes themselves)
+    static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// run `f` with serial evaluations on the current thread
+pub fn serial<R>(f: impl FnOnce() -> R) -> R {
+    SERIAL.with(|s| s.set(true));
+    let r = f();
+    SERIAL.with(|s| s.set(false));
+    r
+}
+
 /// worker threads used per evaluation
 pub fn nthreads() -> usize {
+    if SERIAL.with(|s| s.get()) {
+        return 1;
+    }
     match NTHREADS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16),
         n => n,

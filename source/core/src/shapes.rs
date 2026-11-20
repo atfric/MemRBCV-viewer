@@ -162,6 +162,8 @@ pub struct ShapeSet {
     pub min_hist: Vec<Vec<HistRow>>,
     /// MemRBC 0.7.0 object read as a chain (as MemRBC.CUDA Chain_from_MemRBC): saved as a new MemChain
     pub conv: Option<Conv>,
+    /// $StringTrans of the file (one entry per main member), to show the string profile again
+    pub string_trans: Option<StringTrans>,
 }
 
 /// what is needed to write a MemRBC 0.7.0 object as a MemChain (grid of $grd)
@@ -174,6 +176,51 @@ pub struct Conv {
     pub faces: Vec<[u32; 3]>,
     /// the coefficients come from $StringTrans$phi (a 0.7.0 string) rather than $A
     pub string: bool,
+}
+
+/// $StringTrans as written by the viewer (or MemRBC.CUDA StringTrans): per member arc length x, energy E (aJ),
+/// perpendicular gradient, C; with the run's details when present
+#[derive(Clone, Debug, Default)]
+pub struct StringTrans {
+    pub x: Vec<f64>,
+    pub e: Vec<f64>,
+    pub gperp: Vec<f64>,
+    pub c: Vec<f64>,
+    /// C0 per image (may differ from $C0 in files saved before 2026-11-20)
+    pub c0: Vec<f64>,
+    pub length: f64,
+    pub iterations: usize,
+    pub climb: Option<usize>,
+    pub converged: bool,
+    pub method: String,
+}
+
+fn string_trans(obj: &RObj, n: usize) -> Option<StringTrans> {
+    let st = obj.get_exact("StringTrans")?;
+    if st.is_null() {
+        return None;
+    }
+    let v = |nm: &str| st.get_exact(nm).and_then(|x| x.num());
+    let x = v("x")?;
+    if x.len() != n || n < 2 {
+        return None;
+    }
+    let e = v("E").filter(|e| e.len() == n).unwrap_or_default();
+    let gperp = v("GN_perp").filter(|g| g.len() == n).unwrap_or_else(|| vec![f64::NAN; n]);
+    let c = v("C").filter(|c| c.len() == n).unwrap_or_else(|| vec![f64::NAN; n]);
+    let one = |nm: &str| v(nm).and_then(|a| a.first().copied());
+    Some(StringTrans {
+        x,
+        e,
+        gperp,
+        c,
+        c0: v("C0").filter(|c| c.len() == n).unwrap_or_default(),
+        length: one("PLength").unwrap_or(f64::NAN),
+        iterations: one("iterations").filter(|i| i.is_finite()).map(|i| i as usize).unwrap_or(0),
+        climb: one("climbing_image").filter(|c| c.is_finite() && *c >= 1.0).map(|c| c as usize - 1),
+        converged: one("converged").map_or(false, |c| c != 0.0),
+        method: st.get_exact("method").map(|m| m.strings().join(" ")).unwrap_or_else(|| "MemRBC.CUDA StringTrans".into()),
+    })
 }
 
 /// MemRBC 0.7.0: minimisation data as Chain_from_MemRBC(weights = "stored") builds them: the stored grid $grd
@@ -703,8 +750,9 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         _ => vec![None; n],
     };
     let min_hist = min_hist(obj, n);
+    let string_trans = string_trans(obj, n);
     let l0 = lp.l0;
-    Ok(ShapeSet { min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

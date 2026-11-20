@@ -282,3 +282,115 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - At the end all members are recomputed from their final coefficients: a table with E (aJ), E/Es, |G|, |Gp|, |Gp|eucl, the minimiser's |Gp|, max|c|, Nsp, steps and TEMT.
 - The final report is written to `<file>-overall-<command>.csv`.
 - Fixed: "-0.0 s" for members without steps.
+
+---
+
+## Phase 5 – macOS (17 November 2026)
+
+### 44. macOS port
+- The Linux window layer (minifb) now also builds for macOS, where minifb uses Cocoa:
+  - the Command key acts as Ctrl and Option as Alt;
+  - clipboard via `pbcopy`;
+  - file dialog and error messages via `osascript`.
+- `macos/build_app.sh` (run on a Mac):
+  - builds a universal binary (arm64 + x86_64);
+  - wraps it in `MemRBCV Viewer.app`, an AppleScript applet that passes the files opened in Finder to the viewer;
+  - document types `.qs2` and `.qdata` (owner) and `.rds`, `.RData`, `.rda` (alternate);
+  - the icon, converted to `.icns`, and an ad-hoc signature.
+- `macos/install.sh` / `uninstall.sh` install the app into `/Applications` and the command `memrbcv-view` into `/usr/local/bin`.
+- GitHub Actions workflow `.github/workflows/macos.yml` builds and zips the app on GitHub's macOS machines.
+- Checked in the Linux build environment by a type check for `aarch64-apple-darwin`: the minifb Objective-C part needs Apple's SDK, so a macOS binary can only be built on a Mac or by the workflow.
+
+---
+
+## Phase 6 – Minimum energy paths (17–18 November 2026)
+
+### 45. String method (Ctrl+K)
+- New module `string.rs`: simplified string method in the Sobolev metric.
+  - Each iteration: rigid-rotation alignment of the images (Horn quaternions); upwind tangents; per inner image one S block of perpendicular PRSD_BB steps, in parallel, with the move limited to half the image spacing; smoothing; equal-arc-length reparametrisation; Area / Volume restoration.
+  - A climbing image converges to the saddle.
+- **Ctrl+K:**
+  - builds a new string from the first and the last member with 34 interpolated images;
+  - switches the C constraint off;
+  - runs 200 iterations (or a typed count) in the background, Esc stops.
+- **Ctrl+Shift+K** continues.
+- The plot panel shows E over the normalised arc length.
+- Saving replaces the file's `$StringTrans` with the new result, or with NULL when the string has not run.
+- Command line: `--string N`, `--string-continue N`, `--string-images M`, `--string-climb on|off|auto`; results as `.qs2` and a `.csv` profile.
+- `L12-stomatoflip.qs2`:
+  - Analysis: the two end stomatocytes are related by a turn of the material parametrisation by π (the cup on the opposite material pole), and R's earlier string had collapsed onto the ends.
+  - Result: the new string resolves the flip through a biconcave discocyte, barrier 0.443 aJ at s = 0.513. C is not monotonic along it.
+
+### 46. Barrier in kT
+- The string energy plot gives the barrier in aJ and in units of kT, with a second axis in kT (energy above the lower end).
+- T = 298.15 K by default (kT = 0.004116 aJ); `--temperature T` sets it.
+- The console output and the `.csv` profile (column `dE_kT`) report the same.
+
+### 47. String convergence criterion
+- The string stops when it has converged, for 5 iterations in a row:
+  - the barrier changes by less than 10⁻³ kT;
+  - the energy profile E(s) changes by less than 0.1 kT RMS (compared at equal arc length, so sliding along the path does not count);
+  - the climbing image has |Gp| < 10⁻⁴.
+- `--string-tol B,P,G[,W]` sets the tolerances.
+- The climbing image now starts automatically once the path is stationary.
+- The climbing image moves along the path to the vertex of the parabola through it and its neighbours, instead of an uphill gradient step. On the example its |Gp| falls to about 10⁻⁶ in 7 iterations instead of hardly changing.
+- Smoothing only in the first 20 iterations of a new string.
+- The converged stomatocyte flip has a barrier of 0.443054 aJ = 107.63 kT (298.15 K).
+
+### 48. Number of string images
+- `--string-images M` now also sets the number of images that Ctrl+K inserts in a window opened with it (default 34).
+
+### 49. Strings after reopening
+- `$StringTrans` (one entry per member) is read when a file is opened, and the string plot is shown again: energy over the arc length with the members' current energies, barrier in aJ and kT, climbing image, convergence state. Before, the generic chain plot over the member number was shown.
+- The C constraint stays off for a reopened string.
+- Checked: the energies of the saved members agree with the profile written at the end of the run, and the converged stomatocyte flip (107.6 kT) differs clearly from the straight-line start (1452 kT).
+
+### 50. x axis of the plot panel
+- **Shift+X** cycles the x axis of the chain energy plot and of the string plot:
+  - C0, or the member number when C0 is constant;
+  - the normalised arc length s, taken from the string or, for any chain, computed from the W distances between rotation-aligned members;
+  - the integrated curvature C;
+  - back to C0.
+- Plain X keeps toggling the cross-section.
+
+### 51. C0 of string images (fix)
+- **Problem:** in strings between ends with different C0, the images move along the path with C0 interpolated. That C0 was kept only in the string run (CSV, `$StringTrans$C0`), not in the members. Saved files therefore had the initial C0 interpolation in `$C0`. The viewer recomputed the members' energies with it: after opening, the profile first showed the stored energies and then changed to wrong values.
+- **Fix:**
+  - the members now carry their C0 from the string;
+  - `$C0` is written with it, rewritten in place when the number of members is unchanged;
+  - files saved earlier are repaired on opening: C0 is taken from `$StringTrans$C0` when it differs from `$C0`.
+- **Checked:** after a C0 = 0 → 20 string (Disco-Echino, 8 images), the energies computed from the saved file agree with the run's CSV, also for a file written by the previous build.
+
+### 52. Energy without the C0² term
+- **Ctrl+N** shows the energies in the plot panel without the pure C0 term ½ K_b C0² A of the Helfrich energy: E/Es and Wb in the chain plot, E in the string plot, with barrier and kT axis. Shift+N stays the exact Newton step.
+- New column **E_wo_sqrC0** = E − ½ K_b C0² A (aJ) in the console table, the `--overall-process` report and CSV, and the string profile and CSV.
+
+### 53. Animated GIF of a sweep
+- **Ctrl+M / Ctrl+Shift+M** write an animated GIF of the sweep over the chain or string: members 1 … N … 2, looping, 120 ms per frame. Ctrl+M gives the 3D view only, Ctrl+Shift+M the 3D view with the plot panel and the active image marked.
+- The frames are rendered as the window shows them, keeping info panel, scatter plot, colouring, rotation and size.
+- Encoding with the `gif` crate, colour quantisation of the frames in parallel, in the background.
+- Output: `<file>-sweep.gif` / `<file>-sweep-plot.gif`.
+- **Ctrl+L / Ctrl+Shift+L:** dry run of the same sweep in the window at the GIF's speed; Esc stops.
+
+### 54. Scatter plot in the GIF sweep
+
+- `Ui.sweeping` is set while GIF frames are rendered (Ctrl+M / Ctrl+Shift+M) and during the dry run (Ctrl+L / Ctrl+Shift+L).
+- `scatter_data` stores the member index of every point (`scatter_member`); `render_scatter` skips points of other members while sweeping, and spicule tips are limited to the current member.
+- Sweep points are drawn as 3×3 dots at 60 % brightness, so pale mid-palette colours stay visible.
+- Axes and colour range are those of all members, so frames are comparable; caption "(H, α, β) of shape k (C0 = …)".
+- If C0 is constant over the chain (e.g. a converged string at fixed C0), the colour scale is the member number (label "member").
+- Tested on a constant-C0 string (36 images, 70 frames) and a C0-varying chain (25 members, 48 frames).
+
+
+### 55. Literature references in NUMERICAL_METHODS.md (section "AI Suggested References", DOIs checked against Crossref)
+
+- New section 8 with 38 references, one representative or original per topic: energy model (Helfrich, ADE, SEN), spherical-harmonic surfaces, Sobolev gradients, gradient projection, constraint iteration, BB / adaptive BB / non-monotone line search / Armijo, SQP with composite trust-region steps, projected CG, Steihaug, inexact Newton, finite-difference and AD Hessian products, string method / NEB / upwind tangents / climbing image, Horn rotation, parabolic interpolation, Kramers.
+- Bracketed citations [n] in sections 1–6.
+
+### 56. Ctrl+N also without the C0-linear term
+
+- Helfrich: W_H = K_b/2 (∫(2H)² dA − 2 C0 C + C0² A). Ctrl+N and the table column now remove both C0 terms, −K_b C0 C + ½ K_b C0² A, so what remains (½ K_b ∫(2H)² dA + W_ADE + Ws) does not depend on C0.
+- `Doc::c0_terms(j, A, C)` and `Doc::e_wo_c0(j, E, A, C)` replace `e_wo_sqr_c0`; the plot uses the member's A and C (string plot: C of the string result).
+- Column renamed **E_wo_sqrC0 → E_wo_C0** (console table, `--overall-process` report and CSV, string profile and CSV); plot titles say "without C0 terms".
+- Check on a 25-member chain with C0 = 0 … 12: E rises from 20.6 to 1825 aJ, E_wo_C0 only from 20.6 to 40.9 aJ, and equals E + K_b C0 C − ½ K_b C0² A from the table's A and C.
+

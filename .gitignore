@@ -10,3 +10,6 @@ target/
 Thumbs.db
 desktop.ini
 bin/*.new.exe
+
+# macOS build output (macos/build_app.sh)
+macos/build/

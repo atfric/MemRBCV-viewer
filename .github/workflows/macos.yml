@@ -1,0 +1,34 @@
+# Builds "MemRBCV Viewer.app" (universal: Apple Silicon + Intel) on GitHub's macOS machines.
+# Start it in GitHub: Actions > macOS build > Run workflow; the zipped app is under the run's "Artifacts".
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build the app
+        run: bash macos/build_app.sh
+      - name: Check the binary
+        run: |
+          lipo -archs macos/build/memrbcv-view
+          macos/build/memrbcv-view --help | head -5
+          macos/build/memrbcv-view --no-window samples/chain.qs2 | head -20
+      - name: Zip
+        run: |
+          cd macos/build
+          ditto -c -k --keepParent "MemRBCV Viewer.app" MemRBCV-Viewer-macOS.zip
+          cp ../install.sh ../uninstall.sh .
+          zip -j MemRBCV-Viewer-macOS.zip install.sh uninstall.sh memrbcv-view
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MemRBCV-Viewer-macOS
+          path: macos/build/MemRBCV-Viewer-macOS.zip

@@ -78,18 +78,18 @@ impl MinModel {
     pub fn is_stored(&self) -> bool {
         self.info.starts_with("stored")
     }
-    fn s(&self, i: usize) -> f64 {
+    pub(crate) fn s(&self, i: usize) -> f64 {
         self.wf[i % self.ai]
     }
-    fn eval(&self, a: &[f64], c0: f64) -> Ev {
+    pub(crate) fn eval(&self, a: &[f64], c0: f64) -> Ev {
         let ev = self.model.evaluate(a, c0, true);
         Ev { e: ev.energy.e, q: [ev.energy.area, ev.energy.volume, ev.energy.curv], ge: ev.grad_e, gq: [ev.grad_a, ev.grad_v, ev.grad_c] }
     }
-    fn energy(&self, a: &[f64], c0: f64) -> f64 {
+    pub(crate) fn energy(&self, a: &[f64], c0: f64) -> f64 {
         self.model.evaluate(a, c0, false).energy.e
     }
     /// S g - S J^T lam with lam = (J S J^T)^+ J S g; returns (projected vector, lam)
-    fn project(&self, g: &[f64], j: &[&[f64]]) -> (Vec<f64>, Vec<f64>) {
+    pub(crate) fn project(&self, g: &[f64], j: &[&[f64]]) -> (Vec<f64>, Vec<f64>) {
         let m = j.len();
         let mut gram = vec![vec![0.0; m]; m];
         let mut rhs = vec![0.0; m];
@@ -105,14 +105,14 @@ impl MinModel {
         (d, lam)
     }
     /// |X|_W with W = 1 / wf
-    fn nw(&self, x: &[f64]) -> f64 {
+    pub(crate) fn nw(&self, x: &[f64]) -> f64 {
         x.iter().enumerate().map(|(i, v)| v * v / self.s(i)).sum::<f64>().sqrt()
     }
-    fn wdot(&self, x: &[f64], y: &[f64]) -> f64 {
+    pub(crate) fn wdot(&self, x: &[f64], y: &[f64]) -> f64 {
         x.iter().zip(y).enumerate().map(|(i, (a, b))| a * b / self.s(i)).sum()
     }
     /// constraint Newton iteration (.ch_consiter) onto the targets t = (Area, Volume[, C])
-    fn consiter(&self, mut a: Vec<f64>, c0: f64, t: &[f64], ncons: usize, tol_r: f64) -> Vec<f64> {
+    pub(crate) fn consiter(&self, mut a: Vec<f64>, c0: f64, t: &[f64], ncons: usize, tol_r: f64) -> Vec<f64> {
         let m = t.len();
         for _ in 0..ncons {
             let ev = self.eval(&a, c0);
@@ -137,18 +137,18 @@ impl MinModel {
     }
 }
 
-struct Ev {
-    e: f64,
+pub(crate) struct Ev {
+    pub(crate) e: f64,
     /// Area, Volume, C
-    q: [f64; 3],
-    ge: Vec<f64>,
+    pub(crate) q: [f64; 3],
+    pub(crate) ge: Vec<f64>,
     /// gradients of Area, Volume, C
-    gq: [Vec<f64>; 3],
+    pub(crate) gq: [Vec<f64>; 3],
 }
 
 impl Ev {
     /// gradients of the first m constrained quantities
-    fn js(&self, m: usize) -> Vec<&[f64]> {
+    pub(crate) fn js(&self, m: usize) -> Vec<&[f64]> {
         self.gq[..m].iter().map(|v| &v[..]).collect()
     }
 }

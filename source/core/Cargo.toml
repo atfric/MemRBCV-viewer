@@ -11,9 +11,13 @@ lzma-rs = "0.3"
 bzip2-rs = "0.1"
 ruzstd = "0.8"
 fontdue = "0.9"
+gif = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 minifb = { version = "0.27", default-features = false, features = ["x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+minifb = { version = "0.27", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

@@ -65,6 +65,24 @@ Requirements and limits:
 - Optional helpers: `zenity` for the file dialog (key O) and `xclip` or `wl-clipboard` for copying the info (key C).
 - The same command-line options as on Windows work: `--no-window`, `--png`, `--steps`, and `--thumb SIZE OUT.png`.
 
+## macOS
+
+The same viewer runs on macOS 11 or newer, on Apple Silicon and Intel Macs, with the 3D window and all keys and command-line options. The Explorer-style preview and thumbnails are Windows / Linux only; on the Mac, `memrbcv-view --png` or `--thumb` give images.
+
+**Build and install on a Mac:**
+1. Install the Xcode command line tools (`xcode-select --install`) and Rust (https://rustup.rs).
+2. In the repository: `bash macos/build_app.sh`. This builds a universal binary (arm64 + x86_64) and `macos/build/MemRBCV Viewer.app`.
+3. `bash macos/install.sh` copies the app to `/Applications` (or `~/Applications`) and links the command `memrbcv-view` into `/usr/local/bin` (or `~/bin`). `bash macos/uninstall.sh` removes both.
+
+**Or let GitHub build it:** in the GitHub repository, Actions > "macOS build" > Run workflow. The run's artifact `MemRBCV-Viewer-macOS.zip` contains the app, the command-line program and the install scripts; unzip it and run `bash install.sh`.
+
+**Use:**
+- Double-click a `.qs2` file, drag files onto the app icon, or use "Open With". Several files opened together become one chain, as on the command line. To make the viewer the default for `.qs2`: Get Info > Open with > MemRBCV Viewer > Change All.
+- The app registers `.qs2` and `.qdata` as its own documents, and `.rds`, `.RData`, `.rda` as alternatives.
+- Console output of the app goes to `~/Library/Logs/MemRBCV-viewer.log`; started from Terminal (`memrbcv-view file.qs2`), it prints to the terminal as on Linux.
+- Keys: the Command key works as Ctrl (Cmd+Z undo, Cmd+S areas, Cmd+Q quit, …); Option is Alt (Option+Z pole axis, Option+Q tracks steps ↔ frames).
+- The app is signed ad hoc only (no Apple developer ID). If macOS refuses to open a downloaded copy, `install.sh` removes the quarantine flag; or right-click the app > Open once.
+
 ## Standalone viewer
 
 ```         
@@ -96,6 +114,11 @@ These work in the preview pane and in the window:
 | ↑ ↓ | elevation |
 | Space | switch between the minimisation \|Gp\| plot and the chain energy plot (a new minimisation step switches back to \|Gp\|) |
 | Shift+Space | play the chain as an animation |
+| Ctrl+M / Ctrl+Shift+M | animated GIF of a forward and backward sweep over the chain or string (members 1 … N … 2, looping, 120 ms per frame): 3D view only / 3D view with the plot panel (the active image marked). The frames are rendered as the window shows them now (size, rotation, colouring, info panel, scatter plot, …) and written in the background to `<file>-sweep.gif` / `<file>-sweep-plot.gif` |
+| Ctrl+L / Ctrl+Shift+L | dry run of the GIF: plays the same sweep in the window at the GIF's speed without writing anything; Esc stops |
+| (scatter plot during a sweep) | with the (H, α, β) scatter plot open (Ctrl+P), GIF and dry run show only the current member's points (larger, darker dots; axes and colour scale of all members stay fixed); if C0 is the same for all members, points are coloured by member number instead of C0 |
+| Ctrl+N | energies in the plot panel without the C0 terms of the Helfrich energy, −K_b C0·C + ½ K_b C0² A (E/Es and Wb in the chain plot, E in the string plot, barrier and kT axis included). What remains is ½ K_b ∫(2H)² dA + ADE + shear energy, independent of C0. Shift+N stays the exact Newton step |
+| Shift+X | x axis of the plot panel (chain energy plot and string plot): C0 (the member number when C0 is constant) → arc length s (from the string, else the W distance between the rotation-aligned members) → integrated curvature C → C0 |
 | Ctrl+← / Ctrl+→ | move the boundary between the 3D view and the plot panel (wider / narrower plot) |
 | Del | remove the current chain member (press Del twice; any other key cancels); V then saves the shorter chain |
 | left + middle button drag | cross-section: moves a plane parallel to the screen through the shape (drag up = deeper). The cut-open inside is grey, and the intersection contour is black. |
@@ -117,6 +140,8 @@ These work in the preview pane and in the window:
 | n | minimisation: one Newton iteration (trust-region SQP, finite-difference Hessian) |
 | N | minimisation: one Newton iteration with exact Hessian-vector products (forward-mode dual numbers; faster and exact) |
 | digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
+| Ctrl+K | new string (minimum energy path) from the first and the last member: 34 interpolated images (another number with the start option `--string-images M`), no C constraint, then 200 string iterations (a typed count sets the number, e.g. `50` Ctrl+K); the plot shows E over the arc length; Esc stops |
+| Ctrl+Shift+K | continue the string on the current members |
 | Shift+I | insert a chain member after the current one (C0 and coefficients: means of it and the next member) |
 | A / a | add a chain member after the last / before the first (C0 extrapolated, coefficients of the boundary member) |
 | Ctrl+Shift+A / Ctrl+A | add a copy of the last member after it with C0 + 0.05 / of the first member before it with C0 − 0.05 (works for a single shape, too) |
@@ -207,6 +232,17 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 
 **Extending a chain (A / a).** A (Shift+A) adds a member after the last one with C0 = 2·C0(last) − C0(last−1); a adds one before the first with C0 = 2·C0(1) − C0(2). The new member takes over the current coefficients and Area / Volume targets of the boundary member next to it and is selected for minimisation. It needs at least 2 members; saving works as for inserted members. In step sequences (`--steps`, `--overall-command`) the tokens `A` and `a` work like Ctrl+Shift+A and Ctrl+A (copy of the boundary member with C0 ± 0.05; `3A` = three times); in `--steps` the following steps minimise the new member.
 
+**String method: minimum energy paths (Ctrl+K, `--string N`).** For a transition between two shapes at constant C0, where C cannot serve as reaction coordinate:
+- Ctrl+K takes the first and the last member as fixed ends, puts 34 images on the straight line between them (after rotating the second end onto the first), switches the C constraint off and runs 200 iterations in the background (a typed count before Ctrl+K sets the number; Esc stops after the current iteration). Ctrl+Shift+K continues on the current members.
+- One iteration: rigid-rotation alignment of neighbouring images; per inner image one S block (10 Barzilai–Borwein steps on the projected Sobolev gradient with its component along the path removed, the move limited to half the image spacing; images in parallel); mild smoothing; redistribution to equal arc length in the Sobolev metric; Area and Volume restored. In the second half of a run the highest image climbs to the saddle (climbing image). Details in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md).
+- The run stops when it has converged: for 5 iterations in a row the barrier changes by less than 10⁻³ kT, the energy profile E(s) by less than 0.1 kT RMS, and the climbing image (the saddle) has |Gp| < 10⁻⁴. Without a converged path the climbing image starts only once the path is stationary (or half the iterations are used). `--string-tol B,P,G[,W]` sets the tolerances; the plot footer and the console show the changes per iteration, and the end message says whether the string converged.
+- The plot panel shows E (aJ) over the normalised arc length s, the climbing image in orange and the selected image; ← / → step through the images. The barrier (highest image above the higher end) is also given in units of kT, and the right axis shows the energy above the lower end in kT; T = 298.15 K (kT = 0.004116 aJ) unless set with `--temperature T` (kelvin). The console lines and the `.csv` profile (column `dE_kT`) report the same.
+- When the ends have different C0, C0 is interpolated along the path and moves with the images; it is saved per member in `$C0` (files saved before 2026-11-20 had the initial interpolation there; the viewer takes the correct values from `$StringTrans$C0` when opening them).
+- Reopening a saved string shows the string plot again: from `$StringTrans` (one entry per member, also from MemRBC.CUDA) the arc length s, with the members' current energies, the barrier in aJ and kT, the climbing image and whether it had converged. The C constraint stays off for such a file. Ctrl+Shift+K continues it.
+- V saves the string; the `$StringTrans` of the file is replaced by the new result (`x` = s, `E`, `E_Es`, `GN_perp`, `C`, `C0`, `PLength`, `iterations`, `climbing_image`, convergence history, `method`), or removed (NULL) when the string has not run.
+- Command line: `--string N` (new string, N iterations, `--string-images M` for another number of images — this also sets the number for Ctrl+K in a window opened with it, e.g. `memrbcv-view --string-images 50 file.qs2`, `--string-climb on|off|auto`) and `--string-continue N`; they write `<file>-string-N.qs2` and the profile as `.csv`.
+- Example `samples/L12-stomatoflip.qs2` (two stomatocytes at C0 = −2 whose cups face opposite poles of the material): the path relaxes within about 40 iterations to a flip through a biconcave discocyte; barrier 0.4431 aJ = 107.6 kT at 298 K at s = 0.513 (converged), while C rises from 80.88 to 81.78 and falls back (not monotonic).
+
 **All members in one run (`--overall-process`).** `memrbcv-view.exe --overall-process --overall-command "9000S,20N" file.qs2` minimises every chain member, one after the other, without a window:
 - The command uses the window's key counts: `9000S` means 9000 × S (PRSD_BB, 10 BB steps each), then `20N` means 20 Newton iterations with exact Hessian. `s`, `S`, `n`, `N` and counts can be combined freely, separated by commas. The default is `1000S`; `--overall-command` alone also starts the run.
 - `I<k>` in the command inserts a member between members k and k + 1 (numbered as the chain is at that point). The step groups before an `I` run on all members first, so the new member is the mean of their results; the groups after it run on all members of the longer chain. Examples: `I10,9000S,20N` inserts first and then minimises everything; `9000S,I10,20N` minimises, inserts from the minimised neighbours, then runs 20 N on all members. `I` needs a number here.
@@ -286,7 +322,7 @@ The port is checked against the reference values in `Spicules.R` (D2E22p series)
 | `saveRDS` | gzip, bzip2, xz, zstd or uncompressed; XDR or binary; versions 2 and 3, including ALTREP compact sequences and wrappers |
 | `save` (`.RData`, `.rda`) | the first MemRBC object in the file is shown, and the console lists the others |
 
-Environments, closures and byte code inside the objects are skipped. Legacy `qs` (`qs::qsave`) files are not supported.
+Environments, closures and byte code inside the objects are skipped. The console table, the `--overall-process` report and the string profile (screen and `.csv`) contain the column `E_wo_C0` = E + K_b C0·C − ½ K_b C0² A (aJ), the energy without the C0 terms of the Helfrich energy (C = ∫2H dA). Legacy `qs` (`qs::qsave`) files are not supported.
 
 If an `.rds` file holds no shape, the preview shows the structure of the object (like `str()`).
 

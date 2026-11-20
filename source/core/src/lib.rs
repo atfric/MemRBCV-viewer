@@ -11,9 +11,10 @@ pub mod minimize;
 pub mod hvp;
 pub mod rwrite;
 pub mod regions;
+pub mod string;
 #[cfg(windows)]
 pub mod winview;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod linview;
 pub mod ui;
 
@@ -111,6 +112,12 @@ pub struct Doc {
     n_file: usize,
     /// part of the names of saved files describing a selection of members (e.g. "keep-C0_10_11")
     pub save_tag: Option<String>,
+    /// third constraint on C for the inner members of chains with equal C0 (switched off for strings)
+    pub c_constraint: bool,
+    /// string (minimum energy path) of the members, set up with Ctrl+K / --string; saved as $StringTrans
+    pub string_run: std::sync::Mutex<Option<string::StringRun>>,
+    /// the $StringTrans of the file is outdated (a new string was set up): replaced on saving (NULL without result)
+    pub replace_stringtrans: bool,
     /// where the object's top-level list sits in the payload (to add / replace $spicule_tracks)
     top: Option<TopSpan>,
     /// interactive minimisation per shape (state, undo, trace)
@@ -128,6 +135,8 @@ struct TopSpan {
     elem_names: Vec<String>,
     /// symbol `dim`: (reference index, stream offset after its definition)
     dim_sym: Option<(usize, usize)>,
+    /// symbol `names`: (reference index, stream offset after its definition)
+    names_sym: Option<(usize, usize)>,
 }
 
 /// byte offsets (data start) in the payload of the per-member vectors of a MemChain
@@ -153,6 +162,8 @@ struct Entry {
     spic: OnceLock<Arc<spicules::Spicules>>,
     reg: OnceLock<Arc<regions::Regions>>,
     reg_tips: OnceLock<Arc<regions::Regions>>,
+    /// C0 changed in the viewer (a string moves its images along the path, with C0 interpolated); None: as in the file
+    c0: Option<f64>,
 }
 
 /// `<stem>-viewer.<ext>` next to `p` (`-viewer2`, `-viewer3`, ... if it exists)
@@ -245,7 +256,7 @@ impl Doc {
             let nm = obj.attr("names")?;
             let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
             let nms = obj.names();
-            Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied() })
+            Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
         });
         if let Some(src) = source.as_mut() {
             src.reals = std::collections::HashMap::new();
@@ -260,6 +271,16 @@ impl Doc {
             }),
             Err(_) => None,
         };
+        let no_string = set.as_ref().map_or(true, |s| s.string_trans.is_none());
+        // a string saved before 2026-11-20 kept the initial C0 interpolation in $C0, while its images had moved
+        // along the path with C0: take C0 from $StringTrans when it differs
+        let c0_fix: Vec<Option<f64>> = match &set {
+            Ok(s) => match s.string_trans.as_ref().map(|st| &st.c0) {
+                Some(c) if c.len() == s.n && c.iter().zip(&s.c0).any(|(a, b)| (a - b).abs() > 1e-12 * a.abs().max(1.0)) => c.iter().map(|&x| Some(x)).collect(),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
         Ok(Doc {
             name: name.to_string(),
             format: loaded.format,
@@ -270,7 +291,7 @@ impl Doc {
             set,
             model,
             disp,
-            entries: (0..nsh).map(|_| std::sync::RwLock::new(Arc::new(Entry::default()))).collect(),
+            entries: (0..nsh).map(|j| std::sync::RwLock::new(Arc::new(Entry { c0: c0_fix.get(j).copied().flatten(), ..Default::default() }))).collect(),
             sp_model,
             sp_disp_nb: OnceLock::new(),
             min_model: OnceLock::new(),
@@ -280,6 +301,10 @@ impl Doc {
             n_file: main_src.len(),
             main_src,
             save_tag: None,
+            // a string ($StringTrans with one entry per member) keeps the C constraint off
+            c_constraint: no_string,
+            string_run: std::sync::Mutex::new(None),
+            replace_stringtrans: false,
             top,
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             sp_settings: spicules::SpiculeSettings::default(),
@@ -348,13 +373,29 @@ impl Doc {
     }
 
     pub fn c0(&self, j: usize) -> f64 {
+        if let Some(c) = self.entry(j).and_then(|e| e.c0) {
+            return c;
+        }
         self.set.as_ref().ok().and_then(|s| s.c0.get(j).copied()).unwrap_or(0.0)
+    }
+
+    /// C0 of member j differs from the file
+    fn c0_changed(&self, j: usize) -> bool {
+        self.entry(j).and_then(|e| e.c0).map_or(false, |c| Some(c) != self.set.as_ref().ok().and_then(|s| s.c0.get(j).copied()))
+    }
+
+    /// replace coefficients and C0 of shape j (drops the cached results of that shape)
+    pub fn set_member(&self, j: usize, c: Vec<f64>, c0: f64) {
+        if let Some(e) = self.entries.get(j) {
+            *e.write().unwrap() = Arc::new(Entry { coef: Some(Arc::new(c)), c0: Some(c0), ..Default::default() });
+        }
     }
 
     /// replace the coefficients of shape j (drops the cached results of that shape)
     pub fn set_coef(&self, j: usize, c: Option<Vec<f64>>) {
         if let Some(e) = self.entries.get(j) {
-            *e.write().unwrap() = Arc::new(Entry { coef: c.map(Arc::new), ..Default::default() });
+            let c0 = e.read().unwrap().c0;
+            *e.write().unwrap() = Arc::new(Entry { coef: c.map(Arc::new), c0, ..Default::default() });
         }
     }
 
@@ -535,6 +576,20 @@ impl Doc {
             }
             count += 1;
         }
+        // C0 changed in the viewer (strings): overwrite the $C0 values in place (same length)
+        if !restructured && (0..s.n).any(|j| self.c0_changed(j)) {
+            if let Some(off) = self.chain_off.as_ref().and_then(|c| c.c0) {
+                let len = {
+                    let b: [u8; 4] = payload.get(off - 4..off).ok_or("bad C0 offset")?.try_into().unwrap();
+                    if src.xdr { i32::from_be_bytes(b) } else { i32::from_le_bytes(b) }
+                };
+                if len as usize == s.n {
+                    for j in 0..s.n {
+                        rser::Source::put_f64(&mut payload, off, j, self.c0(j), src.xdr);
+                    }
+                }
+            }
+        }
         // (start, end, replacement) in the original payload; applied last first so earlier offsets stay valid
         let mut splices: Vec<(usize, usize, Vec<u8>)> = Vec::new();
         if restructured {
@@ -662,7 +717,9 @@ impl Doc {
         let tot: Vec<f64> = (0..s.n).map(|j| self.total_seconds(j)).collect();
         let times: Vec<Vec<f64>> = if tot.iter().any(|&t| t > 0.0) { tot.iter().map(|&t| vec![t]).collect() } else { vec![Vec::new(); s.n] };
         // ncol 0: a plain numeric vector with one value per member
-        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 8usize), (shapes::TIME_NAME, times, 0usize)];
+        // usize::MAX: the string result ($StringTrans)
+        let st_data: Vec<Vec<f64>> = if self.string_result().is_some() || self.replace_stringtrans { vec![vec![1.0]] } else { Vec::new() };
+        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 8usize), (shapes::TIME_NAME, times, 0usize), ("StringTrans", st_data, usize::MAX)];
         let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let rd_i = |p: &[u8], off: usize| -> Result<i32, String> {
@@ -683,7 +740,13 @@ impl Doc {
             };
             let dim = top.dim_sym.filter(|d| d.1 <= at).map(|d| d.0);
             let mut b = Vec::new();
-            if ncol == 0 {
+            if ncol == usize::MAX {
+                let names = top.names_sym.filter(|d| d.1 <= at).map(|d| d.0);
+                match (self.string_result(), names) {
+                    (Some(r), Some(ni)) => b = string_bytes(&r, xdr, ni),
+                    _ => wi(&mut b, 254), // erased (NULL)
+                }
+            } else if ncol == 0 {
                 wi(&mut b, 14);
                 wi(&mut b, s.n as i32);
                 for d in &data {
@@ -752,6 +815,152 @@ impl Doc {
             splices.push((top.names.1, top.names.1, c));
         }
         Ok(())
+    }
+
+    /// the string stored in the file ($StringTrans, one entry per member), as a result to show; the energies are
+    /// those of the members as they are now (computed on the stored grid when the views are ready, else from the
+    /// file)
+    pub fn stored_string(&self) -> Option<string::StringResult> {
+        let s = self.set.as_ref().ok()?;
+        let st = s.string_trans.as_ref()?;
+        let n = s.n;
+        if st.x.len() != n || self.restructured() {
+            return None;
+        }
+        let es = s.par.es;
+        let e: Vec<f64> = (0..n).map(|j| self.cached_view(j).map(|v| v.energy.e).unwrap_or_else(|| st.e.get(j).copied().unwrap_or(f64::NAN))).collect();
+        if e.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        Some(string::StringResult {
+            s: st.x.clone(),
+            e_es: e.iter().map(|x| x / es).collect(),
+            e,
+            c: st.c.clone(),
+            c0: (0..n).map(|j| self.c0(j)).collect(),
+            gperp: st.gperp.clone(),
+            length: st.length,
+            iterations: st.iterations,
+            climb: st.climb,
+            converged: st.converged,
+            de_max: f64::NAN,
+            dx_rel: f64::NAN,
+            g_climb: f64::NAN,
+            de_rms: f64::NAN,
+            d_barrier: f64::NAN,
+            ..Default::default()
+        })
+    }
+
+    /// normalised arc length of the main members along the chain in the Sobolev (W) metric, each member rotated
+    /// onto its predecessor first (as in the string method)
+    pub fn member_arclength(&self) -> Option<Vec<f64>> {
+        let mm = self.min_model()?;
+        let n = self.n_shapes();
+        if n < 2 {
+            return None;
+        }
+        let mut prev = self.coef(0)?;
+        let mut l = vec![0.0; n];
+        for j in 1..n {
+            let a = self.coef(j)?;
+            let r = string::best_rotation(mm, &prev, &a);
+            let ar = string::rotate(&a, &r, mm.ai);
+            let d: Vec<f64> = ar.iter().zip(&prev).map(|(x, y)| x - y).collect();
+            l[j] = l[j - 1] + mm.nw(&d);
+            prev = ar;
+        }
+        let t = l[n - 1].max(1e-300);
+        Some(l.iter().map(|x| x / t).collect())
+    }
+
+    /// result of the string set up with Ctrl+K / --string, if it has run
+    pub fn string_result(&self) -> Option<string::StringResult> {
+        self.string_run.lock().unwrap().as_ref().map(|r| r.result.clone()).filter(|r| r.iterations > 0)
+    }
+
+    /// a new chain for a string (minimum energy path): the first and the last member as fixed ends and `n_inner`
+    /// images interpolated linearly between them (after the last one has been rotated onto the first); no C
+    /// constraint; the $StringTrans of the file is replaced on saving
+    pub fn new_string(&self, n_inner: usize) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if s.chain_nodes.is_none() && s.conv.is_none() {
+            return Err("a string needs a MemChain or MemRBC 0.7.0 object".into());
+        }
+        if s.n < 2 {
+            return Err("a string needs two end shapes (at least 2 members)".into());
+        }
+        if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
+            return Err(format!("the chain cannot be written back with new members: {b}"));
+        }
+        let mm = self.min_model().ok_or("no minimisation model")?;
+        let n = s.n;
+        let (a0, a1) = (self.coef(0).ok_or("no coefficients")?, self.coef(n - 1).ok_or("no coefficients")?);
+        let t0 = s.targets[0].unwrap_or_else(|| { let e = mm.energy_only(&a0, self.c0(0)); [e.area, e.volume] });
+        let t1 = s.targets[n - 1].unwrap_or_else(|| { let e = mm.energy_only(&a1, self.c0(n - 1)); [e.area, e.volume] });
+        let run = string::StringRun::from_ends(mm, &a0, &a1, (self.c0(0), self.c0(n - 1)), (t0, t1), n_inner);
+        let mut d = self.keep(&[0, n - 1], "")?;
+        for j in 1..=n_inner {
+            let nd = d.with_member(j, run.images[j].clone(), run.c0[j], Some(run.targets[j]));
+            d = nd;
+        }
+        d.set_coef(n_inner + 1, Some(run.images[n_inner + 1].clone()));
+        d.c_constraint = false;
+        d.replace_stringtrans = true;
+        let mut run = run;
+        run.update_result(mm, vec![0.0; n_inner + 2]);
+        run.result.iterations = 0;
+        run.result.history.clear();
+        *d.string_run.lock().unwrap() = Some(run);
+        Ok(d)
+    }
+
+    /// run at most `iters` string iterations on the members, until the convergence criterion `tol` holds;
+    /// climbing image: `climb` Some(true) always, Some(false) never, None (auto): without until the path is
+    /// stationary (or half the iterations are used), then with it until the saddle has converged too; the
+    /// members' coefficients are updated after every iteration; `stop` ends early
+    pub fn run_string(&self, iters: usize, climb: Option<bool>, tol: &string::StringTol, progress: &dyn Fn(&str), after: &dyn Fn(&string::StringResult), stop: &dyn Fn() -> bool) -> Result<string::StringResult, String> {
+        let mm = self.min_model().ok_or("no minimisation model")?;
+        let mut g = self.string_run.lock().unwrap();
+        if g.is_none() {
+            // continue on the current members
+            let s = self.set.as_ref().map_err(|e| e.clone())?;
+            let n = s.n;
+            let images: Vec<Vec<f64>> = (0..n).map(|j| self.coef(j).unwrap_or_default()).collect();
+            let targets: Vec<[f64; 2]> = (0..n).map(|j| s.targets[j].unwrap_or_else(|| { let e = mm.energy_only(&images[j], self.c0(j)); [e.area, e.volume] })).collect();
+            *g = Some(string::StringRun::new(images, (0..n).map(|j| self.c0(j)).collect(), targets));
+        }
+        let run = g.as_mut().unwrap();
+        run.result.converged = false;
+        run.result.stable = 0;
+        let mut climbing = climb.unwrap_or(false);
+        for k in 0..iters {
+            if stop() {
+                break;
+            }
+            run.iterate(mm, climbing, progress);
+            if run.criterion(tol, climbing) {
+                run.result.stable += 1;
+            } else {
+                run.result.stable = 0;
+            }
+            let stable = run.result.stable >= tol.window;
+            if climb.is_none() && !climbing && (stable || (k + 1 >= iters / 2 && iters >= 4)) {
+                // auto: the path is stationary (or half the budget used): now the climbing image
+                climbing = true;
+                run.result.stable = 0;
+            } else if stable {
+                run.result.converged = true;
+            }
+            for (j, a) in run.images.iter().enumerate() {
+                self.set_member(j, a.clone(), run.c0[j]);
+            }
+            after(&run.result);
+            if run.result.converged {
+                break;
+            }
+        }
+        Ok(run.result.clone())
     }
 
     /// a MemRBC 0.7.0 object (read as a chain) as a MemChain object, as MemRBC.CUDA Chain_from_MemRBC() builds it
@@ -855,7 +1064,7 @@ impl Doc {
         );
         let mut items: Vec<(&str, W)> = vec![
             ("phi", W::real(phi).dim(3 * k, n)),
-            ("C0", W::real(s.c0[..n].to_vec())),
+            ("C0", W::real((0..n).map(|j| self.c0(j)).collect())),
             ("grid", grid),
             ("basis", basis),
             ("ref", reference),
@@ -867,7 +1076,7 @@ impl Doc {
             ("proc_time", W::real1(0.0)),
         ];
         if s.n_la > 0 {
-            let la: Vec<W> = (n..n + s.n_la).filter_map(|j| self.coef(j).map(|a| W::real(a).dim(k, 3).with("C0", W::real1(s.c0[j])))).collect();
+            let la: Vec<W> = (n..n + s.n_la).filter_map(|j| self.coef(j).map(|a| W::real(a).dim(k, 3).with("C0", W::real1(self.c0(j))))).collect();
             items.push(("LA", W::list(la)));
         }
         let (tracks, traces) = self.track_matrices(s);
@@ -878,6 +1087,29 @@ impl Doc {
         if traces.iter().any(|t| !t.is_empty()) {
             items.push((shapes::TRACE_NAME, mat(traces, 8)));
             items.push((shapes::TIME_NAME, W::real((0..n).map(|j| self.total_seconds(j)).collect())));
+        }
+        if let Some(r) = self.string_result() {
+            items.push((
+                "StringTrans",
+                W::named(vec![
+                    ("x", W::real(r.s.clone())),
+                    ("E", W::real(r.e.clone())),
+                    ("E_Es", W::real(r.e_es.clone())),
+                    ("GN_perp", W::real(r.gperp.clone())),
+                    ("C", W::real(r.c.clone())),
+                    ("C0", W::real(r.c0.clone())),
+                    ("PLength", W::real1(r.length)),
+                    ("iterations", W::real1(r.iterations as f64)),
+                    ("climbing_image", W::real1(r.climb.map_or(rwrite::na_real(), |c| (c + 1) as f64))),
+                    ("history_GN_perp_max", W::real(r.history.iter().map(|h| h[0]).collect())),
+                    ("history_E_max", W::real(r.history.iter().map(|h| h[1]).collect())),
+                    ("history_dE_max", W::real(r.history.iter().map(|h| h[2]).collect())),
+                    ("history_dX_rel", W::real(r.history.iter().map(|h| h[3]).collect())),
+                    ("history_G_climb", W::real(r.history.iter().map(|h| h[4]).collect())),
+                    ("converged", W::lgl1(Some(r.converged))),
+                    ("method", W::str1("MemRBCV viewer: simplified string method (Sobolev metric, arc-length parametrisation, perpendicular PRSD_BB steps, climbing image)")),
+                ]),
+            ));
         }
         Ok((W::named(items).class(&["MemChain"]), changed))
     }
@@ -901,7 +1133,7 @@ impl Doc {
         for j in 0..o.n {
             let cur = d.as_ref().unwrap_or(self);
             let pos = cur.n_shapes();
-            let mut nd = cur.with_member(pos, other.coef(j).ok_or("no coefficients")?, o.c0[j], o.targets[j].or(s.targets.first().copied().flatten()));
+            let mut nd = cur.with_member(pos, other.coef(j).ok_or("no coefficients")?, other.c0(j), o.targets[j].or(s.targets.first().copied().flatten()));
             if let Ok(ns) = nd.set.as_mut() {
                 ns.tips_hist[pos] = o.tips_hist.get(j).cloned().unwrap_or_default();
                 ns.min_hist[pos] = o.min_hist.get(j).cloned().unwrap_or_default();
@@ -961,7 +1193,7 @@ impl Doc {
             (Some(p), Some(q)) => Some([0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])]),
             _ => None,
         };
-        Ok(self.with_member(j + 1, mean, 0.5 * (s.c0[j] + s.c0[j + 1]), t))
+        Ok(self.with_member(j + 1, mean, 0.5 * (self.c0(j) + self.c0(j + 1)), t))
     }
 
     /// a new document with a member added after the last one (`at_end`) or before the first one: C0 extrapolated
@@ -987,8 +1219,8 @@ impl Doc {
         let n = s.n;
         let (b, pos) = if at_end { (n - 1, n) } else { (0, 0) };
         let c0 = match dc0 {
-            Some(d) => s.c0[b] + if at_end { d } else { -d },
-            None => 2.0 * s.c0[b] - s.c0[if at_end { n - 2 } else { 1 }],
+            Some(d) => self.c0(b) + if at_end { d } else { -d },
+            None => 2.0 * self.c0(b) - self.c0(if at_end { n - 2 } else { 1 }),
         };
         let a = self.coef(b).ok_or("no coefficients")?;
         Ok(self.with_member(pos, a, c0, s.targets[b]))
@@ -1066,7 +1298,7 @@ impl Doc {
         let mut ns = s.clone();
         let k3 = 3 * s.k;
         ns.phi = all.iter().flat_map(|&j| s.phi[j * k3..(j + 1) * k3].iter().copied()).collect();
-        ns.c0 = all.iter().map(|&j| s.c0[j]).collect();
+        ns.c0 = all.iter().map(|&j| self.c0(j)).collect();
         ns.targets = all.iter().map(|&j| s.targets[j]).collect();
         ns.src_nodes = all.iter().map(|&j| s.src_nodes[j]).collect();
         ns.tips_hist = keep.iter().map(|&j| s.tips_hist.get(j).cloned().unwrap_or_default()).collect();
@@ -1117,6 +1349,9 @@ impl Doc {
             main_src,
             n_file: self.n_file,
             save_tag: self.save_tag.clone(),
+            c_constraint: self.c_constraint,
+            string_run: std::sync::Mutex::new(None),
+            replace_stringtrans: self.replace_stringtrans,
             top: self.top.clone(),
             sessions: std::sync::Mutex::new(sessions),
         }
@@ -1188,7 +1423,8 @@ impl Doc {
         // $C0 (a scalar or another length is left alone)
         if let Some(off) = co.c0 {
             if rd_i(payload, off - 4)? == nf as i32 {
-                splices.push(vec_bytes(payload, nf, off, &s.c0[..n])?);
+                let c0s: Vec<f64> = (0..n).map(|j| self.c0(j)).collect();
+                splices.push(vec_bytes(payload, nf, off, &c0s)?);
             }
         }
         // $target [rows, N]: inserted members get the means stored in targets (Area, Volume), other rows from the
@@ -1264,12 +1500,15 @@ impl Doc {
     /// third constraint on the integrated curvature C for the inner frames 2 .. N-1 of a chain whose members all
     /// have the same C0 (a path between two shapes at fixed C0, e.g. a string); C is fixed at its current value
     pub fn fix_c(&self, j: usize) -> bool {
+        if !self.c_constraint {
+            return false;
+        }
         let Ok(s) = &self.set else { return false };
         let n = s.n;
         if n < 3 || j == 0 || j >= n - 1 {
             return false;
         }
-        let c = &s.c0[..n];
+        let c: Vec<f64> = (0..n).map(|k| self.c0(k)).collect();
         c.iter().all(|&x| (x - c[0]).abs() <= 1e-12 * c[0].abs().max(1.0))
     }
 
@@ -1337,17 +1576,30 @@ impl Doc {
         o
     }
 
+    /// the C0 terms of the Helfrich energy K_b/2 (∫(2H)² dA − 2 C0 C + C0² A): −K_b C0 C + 1/2 K_b C0² A (aJ),
+    /// for member j with area `area` and C = ∫2H dA `curv`
+    pub fn c0_terms(&self, j: usize, area: f64, curv: f64) -> f64 {
+        let kb = self.set.as_ref().map(|s| s.par.k_b).unwrap_or(0.0);
+        let c0 = self.c0(j);
+        0.5 * kb * c0 * c0 * area - kb * c0 * curv
+    }
+
+    /// energy without the C0 terms of the Helfrich energy: E + K_b C0 C − 1/2 K_b C0² A (aJ)
+    pub fn e_wo_c0(&self, j: usize, e: f64, area: f64, curv: f64) -> f64 {
+        e - self.c0_terms(j, area, curv)
+    }
+
     pub fn table_header() -> String {
         format!(
-            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10} {:>5} {:>8} {:>8} {:>8} {:>6}",
-            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl", "Nsp", "H_tipmin", "H_tipmax", "H_next", "P"
+            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10} {:>5} {:>8} {:>8} {:>8} {:>6}",
+            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E_wo_C0", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl", "Nsp", "H_tipmin", "H_tipmax", "H_next", "P"
         )
     }
 
     pub fn table_row(&self, j: usize, with_grad: bool) -> Option<String> {
         let v = self.view(j)?;
         let e = &v.energy;
-        let c0 = self.set.as_ref().ok()?.c0[j];
+        let c0 = self.c0(j);
         let g = if with_grad { self.grad(j) } else { self.cached_grad(j) };
         let gs = |x: Option<f64>| x.map(|x| format!("{:>10.4e}", x)).unwrap_or_else(|| format!("{:>10}", "-"));
         let sp = self.spicules(j);
@@ -1357,7 +1609,7 @@ impl Doc {
             None => String::new(),
         };
         Some(format!(
-            "{:>6} {:>8.4} {:>10.4} {:>10.4} {:>7.4} {:>10.4} {:>10.5} {:>8.5} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {} {} {} {}",
+            "{:>6} {:>8.4} {:>10.4} {:>10.4} {:>7.4} {:>10.4} {:>10.5} {:>10.5} {:>8.5} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {} {} {} {}",
             j + 1,
             c0,
             e.area,
@@ -1365,6 +1617,7 @@ impl Doc {
             e.v_red,
             e.curv,
             e.e,
+            self.e_wo_c0(j, e.e, e.area, e.curv),
             e.e_es,
             e.wb,
             e.w_h,
@@ -1382,7 +1635,7 @@ impl Doc {
         let mut out = Vec::new();
         if let Some(v) = self.view(j) {
             let e = &v.energy;
-            let c0 = self.set.as_ref().map(|s| s.c0[j]).unwrap_or(0.0);
+            let c0 = self.c0(j);
             out.push(format!("{}   C0 = {}", self.shape_label(j), rser::fmt_g(c0)));
             out.push(format!("E = {} aJ", rser::fmt_sig(e.e, 15)));
             out.push(format!("Wb = {}  (W_H {}, W_ADE {})   Ws = {}", rser::fmt_g(e.wb), rser::fmt_g(e.w_h), rser::fmt_g(e.w_ade), rser::fmt_g(e.ws)));
@@ -1491,4 +1744,56 @@ impl Doc {
         }
         Some((img, zl))
     }
+}
+
+/// $StringTrans of a string result as an R list (names via a back-reference to the symbol `names`)
+fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8> {
+    let mut b = Vec::new();
+    let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+    let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+    let na = f64::from_bits(0x7FF0_0000_0000_07A2);
+    let items: Vec<(&str, Vec<f64>)> = vec![
+        ("x", r.s.clone()),
+        ("E", r.e.clone()),
+        ("E_Es", r.e_es.clone()),
+        ("GN_perp", r.gperp.clone()),
+        ("C", r.c.clone()),
+        ("C0", r.c0.clone()),
+        ("PLength", vec![r.length]),
+        ("iterations", vec![r.iterations as f64]),
+        ("climbing_image", vec![r.climb.map_or(na, |c| (c + 1) as f64)]),
+        ("history_GN_perp_max", r.history.iter().map(|h| h[0]).collect()),
+        ("history_E_max", r.history.iter().map(|h| h[1]).collect()),
+        ("history_dE_max", r.history.iter().map(|h| h[2]).collect()),
+        ("history_dX_rel", r.history.iter().map(|h| h[3]).collect()),
+        ("history_G_climb", r.history.iter().map(|h| h[4]).collect()),
+        ("converged", vec![if r.converged { 1.0 } else { 0.0 }]),
+    ];
+    let method = "MemRBCV viewer: simplified string method (Sobolev metric, arc-length parametrisation, perpendicular PRSD_BB steps, climbing image)";
+    wi(&mut b, 19 | (1 << 9));
+    wi(&mut b, items.len() as i32 + 1);
+    for (_, v) in &items {
+        wi(&mut b, 14);
+        wi(&mut b, v.len() as i32);
+        for &x in v {
+            wf(&mut b, if x.is_nan() { na } else { x });
+        }
+    }
+    wi(&mut b, 16);
+    wi(&mut b, 1);
+    wi(&mut b, 9 | (1 << 18));
+    wi(&mut b, method.len() as i32);
+    b.extend_from_slice(method.as_bytes());
+    // attributes: names
+    wi(&mut b, 2 | (1 << 10));
+    wi(&mut b, ((names_ref << 8) | 255) as i32);
+    wi(&mut b, 16);
+    wi(&mut b, items.len() as i32 + 1);
+    for nm in items.iter().map(|x| x.0).chain(std::iter::once("method")) {
+        wi(&mut b, 9 | (1 << 18));
+        wi(&mut b, nm.len() as i32);
+        b.extend_from_slice(nm.as_bytes());
+    }
+    wi(&mut b, 254);
+    b
 }

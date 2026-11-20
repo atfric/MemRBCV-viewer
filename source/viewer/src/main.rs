@@ -41,6 +41,19 @@ options
   --gp-tol X         stopping criterion: no further minimisation steps once |Gp| < X (default 5e-10); applies
                      to --steps, --overall-process and repeated steps in the window (e.g. 9S); a single step typed in
                      the window is always done. 0 switches the criterion off
+  --string N         minimum energy path: a new string from the first and the last member (fixed ends) with 34
+                     interpolated images (--string-images M for another number), no C constraint, then N string
+                     iterations (each: one S = 10 perpendicular PRSD_BB steps per image, rotation alignment,
+                     equal arc length, Area / Volume restored; climbing image in the second half). Saves
+                     <file>-string-N.qs2 (the old $StringTrans replaced) and the energy profile as .csv
+  --string-tol B,P,G[,W]  convergence: for W (5) iterations in a row the barrier changes by less than B kT
+                     (1e-3), the energy profile E(s) by less than P kT RMS (0.1), and the climbing image has
+                     |Gp| < G (1e-4); the run stops then (at the latest after N iterations)
+  --temperature T    temperature in kelvin for energies in units of kT (default 298.15 K: kT = 0.004116 aJ)
+  --string-images M  images inserted between the two ends for --string and for Ctrl+K in the window
+                     (default 34, i.e. 36 members with the ends)
+  --string-continue N  N further iterations on the current members as a string
+  --string-climb on|off|auto  climbing image always / never / in the second half of the run (default auto)
   --overall-process  minimise all chain members (images) one after the other without window, with the step
                      sequence of --overall-command, then save the whole object (as key V) as
                      <file>-overall-<command>.qs2 next to the input (RData input: .RData); the file is also
@@ -75,6 +88,10 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   left+middle drag: move a cross-section plane in screen depth (drag up = deeper) | X: section on/off
   Shift+Left/Right: coefficient snapshots in $LA (if present)
   s / S / n: minimisation step (PRSD, PRSD_BB, Newton) | Ctrl+Z undo | V: save the object | W: save the member alone | Ctrl+E: save .rds
+  Ctrl+M / Ctrl+Shift+M: GIF of the sweep (3D / with plot) | Ctrl+L / Ctrl+Shift+L: dry run of it
+  Ctrl+N: plot energies without the C0 terms -K_b C0 C + 1/2 K_b C0^2 A (column E_wo_C0 in the tables)
+  Shift+X: x axis of the plot (C0 / arc length s / C)
+  Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
   Ctrl+Q: quit (Esc only stops a running minimisation) | Alt+Q: tracks over steps / frames
   Shift+I: insert a chain member after the current one (C0 and coefficients: means of it and the next)
   A / a: add a chain member after the last / before the first (C0 = 2 C0(last) - C0(last-1), resp.
@@ -111,10 +128,15 @@ pub struct Opts {
     pub overall: Option<String>,
     pub insert_after: Vec<usize>,
     pub keep: Option<String>,
+    /// --string N / --string-continue N: string iterations (new string from the end members / continue)
+    pub string: Option<(usize, bool)>,
+    pub string_images: usize,
+    pub string_climb: Option<bool>,
+    pub string_tol: memrbcv_core::string::StringTol,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default() };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -170,6 +192,29 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--overall-command" => o.overall = Some(val(&mut i)?),
             "--keep" => o.keep = Some(val(&mut i)?),
+            "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
+            "--string-continue" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string-continue N (iterations)")?, false)),
+            "--string-climb" => {
+                o.string_climb = match val(&mut i)?.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    "auto" => None,
+                    _ => return Err("--string-climb on|off|auto".into()),
+                }
+            }
+            "--temperature" => memrbcv_core::string::set_temperature(val(&mut i)?.parse().map_err(|_| "--temperature T (kelvin)")?),
+            "--string-tol" => {
+                // B: barrier change (kT), P: RMS profile change (kT), G: |Gp| of the climbing image[, W: window]
+                let v: Vec<f64> = val(&mut i)?.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--string-tol B,P,G[,W] (e.g. 1e-3,0.1,1e-4,5)")?;
+                if v.len() < 3 {
+                    return Err("--string-tol B,P,G[,W] (e.g. 1e-3,0.1,1e-4,5)".into());
+                }
+                o.string_tol = memrbcv_core::string::StringTol { barrier_kt: v[0], profile_kt: v[1], g: v[2], window: v.get(3).map(|w| *w as usize).unwrap_or(5).max(1) };
+            }
+            "--string-images" => {
+                o.string_images = val(&mut i)?.parse::<usize>().map_err(|_| "--string-images N")?.max(1);
+                memrbcv_core::string::set_string_images(o.string_images);
+            }
             "--insert-after" => {
                 for x in val(&mut i)?.split([',', ' ', ';']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
                     o.insert_after.push(x.parse().map_err(|_| format!("--insert-after: bad member number '{x}' (e.g. 1,3,5,7)"))?);
@@ -217,7 +262,7 @@ pub fn print_doc(doc: &Doc, o: &Opts) {
                 let _ = out.flush();
             }
         }
-        let _ = writeln!(out, "(E in aJ; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
+        let _ = writeln!(out, "(E in aJ; E_wo_C0 = E + K_b C0 C - 1/2 K_b C0^2 A; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
     }
     let _ = out.flush();
 }
@@ -265,7 +310,7 @@ fn main() {
 
 #[cfg(windows)]
 use memrbcv_core::winview as gui;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use memrbcv_core::linview as gui;
 
 fn run() -> i32 {
@@ -276,13 +321,13 @@ fn run() -> i32 {
             return 2;
         }
     };
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let file = o.file.clone().or_else(|| if o.window && o.png.is_none() && o.steps.is_none() && o.overall.is_none() { gui::pick_file() } else { None });
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let file = o.file.clone();
     let Some(file) = file else {
         if o.window && o.png.is_none() {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 gui::run_window(None, o.field, o.shape.saturating_sub(1), o.theta, o.phi, None, o.plot);
                 return 0;
@@ -296,7 +341,7 @@ fn run() -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             log(&format!("error: {}: {e}", file.display()));
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if o.window && o.png.is_none() {
                 gui::message_box("MemRBCV viewer", &format!("{}\n\n{e}", file.display()));
             }
@@ -383,6 +428,9 @@ fn run() -> i32 {
                 };
             }
         }
+    }
+    if let Some((iters, new)) = o.string {
+        return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol);
     }
     if let Some(cmd) = &o.overall {
         return overall_process(&doc, &file, cmd);
@@ -486,7 +534,7 @@ fn run() -> i32 {
             }
         }
         doc.set_coef(j, Some(ses_arc.lock().unwrap().a.clone()));
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if o.show {
             gui::run_window(Some(doc.clone()), o.field, j, o.theta, o.phi, Some(file.clone()), o.plot);
             return 0;
@@ -547,7 +595,7 @@ fn run() -> i32 {
         print_doc(&doc, &o);
         return 0;
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         // header immediately, the (possibly slow) table in the background while the window is open
         println!("{}", doc.info_text());
@@ -564,12 +612,12 @@ fn run() -> i32 {
                         println!("{r}");
                     }
                 }
-                println!("(E in aJ; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
+                println!("(E in aJ; E_wo_C0 = E + K_b C0 C - 1/2 K_b C0^2 A; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
             }
         });
         gui::run_window(Some(doc), o.field, o.shape.saturating_sub(1), o.theta, o.phi, Some(file), o.plot);
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         print_doc(&doc, &o);
         eprintln!("(no 3D window on this platform; use --png)");
@@ -884,10 +932,10 @@ fn record_tips(doc: &Doc, j: usize, ses: &mut memrbcv_core::minimize::Session) {
 fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<()> {
     use std::io::Write;
     let n = doc.n_shapes();
-    let head = "member,C0,inserted,E_aJ,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,steps,seconds,temt_s";
+    let head = "member,C0,inserted,E_aJ,E_wo_C0,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,steps,seconds,temt_s";
     let mut rows: Vec<String> = Vec::with_capacity(n);
     println!("\nfinal state (recomputed):");
-    println!("member        C0  E_aJ                 E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp  steps  temt");
+    println!("member        C0  E_aJ                 E_wo_C0              E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp  steps  temt");
     for j in 0..n {
         let Some(v) = doc.view(j) else { continue };
         let e = &v.energy;
@@ -900,11 +948,12 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
         };
         let temt = doc.total_seconds(j);
         println!(
-            "{:>4}{} {:>8}  {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4} {:>6}  {}",
+            "{:>4}{} {:>8}  {:<20} {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4} {:>6}  {}",
             j + 1,
             if doc.is_inserted(j) { "*" } else { " " },
             memrbcv_core::rser::fmt_g(doc.c0(j)),
             memrbcv_core::rser::fmt_sig(e.e, 15),
+            memrbcv_core::rser::fmt_sig(doc.e_wo_c0(j, e.e, e.area, e.curv), 15),
             e.e_es,
             g.gn,
             g.gp,
@@ -916,11 +965,12 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
             memrbcv_core::ui::fmt_hms(temt)
         );
         rows.push(format!(
-            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{},{:.3},{:.3}",
+            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{},{:.3},{:.3}",
             j + 1,
             doc.c0(j),
             doc.is_inserted(j) as i32,
             e.e,
+            doc.e_wo_c0(j, e.e, e.area, e.curv),
             e.e_es,
             e.wb,
             e.w_h,
@@ -949,4 +999,85 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
     }
     println!("report written to {}", csv.display());
     Ok(())
+}
+
+/// --string / --string-continue: string iterations, then save the object and the energy profile
+fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n_inner: usize, climb: Option<bool>, tol: &memrbcv_core::string::StringTol) -> i32 {
+    let doc = if new {
+        match doc.new_string(n_inner) {
+            Ok(d) => {
+                println!("new string: {} images between member 1 and member {} of {} (C constraint off)", n_inner, doc.n_shapes(), doc.name);
+                Arc::new(d)
+            }
+            Err(e) => {
+                eprintln!("error: --string: {e}");
+                return 1;
+            }
+        }
+    } else {
+        doc
+    };
+    let base = doc.tagged_path(file);
+    let stem = base.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+    let mut out = base.with_file_name(format!("{stem}-string-{iters}.{}", doc.object_ext()));
+    let mut k = 2;
+    while out.exists() {
+        out = base.with_file_name(format!("{stem}-string-{iters}-{k}.{}", doc.object_ext()));
+        k += 1;
+    }
+    let t0 = std::time::Instant::now();
+    let progress = |_: &str| {};
+    let after = |r: &memrbcv_core::string::StringResult| {
+        let (imax, emax) = r.e.iter().enumerate().fold((0, f64::NEG_INFINITY), |m, (i, &e)| if e > m.1 { (i, e) } else { m });
+        let gmax = r.gperp.iter().copied().fold(0.0, f64::max);
+        println!(
+            "  iteration {:>4}  max E {:.6} aJ at image {:>2} (s = {:.3})  barrier {:.6} aJ = {:.2} kT  dB {:.1e} kT  dE rms {:.1e} max {:.1e} kT  dX {:.1e}  max|g_perp| {:.2e}  L {:.3}{}{}  {:.0} s",
+            r.iterations,
+            emax,
+            imax + 1,
+            r.s.get(imax).copied().unwrap_or(0.0),
+            emax - r.e[0].max(*r.e.last().unwrap_or(&r.e[0])),
+            (emax - r.e[0].max(*r.e.last().unwrap_or(&r.e[0]))) / memrbcv_core::string::kt_aj(),
+            r.d_barrier / memrbcv_core::string::kt_aj(),
+            r.de_rms / memrbcv_core::string::kt_aj(),
+            r.de_max / memrbcv_core::string::kt_aj(),
+            r.dx_rel,
+            gmax,
+            r.length,
+            r.climb.map(|c| format!("  climbing image {} |Gp| {:.2e}", c + 1, r.g_climb)).unwrap_or_default(),
+            if r.converged { "  CONVERGED" } else { "" },
+            t0.elapsed().as_secs_f64()
+        );
+    };
+    let r = match doc.run_string(iters, climb, tol, &progress, &after, &|| false) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let kt = memrbcv_core::string::kt_aj();
+    let e_ref = r.e[0].min(*r.e.last().unwrap_or(&r.e[0]));
+    let emax = r.e.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    println!("\nbarrier {:.6} aJ = {:.2} kT (T = {} K, kT = {:.6} aJ)", emax - r.e[0].max(*r.e.last().unwrap_or(&r.e[0])), (emax - r.e[0].max(*r.e.last().unwrap_or(&r.e[0]))) / kt, memrbcv_core::string::temperature(), kt);
+    println!("\nenergy profile:\nimage        s          E_aJ             E_wo_C0          E/Es          E-Emin/kT  C          |g_perp|");
+    let mut csv = String::from("image,s,E_aJ,E_wo_C0,E_Es,dE_kT,C,C0,g_perp\n");
+    for j in 0..r.e.len() {
+        // the members' area is held at its target; C of the image from the string result
+        let area = doc.view(j).map(|v| v.energy.area).unwrap_or(f64::NAN);
+        let ewo = doc.e_wo_c0(j, r.e[j], area, r.c[j]);
+        println!("{:>5}{} {:>9.5}  {:<16} {:<16} {:<13.8} {:<10.3} {:<10.5} {:.3e}", j + 1, if r.climb == Some(j) { "*" } else { " " }, r.s[j], memrbcv_core::rser::fmt_sig(r.e[j], 12), memrbcv_core::rser::fmt_sig(ewo, 12), r.e_es[j], (r.e[j] - e_ref) / kt, r.c[j], r.gperp.get(j).copied().unwrap_or(0.0));
+        csv.push_str(&format!("{},{:.10},{:.15e},{:.15e},{:.15e},{:.6},{:.10e},{},{:.6e}\n", j + 1, r.s[j], r.e[j], ewo, r.e_es[j], (r.e[j] - e_ref) / kt, r.c[j], r.c0[j], r.gperp.get(j).copied().unwrap_or(0.0)));
+    }
+    match doc.save_object(&out) {
+        Ok(_) => println!("saved {} ({} images, {} iterations)", out.display(), r.e.len(), r.iterations),
+        Err(e) => eprintln!("error: {}: {e}", out.display()),
+    }
+    let csvp = out.with_extension("csv");
+    if let Err(e) = std::fs::write(&csvp, csv) {
+        eprintln!("error: {}: {e}", csvp.display());
+    } else {
+        println!("profile written to {}", csvp.display());
+    }
+    0
 }

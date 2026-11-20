@@ -1,6 +1,7 @@
-//! Linux (X11) window layer of the viewer: a framebuffer window (minifb) showing the image of
-//! [crate::ui::View], translating mouse / keyboard input into its events. Clipboard via wl-copy / xclip / xsel,
-//! file dialog via zenity / kdialog when installed. All viewer logic and drawing is in ui.rs.
+//! Linux (X11) and macOS (Cocoa) window layer of the viewer: a framebuffer window (minifb) showing the image of
+//! [crate::ui::View], translating mouse / keyboard input into its events. Linux: clipboard via wl-copy / xclip /
+//! xsel, file dialog via zenity / kdialog when installed. macOS: clipboard via pbcopy, dialogs via osascript; the
+//! Command key acts as Ctrl. All viewer logic and drawing is in ui.rs.
 
 use crate::ui::{Button, Key, Mods, Notify, Resp, View};
 use crate::{Doc, Field};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// copy text to the clipboard with the first available tool (Wayland or X11)
 fn copy_to_clipboard(text: &str) -> bool {
-    let tools: [(&str, &[&str]); 3] = [("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])];
+    let tools: [(&str, &[&str]); 4] = [("pbcopy", &[]), ("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])];
     for (cmd, args) in tools {
         if let Ok(mut ch) = Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             if let Some(mut si) = ch.stdin.take() {
@@ -29,6 +30,9 @@ fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+/// macOS: the Command key works as Ctrl (Cmd+Z undo, Cmd+Q quit, ...)
+const CMD_AS_CTRL: bool = cfg!(target_os = "macos");
+
 /// every key press / release in order (a quick tap between two frames is not lost, as it would be with
 /// sampling the key state per frame)
 struct KeyQueue(Arc<Mutex<Vec<(K, bool)>>>);
@@ -40,7 +44,20 @@ impl InputCallback for KeyQueue {
     }
 }
 
+/// file dialog of macOS (AppleScript "choose file"; None if cancelled)
+#[cfg(target_os = "macos")]
+pub fn pick_file() -> Option<PathBuf> {
+    let out = Command::new("osascript").args(["-e", "POSIX path of (choose file with prompt \"Open MemRBC shape file\" of type {\"qs2\", \"qdata\", \"rds\", \"RData\", \"rda\", \"rdat\", \"public.data\"})"]).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && !s.is_empty() {
+        Some(PathBuf::from(s))
+    } else {
+        None
+    }
+}
+
 /// file dialog with zenity or kdialog (None if cancelled or no tool installed)
+#[cfg(not(target_os = "macos"))]
 pub fn pick_file() -> Option<PathBuf> {
     let out = Command::new("zenity")
         .args(["--file-selection", "--title=Open MemRBC shape file", "--file-filter=MemRBC shape files | *.qs2 *.qdata *.rds *.RData *.rda *.rdat", "--file-filter=All files | *"])
@@ -57,6 +74,13 @@ pub fn pick_file() -> Option<PathBuf> {
 
 pub fn message_box(title: &str, text: &str) {
     eprintln!("{title}: {text}");
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = Command::new("osascript").args(["-e", &format!("display alert \"{}\" message \"{}\" as critical", esc(title), esc(text))]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        return;
+    }
+    #[allow(unreachable_code)]
     let _ = Command::new("zenity").args(["--error", &format!("--title={title}"), &format!("--text={text}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
@@ -148,7 +172,7 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
 
     while win.is_open() {
         let mut resps: Vec<Resp> = Vec::new();
-        let m = Mods { shift: win.is_key_down(K::LeftShift) || win.is_key_down(K::RightShift), ctrl: win.is_key_down(K::LeftCtrl) || win.is_key_down(K::RightCtrl), alt: win.is_key_down(K::LeftAlt) || win.is_key_down(K::RightAlt) };
+        let m = Mods { shift: win.is_key_down(K::LeftShift) || win.is_key_down(K::RightShift), ctrl: win.is_key_down(K::LeftCtrl) || win.is_key_down(K::RightCtrl) || (CMD_AS_CTRL && (win.is_key_down(K::LeftSuper) || win.is_key_down(K::RightSuper))), alt: win.is_key_down(K::LeftAlt) || win.is_key_down(K::RightAlt) };
         // mouse
         let (mx, my) = win.get_mouse_pos(MouseMode::Pass).map(|(x, y)| (x as i32, y as i32)).unwrap_or(last_pos);
         let cur = (win.get_mouse_down(MouseButton::Left), win.get_mouse_down(MouseButton::Middle), win.get_mouse_down(MouseButton::Right));
@@ -193,6 +217,7 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
             match k {
                 K::LeftShift | K::RightShift => shift = down,
                 K::LeftCtrl | K::RightCtrl => ctrl = down,
+                K::LeftSuper | K::RightSuper if CMD_AS_CTRL => ctrl = down,
                 K::LeftAlt | K::RightAlt => alt = down,
                 _ if down => {
                     if let Some(key) = map_key(k) {
