@@ -13,3 +13,10 @@ bin/*.new.exe
 
 # macOS build output (macos/build_app.sh)
 macos/build/
+samples/D28.qs2
+samples/D28f.qs2
+samples/S28.qs2
+samples/S60.qs2
+samples/S28f.qs2
+samples/S90f.qs2
+samples/S60f.qs2

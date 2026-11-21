@@ -9,7 +9,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "MemRBCV viewer - MemRBC shape files in 3D"
       VALUE "ProductName", "MemRBCV viewer"
-      VALUE "CompanyName", "Alfred-Wegener-Institut (S. Frickenhaus)"
+      VALUE "CompanyName", "Stephan Frickenhaus"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
       VALUE "OriginalFilename", "memrbcv-view.exe"

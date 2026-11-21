@@ -11,6 +11,39 @@
 use crate::geom::{pinv_sym, Basis, Grid, Model};
 use crate::shapes::ShapeSet;
 
+/// kind of Sobolev weights (Chain_weights of MemRBC.CUDA): wf = (4 / (l^2 (l+1)^2))^p; "physical": 1 / (K_b
+/// (l-1)l(l+1)(l+2)/R^4 + c mu l(l+1)/R^2 + c0), normalised to wf_1 = 1; "hessian": min(d) / d from the diagonal d
+/// of the Hessian of the Lagrangian (Hutchinson probes), per row (l, m) or per degree l, floored at floor x median
+#[derive(Clone, Debug, PartialEq)]
+pub enum Weights {
+    Power(f64),
+    Physical { c: f64, c0: f64 },
+    Hessian { nprobe: usize, per_l: bool, floor: f64, c0: Vec<f64> },
+}
+
+impl Weights {
+    pub fn describe(&self) -> String {
+        match self {
+            Weights::Power(p) => format!("power-{p}"),
+            Weights::Physical { c, c0 } => format!("physical (c = {c}, c0 = {c0})"),
+            Weights::Hessian { nprobe, per_l, .. } => format!("Hessian-diagonal (per {}, {nprobe} probes)", if *per_l { "l" } else { "(l, m)" }),
+        }
+    }
+    /// from a command-line / key name: power0, power1, power2 (or 0, 1, 2 ... as power), physical, hessian
+    pub fn parse(s: &str) -> Option<Weights> {
+        let t = s.trim().to_ascii_lowercase();
+        if let Some(p) = t.strip_prefix("power") {
+            return p.trim_start_matches(['-', '=', ' ']).parse::<f64>().ok().map(Weights::Power);
+        }
+        match t.as_str() {
+            "physical" => Some(Weights::Physical { c: 1.0, c0: 1.0 }),
+            "hessian" => Some(Weights::Hessian { nprobe: 32, per_l: false, floor: 1e-3, c0: Vec::new() }),
+            "hessian-l" => Some(Weights::Hessian { nprobe: 32, per_l: true, floor: 1e-3, c0: Vec::new() }),
+            _ => t.parse::<f64>().ok().map(Weights::Power),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MinModel {
     pub model: Model,
@@ -74,6 +107,98 @@ impl MinModel {
     }
     pub fn energy_only(&self, a: &[f64], c0: f64) -> crate::geom::Energy {
         self.model.evaluate(a, c0, false).energy
+    }
+    /// the same model with other Sobolev weights wf (one per coefficient row), described by `desc`
+    pub fn with_weights(&self, wf: Vec<f64>, desc: &str) -> MinModel {
+        let head = self.info.rsplit_once(", ").map_or(self.info.as_str(), |x| x.0);
+        MinModel { model: self.model.clone(), wf, ai: self.ai, info: format!("{head}, {desc} Sobolev weights") }
+    }
+    /// Sobolev weights of the given kind (Chain_weights of MemRBC.CUDA) for the members `members` = (coefficients,
+    /// C0, Area target or area); for the Hessian kind `progress` reports per member and `stop` cancels
+    pub fn compute_weights(&self, kind: &Weights, members: &[(Vec<f64>, f64, f64)], progress: &dyn Fn(&str), stop: &dyn Fn() -> bool) -> Result<Vec<f64>, String> {
+        let l = &self.model.basis.l;
+        let ai = self.ai;
+        match kind {
+            Weights::Power(p) => Ok(self.model.basis.wf(*p)),
+            Weights::Physical { c, c0 } => {
+                let a0 = members.iter().map(|m| m.2).sum::<f64>() / members.len().max(1) as f64;
+                if !(a0 > 0.0) {
+                    return Err("no area for the physical weights".into());
+                }
+                let r2 = a0 / (4.0 * std::f64::consts::PI);
+                let par = &self.model.par;
+                let w: Vec<f64> = l
+                    .iter()
+                    .map(|&l| {
+                        let l = l as f64;
+                        par.k_b * (l - 1.0) * l * (l + 1.0) * (l + 2.0) / (r2 * r2) + c * par.mu * l * (l + 1.0) / r2 + c0
+                    })
+                    .collect();
+                let wmin = w.iter().copied().fold(f64::INFINITY, f64::min);
+                Ok(w.iter().map(|x| wmin / x).collect())
+            }
+            Weights::Hessian { nprobe, per_l, floor, .. } => {
+                // Hutchinson estimate of diag(H_L) of L = E - lam_A A - lam_V V (lam by least squares per member),
+                // averaged over the members and over x, y, z per row
+                let n = 3 * ai;
+                let mut dsum = vec![0.0; n];
+                let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+                let mut next = move || {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rng
+                };
+                for (k, (a, c0, _)) in members.iter().enumerate() {
+                    if stop() {
+                        return Err("stopped".into());
+                    }
+                    progress(&format!("Hessian diagonal: member {} / {} ({} probes)", k + 1, members.len(), nprobe));
+                    let ev = self.eval(a, *c0);
+                    let j = [&ev.gq[0][..], &ev.gq[1][..]];
+                    let mut gram = vec![vec![0.0; 2]; 2];
+                    let mut rhs = vec![0.0; 2];
+                    for p in 0..2 {
+                        for q in 0..2 {
+                            gram[p][q] = (0..n).map(|i| j[p][i] * j[q][i]).sum();
+                        }
+                        rhs[p] = (0..n).map(|i| j[p][i] * ev.ge[i]).sum();
+                    }
+                    let gi = pinv_sym(&gram);
+                    let lam: Vec<f64> = (0..2).map(|p| (0..2).map(|q| gi[p][q] * rhs[q]).sum()).collect();
+                    for _ in 0..*nprobe {
+                        let v: Vec<f64> = (0..n).map(|_| if next() >> 63 == 0 { 1.0 } else { -1.0 }).collect();
+                        let hv = self.model.lagrangian_hvp(a, &v, *c0, &lam);
+                        for i in 0..n {
+                            dsum[i] += v[i] * hv[i];
+                        }
+                    }
+                }
+                let scale = 1.0 / (members.len().max(1) * nprobe.max(&1)) as f64;
+                let mut d: Vec<f64> = (0..ai).map(|r| (0..3).map(|b| dsum[b * ai + r]).sum::<f64>() * scale / 3.0).collect();
+                if *per_l {
+                    let lmax = l.iter().copied().max().unwrap_or(0);
+                    let mut s = vec![0.0; lmax + 1];
+                    let mut c = vec![0usize; lmax + 1];
+                    for r in 0..ai {
+                        s[l[r]] += d[r];
+                        c[l[r]] += 1;
+                    }
+                    for r in 0..ai {
+                        d[r] = s[l[r]] / c[l[r]] as f64;
+                    }
+                }
+                let mut pos: Vec<f64> = d.iter().copied().filter(|x| *x > 0.0).collect();
+                if pos.is_empty() {
+                    return Err("the Hessian diagonal is not positive".into());
+                }
+                pos.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = if pos.len() % 2 == 1 { pos[pos.len() / 2] } else { 0.5 * (pos[pos.len() / 2 - 1] + pos[pos.len() / 2]) };
+                let d: Vec<f64> = d.iter().map(|x| x.max(floor * med)).collect();
+                let dmin = d.iter().copied().fold(f64::INFINITY, f64::min);
+                Ok(d.iter().map(|x| dmin / x).collect())
+            }
+        }
     }
     pub fn is_stored(&self) -> bool {
         self.info.starts_with("stored")
@@ -296,6 +421,11 @@ impl Session {
     }
 
     /// undo the last step; returns false if there is none
+    /// forget the BB step history and the trust radius (after the Sobolev weights changed)
+    pub fn reset_metric(&mut self) {
+        self.bb = BbState::default();
+        self.delta = None;
+    }
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
             Some((a, n)) => {
@@ -563,4 +693,60 @@ fn rotgen(a: &[f64], ai: usize) -> Vec<Vec<f64>> {
     let neg = |v: &[f64]| v.iter().map(|x| -x).collect::<Vec<f64>>();
     let cat = |p: &[f64], q: &[f64], r: &[f64]| [p, q, r].concat();
     vec![cat(&o, &neg(az), ay), cat(az, &o, &neg(ax)), cat(&neg(ay), ax, &o)]
+}
+
+#[cfg(test)]
+mod weights_tests {
+    use super::*;
+
+    /// Hutchinson estimate of the Hessian diagonal against the exact diagonal (unit-vector products) on the
+    /// L = 12 sample; run with `cargo test --release -p memrbcv-core weights -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hessian_diagonal_estimate() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/L12-stomatoflip.qs2");
+        let doc = crate::Doc::from_path(&p).unwrap();
+        let mm = doc.min_model().unwrap();
+        let a = doc.coef(0).unwrap().to_vec();
+        let c0 = doc.c0(0);
+        let ai = mm.ai;
+        let n = 3 * ai;
+        let ev = mm.eval(&a, c0);
+        let j = [&ev.gq[0][..], &ev.gq[1][..]];
+        let mut gram = vec![vec![0.0; 2]; 2];
+        let mut rhs = vec![0.0; 2];
+        for p in 0..2 {
+            for q in 0..2 {
+                gram[p][q] = (0..n).map(|i| j[p][i] * j[q][i]).sum();
+            }
+            rhs[p] = (0..n).map(|i| j[p][i] * ev.ge[i]).sum();
+        }
+        let gi = pinv_sym(&gram);
+        let lam: Vec<f64> = (0..2).map(|p| (0..2).map(|q| gi[p][q] * rhs[q]).sum()).collect();
+        let mut dex = vec![0.0; n];
+        for i in 0..n {
+            let mut e = vec![0.0; n];
+            e[i] = 1.0;
+            dex[i] = mm.model.lagrangian_hvp(&a, &e, c0, &lam)[i];
+        }
+        let row: Vec<f64> = (0..ai).map(|r| (dex[r] + dex[ai + r] + dex[2 * ai + r]) / 3.0).collect();
+        let members = vec![(a.clone(), c0, ev.q[0])];
+        for np in [16usize, 32, 64] {
+            let wf = mm.compute_weights(&Weights::Hessian { nprobe: np, per_l: false, floor: 1e-3, c0: vec![] }, &members, &|_| {}, &|| false).unwrap();
+            // exact weights from the exact row diagonal (same floor rule)
+            let mut pos: Vec<f64> = row.iter().copied().filter(|x| *x > 0.0).collect();
+            pos.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let med = pos[pos.len() / 2];
+            let d: Vec<f64> = row.iter().map(|x| x.max(1e-3 * med)).collect();
+            let dmin = d.iter().copied().fold(f64::INFINITY, f64::min);
+            let wex: Vec<f64> = d.iter().map(|x| dmin / x).collect();
+            let lr: Vec<f64> = wf.iter().zip(&wex).map(|(a, b)| (a / b).ln().abs()).collect();
+            let med_lr = {
+                let mut v = lr.clone();
+                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                v[v.len() / 2]
+            };
+            println!("probes {np}: |log(wf / wf_exact)| median {:.3}, max {:.3}; exact wf {:.3e} .. 1", med_lr, lr.iter().copied().fold(0.0, f64::max), wex.iter().copied().fold(1.0, f64::min));
+        }
+    }
 }

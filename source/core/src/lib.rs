@@ -99,7 +99,12 @@ pub struct Doc {
     sp_model: Option<(Model, Vec<Vec<u32>>)>,
     sp_disp_nb: OnceLock<Vec<Vec<u32>>>,
     pub sp_settings: spicules::SpiculeSettings,
-    min_model: OnceLock<Option<minimize::MinModel>>,
+    /// minimisation model (None inside: not yet built); replaced when the Sobolev weights are recomputed
+    min_model: std::sync::RwLock<Option<Option<Arc<minimize::MinModel>>>>,
+    /// Sobolev weights recomputed in the viewer (written to $basis on saving)
+    pub weights_new: std::sync::Mutex<Option<minimize::Weights>>,
+    /// the object's $basis list in the payload (to write new Sobolev weights)
+    basis_span: Option<TopSpan>,
     /// the file's R serialization stream and container (to write the object back), and per shape the byte offset of
     /// its coefficient vector in it with the index of the first element
     source: Option<rser::Source>,
@@ -258,6 +263,17 @@ impl Doc {
             let nms = obj.names();
             Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
         });
+        // $basis of a MemChain (new Sobolev weights are written there)
+        let basis_span = match (&set, source.as_ref()) {
+            (Ok(st), Some(src)) if st.conv.is_none() => loaded.obj.get_exact("basis").and_then(|b| {
+                let list = src.layout.lists.get(&(std::rc::Rc::as_ptr(&b) as usize))?.clone();
+                let nm = b.attr("names")?;
+                let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
+                let nms = b.names();
+                Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
+            }),
+            _ => None,
+        };
         if let Some(src) = source.as_mut() {
             src.reals = std::collections::HashMap::new();
             src.layout = rser::Layout::default();
@@ -294,7 +310,9 @@ impl Doc {
             entries: (0..nsh).map(|j| std::sync::RwLock::new(Arc::new(Entry { c0: c0_fix.get(j).copied().flatten(), ..Default::default() }))).collect(),
             sp_model,
             sp_disp_nb: OnceLock::new(),
-            min_model: OnceLock::new(),
+            min_model: std::sync::RwLock::new(None),
+            weights_new: std::sync::Mutex::new(None),
+            basis_span,
             source,
             shape_off,
             chain_off,
@@ -596,6 +614,7 @@ impl Doc {
             count += self.write_chain(&mut payload, s, src.xdr, &mut splices)?;
         }
         self.write_tracks(&mut payload, s, src.xdr, &mut splices)?;
+        self.write_weights(&mut payload, src.xdr, &mut splices)?;
         splices.sort_by(|a, b| b.0.cmp(&a.0));
         for (a, b, r) in splices {
             payload.splice(a..b, r);
@@ -733,6 +752,10 @@ impl Doc {
             if data.iter().all(|d| d.is_empty()) && idx.is_none() {
                 continue;
             }
+            // $StringTrans is only written for a string run of this session (or erased for a new string)
+            if ncol == usize::MAX && data.is_empty() {
+                continue;
+            }
             // insertion point / replaced element; `dim` must be defined before it
             let at = match idx {
                 Some(i) => top.list.elems.get(i).map(|e| e.0).ok_or("bad list layout")?,
@@ -817,6 +840,97 @@ impl Doc {
         Ok(())
     }
 
+    /// new Sobolev weights (recomputed in the viewer) into $basis: $wf, $weights_power (p, or NA) and
+    /// $weights_type (a list as Chain_weights of MemRBC.CUDA writes it); elements are replaced or appended
+    fn write_weights(&self, payload: &mut [u8], xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+        let Some(kind) = self.weights_new.lock().unwrap().clone() else { return Ok(()) };
+        // objects without a $basis list (e.g. MemRBC): the weights are used in this session only
+        let Some(span) = &self.basis_span else { return Ok(()) };
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
+        let wi = move |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let wf = move |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let reals = |v: &[f64]| {
+            let mut b = Vec::new();
+            wi(&mut b, 14);
+            wi(&mut b, v.len() as i32);
+            for &x in v {
+                wf(&mut b, x);
+            }
+            b
+        };
+        let strsxp = |t: &str| {
+            let mut b = Vec::new();
+            wi(&mut b, 16);
+            wi(&mut b, 1);
+            wi(&mut b, 9 | (1 << 18));
+            wi(&mut b, t.len() as i32);
+            b.extend_from_slice(t.as_bytes());
+            b
+        };
+        let power = match &kind {
+            minimize::Weights::Power(p) => reals(&[*p]),
+            _ => {
+                let mut b = Vec::new();
+                wi(&mut b, 10);
+                wi(&mut b, 1);
+                wi(&mut b, i32::MIN);
+                b
+            }
+        };
+        let items: Vec<(&str, Vec<u8>)> = match &kind {
+            minimize::Weights::Power(p) => vec![("type", strsxp("power")), ("power", reals(&[*p]))],
+            minimize::Weights::Physical { c, c0 } => vec![("type", strsxp("physical")), ("c", reals(&[*c])), ("c0", reals(&[*c0]))],
+            minimize::Weights::Hessian { nprobe, per_l, floor, c0 } => vec![
+                ("type", strsxp("hessian")),
+                ("per", strsxp(if *per_l { "l" } else { "lm" })),
+                ("nprobe", reals(&[*nprobe as f64])),
+                ("floor", reals(&[*floor])),
+                ("C0", reals(c0)),
+            ],
+        };
+        // named list; the `names` symbol by reference, or defined here when the replaced element defined it
+        let wtype = move |names: NamesSym| -> Option<Vec<u8>> {
+            let mut b = Vec::new();
+            wi(&mut b, 19 | (1 << 9));
+            wi(&mut b, items.len() as i32);
+            for (_, v) in &items {
+                b.extend_from_slice(v);
+            }
+            wi(&mut b, 2 | (1 << 10));
+            match names {
+                NamesSym::Ref(i) if i < (1 << 23) => wi(&mut b, ((i << 8) | 255) as i32),
+                NamesSym::Ref(i) => {
+                    wi(&mut b, 255);
+                    wi(&mut b, i as i32);
+                }
+                NamesSym::Define => {
+                    wi(&mut b, 1);
+                    wi(&mut b, 9 | (1 << 18));
+                    wi(&mut b, 5);
+                    b.extend_from_slice(b"names");
+                }
+                NamesSym::Unavailable => return None,
+            }
+            wi(&mut b, 16);
+            wi(&mut b, items.len() as i32);
+            for (nm, _) in &items {
+                wi(&mut b, 9 | (1 << 18));
+                wi(&mut b, nm.len() as i32);
+                b.extend_from_slice(nm.as_bytes());
+            }
+            wi(&mut b, 254);
+            Some(b)
+        };
+        let wfb = reals(&mm.wf);
+        let elems: Vec<(&str, Box<dyn Fn(NamesSym) -> Option<Vec<u8>> + '_>)> = vec![
+            ("wf", Box::new(move |_| Some(wfb.clone()))),
+            ("weights_power", Box::new(move |_| Some(power.clone()))),
+            ("weights_type", Box::new(wtype)),
+        ];
+        set_list_elems(payload, span, xdr, elems, splices)
+    }
+
     /// the string stored in the file ($StringTrans, one entry per member), as a result to show; the energies are
     /// those of the members as they are now (computed on the stored grid when the views are ready, else from the
     /// file)
@@ -855,7 +969,8 @@ impl Doc {
     /// normalised arc length of the main members along the chain in the Sobolev (W) metric, each member rotated
     /// onto its predecessor first (as in the string method)
     pub fn member_arclength(&self) -> Option<Vec<f64>> {
-        let mm = self.min_model()?;
+        let mm_arc = self.min_model()?;
+        let mm = &*mm_arc;
         let n = self.n_shapes();
         if n < 2 {
             return None;
@@ -893,7 +1008,8 @@ impl Doc {
         if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
             return Err(format!("the chain cannot be written back with new members: {b}"));
         }
-        let mm = self.min_model().ok_or("no minimisation model")?;
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
         let n = s.n;
         let (a0, a1) = (self.coef(0).ok_or("no coefficients")?, self.coef(n - 1).ok_or("no coefficients")?);
         let t0 = s.targets[0].unwrap_or_else(|| { let e = mm.energy_only(&a0, self.c0(0)); [e.area, e.volume] });
@@ -920,7 +1036,8 @@ impl Doc {
     /// stationary (or half the iterations are used), then with it until the saddle has converged too; the
     /// members' coefficients are updated after every iteration; `stop` ends early
     pub fn run_string(&self, iters: usize, climb: Option<bool>, tol: &string::StringTol, progress: &dyn Fn(&str), after: &dyn Fn(&string::StringResult), stop: &dyn Fn() -> bool) -> Result<string::StringResult, String> {
-        let mm = self.min_model().ok_or("no minimisation model")?;
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
         let mut g = self.string_run.lock().unwrap();
         if g.is_none() {
             // continue on the current members
@@ -970,7 +1087,8 @@ impl Doc {
     fn memchain_object(&self, s: &shapes::ShapeSet) -> Result<(rwrite::W, usize), String> {
         use rwrite::W;
         let conv = s.conv.as_ref().ok_or("not a converted object")?;
-        let mm = self.min_model().ok_or("no minimisation model")?;
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
         let (n, k) = (s.n, s.k);
         let mut phi = Vec::with_capacity(3 * k * n);
         let mut changed = 0;
@@ -1020,9 +1138,21 @@ impl Doc {
             ("m", W::int(ms)),
             ("G.tk", W::real(gtk)),
             ("wf", W::real(mm.wf.clone())),
-            ("weights_power", W::lgl1(None)),
+            ("weights_power", match self.weights_new.lock().unwrap().as_ref() {
+                Some(minimize::Weights::Power(p)) => W::real1(*p),
+                _ => W::lgl1(None),
+            }),
             ("pointsym", W::lgl1(Some(b.pointsym))),
         ]);
+        let basis = match self.weights_new.lock().unwrap().clone() {
+            Some(minimize::Weights::Power(p)) => basis.with_elem("weights_type", W::named(vec![("type", W::str1("power")), ("power", W::real1(p))])),
+            Some(minimize::Weights::Physical { c, c0 }) => basis.with_elem("weights_type", W::named(vec![("type", W::str1("physical")), ("c", W::real1(c)), ("c0", W::real1(c0))])),
+            Some(minimize::Weights::Hessian { nprobe, per_l, floor, c0 }) => basis.with_elem(
+                "weights_type",
+                W::named(vec![("type", W::str1("hessian")), ("per", W::str1(if per_l { "l" } else { "lm" })), ("nprobe", W::real1(nprobe as f64)), ("floor", W::real1(floor)), ("C0", W::real(c0))]),
+            ),
+            None => basis,
+        };
         // SEN reference on the grid (gi12 already x2, as R stores it)
         let r = &mm.model.refs;
         let aref: Vec<f64> = (0..3).flat_map(|c| (0..3).map(move |row| s.aref[row][c])).collect();
@@ -1320,10 +1450,8 @@ impl Doc {
     }
 
     fn rebuilt(&self, ns: shapes::ShapeSet, entries: Vec<std::sync::RwLock<Arc<Entry>>>, shape_off: Vec<Option<(usize, usize)>>, main_src: Vec<Option<usize>>, sessions: std::collections::HashMap<usize, Arc<std::sync::Mutex<minimize::Session>>>) -> Doc {
-        let min_model = OnceLock::new();
-        if let Some(m) = self.min_model.get() {
-            let _ = min_model.set(m.clone());
-        }
+        let min_model = std::sync::RwLock::new(self.min_model.read().unwrap().clone());
+        let weights_new = std::sync::Mutex::new(self.weights_new.lock().unwrap().clone());
         let sp_disp_nb = OnceLock::new();
         if let Some(m) = self.sp_disp_nb.get() {
             let _ = sp_disp_nb.set(m.clone());
@@ -1343,6 +1471,8 @@ impl Doc {
             sp_disp_nb,
             sp_settings: self.sp_settings,
             min_model,
+            weights_new,
+            basis_span: self.basis_span.clone(),
             source: self.source.clone(),
             shape_off,
             chain_off: self.chain_off.clone(),
@@ -1479,13 +1609,75 @@ impl Doc {
 
     /// minimisation model: stored grid, weights, SEN reference and Sobolev weights of the object when present
     /// (as MemRBC.CUDA uses them), else the standard GLS grid
-    pub fn min_model(&self) -> Option<&minimize::MinModel> {
-        self.min_model.get_or_init(|| self.set.as_ref().ok().and_then(minimize::MinModel::from_set)).as_ref()
+    pub fn min_model(&self) -> Option<Arc<minimize::MinModel>> {
+        if let Some(m) = self.min_model.read().unwrap().as_ref() {
+            return m.clone();
+        }
+        let mut w = self.min_model.write().unwrap();
+        w.get_or_insert_with(|| self.set.as_ref().ok().and_then(minimize::MinModel::from_set).map(Arc::new)).clone()
+    }
+
+    /// members for the Sobolev weights: (coefficients, C0, Area target or area) of the main members
+    fn weight_members(&self) -> Vec<(Vec<f64>, f64, f64)> {
+        let Ok(s) = &self.set else { return Vec::new() };
+        (0..s.n)
+            .filter_map(|j| {
+                let a = self.coef(j)?;
+                let area = s.targets.get(j).copied().flatten().map(|t| t[0]).or_else(|| self.cached_view(j).map(|v| v.energy.area)).or_else(|| self.min_model().map(|mm| mm.energy_only(&a, self.c0(j)).area))?;
+                Some((a.to_vec(), self.c0(j), area))
+            })
+            .collect()
+    }
+
+    /// recompute the Sobolev weights de novo (power p, physical, or from the Hessian diagonal at the current
+    /// members and C0); the minimisation model, the gradient norms and the steps' BB / trust-region state follow
+    /// them. Returns a short report.
+    pub fn recompute_weights(&self, kind: &minimize::Weights, progress: &dyn Fn(&str), stop: &dyn Fn() -> bool) -> Result<String, String> {
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
+        let members = self.weight_members();
+        if members.is_empty() {
+            return Err("no members".into());
+        }
+        let wf = mm.compute_weights(kind, &members, progress, stop)?;
+        if wf.len() != mm.ai || wf.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
+            return Err("the weights are not positive".into());
+        }
+        let mut kind = kind.clone();
+        if let minimize::Weights::Hessian { c0, .. } = &mut kind {
+            *c0 = members.iter().map(|m| m.1).collect();
+        }
+        let desc = kind.describe();
+        let nm = Arc::new(mm.with_weights(wf.clone(), &desc));
+        *self.min_model.write().unwrap() = Some(Some(nm));
+        *self.weights_new.lock().unwrap() = Some(kind.clone());
+        // gradient norms depend on the metric; minimisation sessions restart their step-length history
+        for e in &self.entries {
+            let mut g = e.write().unwrap();
+            let o = g.clone();
+            *g = Arc::new(Entry { coef: o.coef.clone(), view: o.view.clone(), grad: OnceLock::new(), spic: o.spic.clone(), reg: o.reg.clone(), reg_tips: o.reg_tips.clone(), c0: o.c0 });
+        }
+        for ses in self.sessions.lock().unwrap().values() {
+            ses.lock().unwrap().reset_metric();
+        }
+        let (lo, hi) = wf.iter().fold((f64::INFINITY, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
+        Ok(format!("Sobolev weights: {desc} from {} member(s), wf {:.3e} .. {:.3e}", members.len(), lo, hi))
+    }
+
+    /// whether recomputed Sobolev weights are written on saving (MemChain $basis, or a converted 0.7.0 object)
+    pub fn weights_saveable(&self) -> bool {
+        self.basis_span.is_some() || self.set.as_ref().map_or(false, |s| s.conv.is_some())
+    }
+
+    /// description of the Sobolev weights in use
+    pub fn weights_info(&self) -> String {
+        self.min_model().map(|mm| mm.info.rsplit_once(", ").map_or(String::new(), |x| x.1.to_string())).unwrap_or_default()
     }
 
     /// minimisation session of shape j (created on first use)
     pub fn session(&self, j: usize) -> Option<Arc<std::sync::Mutex<minimize::Session>>> {
-        let mm = self.min_model()?;
+        let mm_arc = self.min_model()?;
+        let mm = &*mm_arc;
         let a = self.coef(j)?;
         let mut ss = self.sessions.lock().unwrap();
         if let Some(s) = ss.get(&j) {
@@ -1591,9 +1783,31 @@ impl Doc {
 
     pub fn table_header() -> String {
         format!(
-            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10} {:>5} {:>8} {:>8} {:>8} {:>6}",
-            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E_wo_C0", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl", "Nsp", "H_tipmin", "H_tipmax", "H_next", "P"
+            "{:>6} {:>8} {:>10} {:>10} {:>7} {:>10} {:>10} {:>10} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>10} {:>5} {:>8} {:>8} {:>8} {:>6} {}",
+            "member", "C0", "Area", "Volume", "v", "C", "E_aJ", "E_wo_C0", "E/Es", "Wb", "W_H", "W_ADE", "Ws", "|G|", "|Gp|", "|Gp|eucl", "Nsp", "H_tipmin", "H_tipmax", "H_next", "P", Self::REGION_HEAD
         )
+    }
+
+    /// names of the area columns: spiculated / transition / non-spiculated area in % of the shape's area, by the
+    /// (H, alpha, beta) mixture (Ctrl+S, suffix S) and by the linked spicule tips (Ctrl+R, suffix R)
+    pub const REGION_COLS: [&'static str; 6] = ["spic_S_pct", "trans_S_pct", "nonsp_S_pct", "spic_R_pct", "trans_R_pct", "nonsp_R_pct"];
+    pub const REGION_HEAD: &'static str = " spic_S_pct trans_S_pct nonsp_S_pct  spic_R_pct trans_R_pct nonsp_R_pct";
+
+    /// area fractions of shape j in %: [spiculated, transition, non-spiculated] by Ctrl+S, then by Ctrl+R
+    pub fn region_pcts(&self, j: usize) -> [f64; 6] {
+        let f = |r: Option<Arc<regions::Regions>>| r.map_or([f64::NAN; 3], |r| [100.0 * r.frac[2], 100.0 * r.frac[1], 100.0 * r.frac[0]]);
+        let (a, b) = (f(self.regions(j)), f(self.regions_tips(j)));
+        [a[0], a[1], a[2], b[0], b[1], b[2]]
+    }
+
+    /// the area columns of shape j for the terminal tables (aligned with [Doc::REGION_HEAD])
+    pub fn region_cells(&self, j: usize) -> String {
+        self.region_pcts(j).iter().enumerate().map(|(k, x)| format!("{}{:>11}", if k == 3 { "  " } else { " " }, if x.is_finite() { format!("{x:.2}") } else { "NA".into() })).collect()
+    }
+
+    /// the area columns of shape j for CSV files (leading comma)
+    pub fn region_csv(&self, j: usize) -> String {
+        self.region_pcts(j).iter().map(|x| if x.is_finite() { format!(",{x:.4}") } else { ",NA".into() }).collect()
     }
 
     pub fn table_row(&self, j: usize, with_grad: bool) -> Option<String> {
@@ -1606,8 +1820,9 @@ impl Doc {
         let f8 = |x: f64| if x.is_finite() { format!("{:>8.3}", x) } else { format!("{:>8}", "NA") };
         let spc = match &sp {
             Some(s) => format!("{:>5} {} {} {} {}", s.n, f8(s.h_tip_min), f8(s.h_tip_max), f8(s.h_next), if s.polarity.is_finite() { format!("{:>6.3}", s.polarity) } else { format!("{:>6}", "NA") }),
-            None => String::new(),
+            None => format!("{:>5} {:>8} {:>8} {:>8} {:>6}", "NA", "NA", "NA", "NA", "NA"),
         };
+        let spc = format!("{spc}{}", self.region_cells(j));
         Some(format!(
             "{:>6} {:>8.4} {:>10.4} {:>10.4} {:>7.4} {:>10.4} {:>10.5} {:>10.5} {:>8.5} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {} {} {} {}",
             j + 1,
@@ -1797,3 +2012,109 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8
     wi(&mut b, 254);
     b
 }
+
+/// how a written named list refers to the R symbol `names`
+#[derive(Clone, Copy)]
+enum NamesSym {
+    /// reference to its earlier definition (reference index)
+    Ref(usize),
+    /// defined here (the replaced element defined it)
+    Define,
+    /// not usable at this position
+    Unavailable,
+}
+
+/// replace (or append) elements of a named list in the payload; each element is built for the way it can refer to
+/// the symbol `names` (None: not written). The reference table of the stream must stay as it is: a replaced element
+/// may only define the symbol `names` (then the new one defines it at the same place).
+fn set_list_elems(payload: &mut [u8], span: &TopSpan, xdr: bool, elems: Vec<(&str, Box<dyn Fn(NamesSym) -> Option<Vec<u8>> + '_>)>, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+    let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+    let rd_i = |p: &[u8], off: usize| -> Result<i32, String> {
+        let x: [u8; 4] = p.get(off..off + 4).ok_or("offset outside the file data")?.try_into().unwrap();
+        Ok(if xdr { i32::from_be_bytes(x) } else { i32::from_le_bytes(x) })
+    };
+    let mut new_names: Vec<String> = Vec::new();
+    let mut appended: Vec<u8> = Vec::new();
+    let mut redefined = false;
+    for (name, build) in elems {
+        // an element that does not refer to the symbol `names` builds without it
+        let plain = build(NamesSym::Unavailable);
+        match span.elem_names.iter().position(|x| x == name) {
+            Some(i) if e_refs(span, i) == 0 && plain.is_some() => {
+                let e = span.list.elems[i];
+                splices.push((e.0, e.1, plain.unwrap()));
+            }
+            Some(i) => {
+                let e = *span.list.elems.get(i).ok_or("bad list layout")?;
+                let ns = match span.names_sym {
+                    Some(d) if d.1 <= e.0 => NamesSym::Ref(d.0),
+                    Some(d) if d.1 > e.0 && d.1 <= e.1 && e.2 == 1 => NamesSym::Define,
+                    _ => NamesSym::Unavailable,
+                };
+                let defines = matches!(ns, NamesSym::Define);
+                if e.2 != defines as usize {
+                    return Err(format!("$basis${name} cannot be replaced (it defines R symbols)"));
+                }
+                match build(ns) {
+                    Some(b) => splices.push((e.0, e.1, b)),
+                    None => return Err(format!("$basis${name} cannot be replaced")),
+                }
+            }
+            None => {
+                // the symbol `names` defined before the end of the list: a reference. Defined as the first item of
+                // the list's own attributes (directly after the list): defined in the appended element instead, and
+                // that later definition becomes a reference (the reference table keeps its order)
+                let after = span.list.end + 4 + 4 + 4 + 4 + 5;
+                let first_attr = |p: &[u8]| -> bool {
+                    rd_i(p, span.list.end + 4).ok() == Some(1) && rd_i(p, span.list.end + 12).ok() == Some(5) && p.get(span.list.end + 16..after) == Some(&b"names"[..])
+                };
+                let ns = match span.names_sym {
+                    _ if plain.is_some() => NamesSym::Unavailable,
+                    Some(d) if d.1 <= span.list.end => NamesSym::Ref(d.0),
+                    Some(d) if d.1 == after && !redefined && first_attr(payload) => NamesSym::Define,
+                    _ => NamesSym::Unavailable,
+                };
+                if let Some(b) = if plain.is_some() { plain } else { build(ns) } {
+                    if let (NamesSym::Define, Some(d)) = (ns, span.names_sym) {
+                        let mut r = Vec::new();
+                        if d.0 < (1 << 23) {
+                            wi(&mut r, ((d.0 << 8) | 255) as i32);
+                        } else {
+                            wi(&mut r, 255);
+                            wi(&mut r, d.0 as i32);
+                        }
+                        splices.push((span.list.end + 4, after, r));
+                        redefined = true;
+                    }
+                    appended.extend(b);
+                    new_names.push(name.to_string());
+                }
+            }
+        }
+    }
+    if !new_names.is_empty() {
+        let nl = span.list.elems.len();
+        if rd_i(payload, span.list.len_off)? != nl as i32 || rd_i(payload, span.names.0)? != span.n_names as i32 || span.n_names != nl {
+            return Err("unexpected list layout in the file".into());
+        }
+        let mut l = Vec::new();
+        wi(&mut l, (nl + new_names.len()) as i32);
+        payload[span.list.len_off..span.list.len_off + 4].copy_from_slice(&l);
+        payload[span.names.0..span.names.0 + 4].copy_from_slice(&l);
+        splices.push((span.list.end, span.list.end, appended));
+        let mut c = Vec::new();
+        for name in new_names {
+            wi(&mut c, 9 | (1 << 18));
+            wi(&mut c, name.len() as i32);
+            c.extend_from_slice(name.as_bytes());
+        }
+        splices.push((span.names.1, span.names.1, c));
+    }
+    Ok(())
+}
+
+/// number of R references defined inside element i of a list
+fn e_refs(span: &TopSpan, i: usize) -> usize {
+    span.list.elems.get(i).map_or(0, |e| e.2)
+}
+

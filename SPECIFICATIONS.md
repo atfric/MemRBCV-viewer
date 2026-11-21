@@ -7,12 +7,12 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | # | Requirement | Implemented as |
 |---|---|---|
 | 1.1 | A viewer for MemRBC objects of the R package MemRBCV, as a binary that runs without R, written in Rust. | Rust workspace in `source/` (crates `core`, `viewer`, `preview`) |
-| 1.2 | Windows Explorer preview pane with 3D controls, like the former Microsoft 3D (.obj) viewer. | `memrbcv_preview.dll` (COM preview handler and thumbnail provider) |
+| 1.2 | Windows Explorer preview pane with 3D controls, like the former Windows 3D (.obj) viewer. | `memrbcv_preview.dll` (COM preview handler and thumbnail provider) |
 | 1.3 | Standalone 3D viewer executable with text output of basic object information. | `memrbcv-view.exe`: window, plus the info table on the console |
 | 1.4 | Read the files that are mainly in qs2 format, as well as rds, RData and qdata. | R serialization reader in `core/src/rser.rs` and `qdata.rs` |
 | 1.5 | Ubuntu / Linux version with an installer, and the 3D window ported to Linux. | `bin/linux/memrbcv-view`, `linux/install.sh`, `linux/uninstall.sh` |
 | 1.6 | MemRBC 0.7.0 data such as `samples/Disco-Echino-Mf9-String.qs2` (a string in `$StringTrans`) become a chain inside the viewer, with full functionality (minimisation, insert / append / delete / keep, tracks, saving). | Read as MemRBC.CUDA `Chain_from_MemRBC()` builds the chain; saved as a new MemChain qs2 |
-| 1.7 | A port for Apple macOS. | Same viewer on macOS (minifb/Cocoa window, Cmd = Ctrl, Option = Alt); `macos/build_app.sh` builds a universal `MemRBCV Viewer.app` with file associations; `macos/install.sh`, `uninstall.sh`; GitHub Actions workflow `macos.yml` |
+| 1.7 | A port for macOS. | Same viewer on macOS (minifb/Cocoa window, Cmd = Ctrl, Option = Alt); `macos/build_app.sh` builds a universal `MemRBCV Viewer.app` with file associations; `macos/install.sh`, `uninstall.sh`; GitHub Actions workflow `macos.yml` |
 
 ## 2. Installation and repository
 
@@ -85,6 +85,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.13 | Barrier reported in units of kT in the energy plot. | String plot: barrier in aJ and kT, right axis in kT; `--temperature T` (default 298.15 K); console and `.csv` (`dE_kT`) |
 | 6.14 | A reasonable convergence criterion for the string algorithm. | Stop when, 5 iterations in a row, the barrier changes < 10⁻³ kT, the profile E(s) < 0.1 kT RMS and the climbing image has \|Gp\| < 10⁻⁴; `--string-tol` |
 | 6.15 | A saved string shows its energy profile again when reopened. | `$StringTrans` read on opening; string plot with the members' current energies; C constraint off |
+| 6.16 | A key to compute the Sobolev weights de novo: power 1, no weights, physical weights from the Hessian, and others. | Ctrl+0 power 0 (wf = 1), Ctrl+1 power 1, Ctrl+2 Hessian diagonal (Ctrl+Shift+2 per degree l), Ctrl+3 physical (bending + shear), Ctrl+4 power 2; `--weights …`; saved in `$basis` (plain digits stay repeat counts) |
+| 6.17 | The spicule count and the spiculated / non-spiculated areas (Ctrl+S, Ctrl+R) in % as columns of the terminal tables and the CSV files. | `Nsp`, `spic_S_pct`, `trans_S_pct`, `nonsp_S_pct`, `spic_R_pct`, `trans_R_pct`, `nonsp_R_pct` in the console table, the `--overall-process` report and CSV, and the string profile and CSV |
 
 ## 7. Saving
 

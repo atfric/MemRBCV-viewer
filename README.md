@@ -1,6 +1,6 @@
 # MemRBCV viewer for Windows (Rust, no R needed)
 
-Author: Stephan Frickenhaus, Alfred-Wegener-Institute Helmholtz Centre for Polar and Marine Research, Bremerhaven, Germany; created with Claude on the basis of MemRBCV, an R MemRBC shape object viewer.
+Author: Stephan Frickenhaus; created with Claude on the basis of MemRBCV, an R MemRBC shape object viewer.
 
 This project gives you two ways to view MemRBC shape files on Windows. R is not needed for either one:
 
@@ -20,7 +20,7 @@ The geometry and energy code is ported from the R package MemRBCV 0.2.0:
 
 It reads MemRBC 0.7.0, MemRBC4 and MemRBC.CUDA objects (`MemRBC`, `MemChain`, `MemRBC_Ens`) as well as plain coefficient arrays.
 
-Implementation details (file formats, numerics, automatic differentiation, threads) are in [IMPLEMENTATION.md](IMPLEMENTATION.md). The minimisation methods s, S, n and N are explained in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md). The change log of the implementation steps is [ImplementaionSteps.md](ImplementaionSteps.md).
+Implementation details (file formats, numerics, automatic differentiation, threads) are in [IMPLEMENTATION.md](IMPLEMENTATION.md). The minimisation methods s, S, n and N are explained in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md). The change log of the implementation steps is [ImplementaionSteps.md](ImplementaionSteps.md). IT security considerations (toolchain, crates, `unsafe` code, runtime exposure) are in [SECURITY.md](SECURITY.md).
 
 ## Install
 
@@ -67,7 +67,7 @@ Requirements and limits:
 
 ## macOS
 
-The same viewer runs on macOS 11 or newer, on Apple Silicon and Intel Macs, with the 3D window and all keys and command-line options. The Explorer-style preview and thumbnails are Windows / Linux only; on the Mac, `memrbcv-view --png` or `--thumb` give images.
+The same viewer runs on macOS 11 or newer, on arm64 and x86_64 Macs, with the 3D window and all keys and command-line options. The Explorer-style preview and thumbnails are Windows / Linux only; on the Mac, `memrbcv-view --png` or `--thumb` give images.
 
 **Build and install on a Mac:**
 1. Install the Xcode command line tools (`xcode-select --install`) and Rust (https://rustup.rs).
@@ -81,7 +81,7 @@ The same viewer runs on macOS 11 or newer, on Apple Silicon and Intel Macs, with
 - The app registers `.qs2` and `.qdata` as its own documents, and `.rds`, `.RData`, `.rda` as alternatives.
 - Console output of the app goes to `~/Library/Logs/MemRBCV-viewer.log`; started from Terminal (`memrbcv-view file.qs2`), it prints to the terminal as on Linux.
 - Keys: the Command key works as Ctrl (Cmd+Z undo, Cmd+S areas, Cmd+Q quit, …); Option is Alt (Option+Z pole axis, Option+Q tracks steps ↔ frames).
-- The app is signed ad hoc only (no Apple developer ID). If macOS refuses to open a downloaded copy, `install.sh` removes the quarantine flag; or right-click the app > Open once.
+- The app is signed ad hoc only (no developer ID). If macOS refuses to open a downloaded copy, `install.sh` removes the quarantine flag; or right-click the app > Open once.
 
 ## Standalone viewer
 
@@ -140,6 +140,9 @@ These work in the preview pane and in the window:
 | n | minimisation: one Newton iteration (trust-region SQP, finite-difference Hessian) |
 | N | minimisation: one Newton iteration with exact Hessian-vector products (forward-mode dual numbers; faster and exact) |
 | digits, then s / S / n | repeat count: `9S` runs PRSD_BB 9 times, `25s` 25 PRSD steps. The window shows the count as you type it and the progress `[k / N]`; Esc stops after the current step, or clears a typed count |
+| Ctrl+0 / Ctrl+1 / Ctrl+4 | Sobolev weights de novo: power 0 (wf = 1), power 1, power 2 (wf = (4/(l²(l+1)²))^p) |
+| Ctrl+2 / Ctrl+Shift+2 | Sobolev weights from the diagonal of the Hessian of the Lagrangian E − λ_A A − λ_V V at the current members and C0 (32 Hutchinson probes per member, averaged over the members; per row (l, m) / per degree l); Esc stops |
+| Ctrl+3 | physical Sobolev weights: wf ∝ 1 / (K_b (l−1)l(l+1)(l+2)/R⁴ + μ l(l+1)/R² + 1), R² = A/4π (bending + shear stiffness per degree l), wf_1 = 1 |
 | Ctrl+K | new string (minimum energy path) from the first and the last member: 34 interpolated images (another number with the start option `--string-images M`), no C constraint, then 200 string iterations (a typed count sets the number, e.g. `50` Ctrl+K); the plot shows E over the arc length; Esc stops |
 | Ctrl+Shift+K | continue the string on the current members |
 | Shift+I | insert a chain member after the current one (C0 and coefficients: means of it and the next member) |
@@ -240,6 +243,7 @@ N is exact and about four times faster at L = 22. On the unconverged D2E22f C0 =
 - When the ends have different C0, C0 is interpolated along the path and moves with the images; it is saved per member in `$C0` (files saved before 2026-11-20 had the initial interpolation there; the viewer takes the correct values from `$StringTrans$C0` when opening them).
 - Reopening a saved string shows the string plot again: from `$StringTrans` (one entry per member, also from MemRBC.CUDA) the arc length s, with the members' current energies, the barrier in aJ and kT, the climbing image and whether it had converged. The C constraint stays off for such a file. Ctrl+Shift+K continues it.
 - V saves the string; the `$StringTrans` of the file is replaced by the new result (`x` = s, `E`, `E_Es`, `GN_perp`, `C`, `C0`, `PLength`, `iterations`, `climbing_image`, convergence history, `method`), or removed (NULL) when the string has not run.
+- Sobolev weights: the keys Ctrl+0 … Ctrl+4 (or `--weights power0|power1|power2|physical|hessian|hessian-l` on the command line) recompute the weights wf of the metric used by s, S, n, N and the string method, as `Chain_weights()` of MemRBC.CUDA. |Gp| is recomputed, and the BB step history and the Newton trust radius restart. V saves them in `$basis` (`$wf`, `$weights_power`, `$weights_type`); objects without `$basis` (old MemRBC) use them in the session only. Hessian weights describe the shapes and C0 where they were computed: recompute them after large changes. On the L12 sample, S reached the minimum of an inserted member in 3 presses with Hessian or physical weights, in 10 with power 1; power 2 had not converged after 30.
 - Command line: `--string N` (new string, N iterations, `--string-images M` for another number of images — this also sets the number for Ctrl+K in a window opened with it, e.g. `memrbcv-view --string-images 50 file.qs2`, `--string-climb on|off|auto`) and `--string-continue N`; they write `<file>-string-N.qs2` and the profile as `.csv`.
 - Example `samples/L12-stomatoflip.qs2` (two stomatocytes at C0 = −2 whose cups face opposite poles of the material): the path relaxes within about 40 iterations to a flip through a biconcave discocyte; barrier 0.4431 aJ = 107.6 kT at 298 K at s = 0.513 (converged), while C rises from 80.88 to 81.78 and falls back (not monotonic).
 
@@ -322,7 +326,7 @@ The port is checked against the reference values in `Spicules.R` (D2E22p series)
 | `saveRDS` | gzip, bzip2, xz, zstd or uncompressed; XDR or binary; versions 2 and 3, including ALTREP compact sequences and wrappers |
 | `save` (`.RData`, `.rda`) | the first MemRBC object in the file is shown, and the console lists the others |
 
-Environments, closures and byte code inside the objects are skipped. The console table, the `--overall-process` report and the string profile (screen and `.csv`) contain the column `E_wo_C0` = E + K_b C0·C − ½ K_b C0² A (aJ), the energy without the C0 terms of the Helfrich energy (C = ∫2H dA). Legacy `qs` (`qs::qsave`) files are not supported.
+Environments, closures and byte code inside the objects are skipped. The console table, the `--overall-process` report and the string profile (screen and `.csv`) contain the column `E_wo_C0` = E + K_b C0·C − ½ K_b C0² A (aJ), the energy without the C0 terms of the Helfrich energy (C = ∫2H dA). They also contain the spicule count `Nsp` and the spiculated / transition / non-spiculated area in % of the shape's area, by the (H, α, β) mixture of Ctrl+S (`spic_S_pct`, `trans_S_pct`, `nonsp_S_pct`) and by the linked spicule tips of Ctrl+R (`spic_R_pct`, `trans_R_pct`, `nonsp_R_pct`). The areas are computed on the display mesh. Legacy `qs` (`qs::qsave`) files are not supported.
 
 If an `.rds` file holds no shape, the preview shows the structure of the object (like `str()`).
 

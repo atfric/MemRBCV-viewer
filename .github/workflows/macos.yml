@@ -1,4 +1,4 @@
-# Builds "MemRBCV Viewer.app" (universal: Apple Silicon + Intel) on GitHub's macOS machines.
+# Builds "MemRBCV Viewer.app" (universal: arm64 + x86_64) on GitHub's macOS machines.
 # Start it in GitHub: Actions > macOS build > Run workflow; the zipped app is under the run's "Artifacts".
 name: macOS build
 

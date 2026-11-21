@@ -33,6 +33,15 @@ All steps measure lengths in a weighted metric with the diagonal matrix S = diag
 | no stored weights | power 1 |
 
 - **Gradient:** the gradient in this metric is S∇E. With power-1 weights the high-l components are damped about like l⁻⁴. This is a smoothing (Sobolev) gradient [5], and it lets explicit steps take much longer steps than plain coefficient-space gradients.
+- **Recomputing the weights** (Ctrl+0 … Ctrl+4, `--weights`; as `Chain_weights()` of MemRBC.CUDA). With l the degree of a row:
+
+  | Kind | Key | wf |
+  |---|---|---|
+  | power p | Ctrl+0 / Ctrl+1 / Ctrl+4 (p = 0, 1, 2) | (4 / (l²(l+1)²))^p |
+  | physical | Ctrl+3 | min(w)/w with w = K_b (l−1)l(l+1)(l+2)/R⁴ + μ l(l+1)/R² + 1, R² = A/4π: the stiffness of a sphere of the same area against bending (∼l⁴) and shear (∼l²), an H² + H¹ metric |
+  | Hessian | Ctrl+2 (Shift: per degree l) | min(d)/d with d the diagonal of the Hessian of the Lagrangian E − λ_A A − λ_V V (λ by least squares) at the current members and C0. It is estimated with 32 Hutchinson probes per member [39], d ≈ mean(v ⊙ H v) over random ±1 vectors v, exact H·v as in N. It is averaged over the members and over x, y, z per row (or per degree l), and raised to at least 10⁻³ × the median |
+
+  The Hessian weights are a Jacobi preconditioner of the actual problem, including C0, ADE, the shear network and the non-spherical shape. On the L12 sample (one member, 168 rows), 32 probes match the exact diagonal to a median of 5 % per row. S reached E/Es = 5.3335227 for an inserted member in 3 presses with physical or Hessian weights, 10 with power 1, while power 2 was still at 5.69 after 30.
 - **Norms of steps:** steps are measured in the dual norm ‖x‖_W = √(xᵀS⁻¹x), and inner products are ⟨x, y⟩_W = xᵀS⁻¹y.
 
 ### 2.2 Projected gradient and |Gp|
@@ -319,3 +328,4 @@ One representative or original reference per topic, suggested by the AI assistan
 36. **Climbing string method.** W. Ren, E. Vanden-Eijnden: A climbing string method for saddle point search. *J. Chem. Phys.* 138, 134105 (2013). doi:[10.1063/1.4798344](https://doi.org/10.1063/1.4798344)
 37. **Successive parabolic interpolation.** R. P. Brent: *Algorithms for Minimization without Derivatives*. Prentice-Hall (1973).
 38. **Barrier crossing rates (kT scale).** H. A. Kramers: Brownian motion in a field of force and the diffusion model of chemical reactions. *Physica* 7, 284–304 (1940). doi:[10.1016/S0031-8914(40)90098-2](https://doi.org/10.1016/S0031-8914(40)90098-2)
+39. **Hutchinson estimator (diagonal of the Hessian for the weights).** M. F. Hutchinson: A stochastic estimator of the trace of the influence matrix for Laplacian smoothing splines. *Commun. Stat. Simul. Comput.* 18, 1059–1076 (1989). doi:[10.1080/03610918908812806](https://doi.org/10.1080/03610918908812806)

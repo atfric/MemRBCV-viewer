@@ -61,6 +61,20 @@ impl W {
         let names: Vec<&str> = items.iter().map(|x| x.0).collect();
         W { v: V::List(items.into_iter().map(|x| x.1).collect()), attr: vec![("names".into(), W::strs(&names))] }
     }
+    /// a named list with one more element `name` (appended to the values and the names)
+    pub fn with_elem(mut self, name: &str, x: W) -> W {
+        if let V::List(v) = &mut self.v {
+            v.push(x);
+            for (k, a) in self.attr.iter_mut() {
+                if k == "names" {
+                    if let V::Str(n) = &mut a.v {
+                        n.push(Some(name.to_string()));
+                    }
+                }
+            }
+        }
+        self
+    }
     pub fn list(items: Vec<W>) -> W {
         W::new(V::List(items))
     }

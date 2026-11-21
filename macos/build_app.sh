@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build "MemRBCV Viewer.app" on a Mac (macOS 11 or newer, Apple Silicon or Intel).
+# Build "MemRBCV Viewer.app" on a Mac (macOS 11 or newer, arm64 or x86_64).
 #
 # Needs: the Xcode command line tools (xcode-select --install) and Rust (https://rustup.rs).
 # Result: macos/build/MemRBCV Viewer.app (universal binary arm64 + x86_64 when both targets build), and
@@ -21,7 +21,7 @@ command -v cargo >/dev/null || { echo "Rust is missing: install it from https://
 command -v osacompile >/dev/null || { echo "osacompile missing (this script runs on macOS only)"; exit 1; }
 mkdir -p "$OUT"
 
-# 1. binaries (universal when both Apple targets are available)
+# 1. binaries (universal when both macOS targets are available)
 targets=()
 for t in aarch64-apple-darwin x86_64-apple-darwin; do
   if command -v rustup >/dev/null; then rustup target add "$t" >/dev/null 2>&1 || true; fi
@@ -75,7 +75,7 @@ cp "$APP/Contents/Resources/applet.icns" "$APP/Contents/Resources/memrbcv-doc.ic
 PB=/usr/libexec/PlistBuddy
 PL="$APP/Contents/Info.plist"
 $PB -c "Set :CFBundleName MemRBCV Viewer" "$PL" 2>/dev/null || $PB -c "Add :CFBundleName string MemRBCV Viewer" "$PL"
-$PB -c "Add :CFBundleIdentifier string de.awi.memrbcv-viewer" "$PL" 2>/dev/null || $PB -c "Set :CFBundleIdentifier de.awi.memrbcv-viewer" "$PL"
+$PB -c "Add :CFBundleIdentifier string org.memrbcv.viewer" "$PL" 2>/dev/null || $PB -c "Set :CFBundleIdentifier org.memrbcv.viewer" "$PL"
 $PB -c "Add :CFBundleShortVersionString string 0.1.0" "$PL" 2>/dev/null || true
 $PB -c "Delete :CFBundleDocumentTypes" "$PL" 2>/dev/null || true
 $PB -c "Add :CFBundleDocumentTypes array" "$PL"
@@ -92,7 +92,7 @@ for spec in "qs2:MemRBC shape file (qs2):Owner" "qdata:MemRBC shape file (qdata)
   i=$((i + 1))
 done
 
-# 5. ad-hoc signature (required for arm64; no Apple developer ID needed for local use)
+# 5. ad-hoc signature (required for arm64; no developer ID needed for local use)
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "note: codesign failed (the app still runs after: xattr -dr com.apple.quarantine \"$APP\")"
 rm -rf "$ICONSET" "$OUT/launcher.applescript"
 echo "app:    $APP"

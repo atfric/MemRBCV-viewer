@@ -488,6 +488,14 @@ impl View {
             Notify::MinDone(j) => {
                 self.min_busy = false;
                 self.min_job = None;
+                if j == usize::MAX - 1 {
+                    // new Sobolev weights: gradient norms are recomputed
+                    self.message = self.min_status.lock().unwrap().take();
+                    self.pending.clear();
+                    self.ensure_grad();
+                    self.refresh_trace();
+                    return Resp { redraw: true, title: true, ..Default::default() };
+                }
                 if j == usize::MAX {
                     // end of a string run: keep the last profile, recompute the members for the plots
                     if let Some(r) = self.string_live.lock().unwrap().take() {
@@ -617,7 +625,8 @@ impl View {
         std::thread::spawn(move || {
             let _guard = guard;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mm = doc.min_model()?;
+                let mm_arc = doc.min_model()?;
+                let mm = &*mm_arc;
                 let ses = doc.session(j)?;
                 for k in 1..=count {
                     if k > 1 && cancel.load(Ordering::Relaxed) {
@@ -706,7 +715,9 @@ impl View {
         }
         let base = doc.tagged_path(&self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name)));
         let out = crate::modified_path(&base, doc.object_ext());
+        let wnew = doc.weights_new.lock().unwrap().as_ref().map(|w| w.describe());
         self.message = Some(match doc.save_object(&out) {
+            Ok(0) if !doc.restructured() && wnew.is_some() => format!("saved {} (new {} Sobolev weights; no shape was minimised)", out.display(), wnew.unwrap_or_default()),
             Ok(0) if !doc.restructured() => format!("saved {} (unchanged: no shape was minimised)", out.display()),
             Ok(k) if doc.restructured() => format!(
                 "saved {} ({} members: {} inserted, {} removed, {k} with new coefficients{})",
@@ -1106,6 +1117,48 @@ impl View {
                 Resp::redraw()
             }
         }
+    }
+
+    /// Ctrl+0 … Ctrl+4: recompute the Sobolev weights (in the background; the Hessian kind takes nprobe
+    /// Hessian-vector products per member)
+    fn run_weights(&mut self, kind: crate::minimize::Weights) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        self.min_busy = true;
+        self.min_job = None;
+        self.min_cancel.store(false, Ordering::Relaxed);
+        self.message = Some(format!("Sobolev weights: computing {} ... (Esc: stop)", kind.describe()));
+        *self.min_status.lock().unwrap() = Some("Sobolev weights ...".into());
+        let status = self.min_status.clone();
+        let cancel = self.min_cancel.clone();
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let t0 = std::time::Instant::now();
+            let progress = |t: &str| {
+                *status.lock().unwrap() = Some(format!("{t}, {:.0} s", t0.elapsed().as_secs_f64()));
+                if let Some(f) = &nf {
+                    f(Notify::Status);
+                }
+            };
+            let stop = || cancel.load(Ordering::Relaxed);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.recompute_weights(&kind, &progress, &stop)));
+            let msg = match r {
+                Ok(Ok(m)) => format!("{m} ({:.1} s); |Gp| recomputed \u{2013} V saves them in $basis", t0.elapsed().as_secs_f64()),
+                Ok(Err(e)) => format!("Sobolev weights: {e}"),
+                Err(_) => "Sobolev weights: internal error".into(),
+            };
+            println!("{}: {msg}", doc.name);
+            *status.lock().unwrap() = Some(msg);
+            if let Some(f) = &nf {
+                f(Notify::MinDone(usize::MAX - 1));
+            }
+        });
+        Resp::redraw()
     }
 
     /// Ctrl+K (new string from the first and the last member, 34 images) / Ctrl+Shift+K (continue): `iters` string
@@ -1726,6 +1779,13 @@ impl View {
                 'S' if m.ctrl && m.shift => self.save_png(),
                 'S' if m.ctrl => self.toggle_regions(1),
                 // Ctrl+K: new string from the end members; Ctrl+Shift+K: continue the string (count: iterations)
+                // Ctrl+0 … Ctrl+4: Sobolev weights de novo (power 0, power 1, Hessian diagonal (Shift: per degree l),
+                // physical, power 2)
+                '0' if m.ctrl => self.run_weights(crate::minimize::Weights::Power(0.0)),
+                '1' if m.ctrl => self.run_weights(crate::minimize::Weights::Power(1.0)),
+                '2' if m.ctrl => self.run_weights(crate::minimize::Weights::Hessian { nprobe: 32, per_l: m.shift, floor: 1e-3, c0: Vec::new() }),
+                '3' if m.ctrl => self.run_weights(crate::minimize::Weights::Physical { c: 1.0, c0: 1.0 }),
+                '4' if m.ctrl => self.run_weights(crate::minimize::Weights::Power(2.0)),
                 'K' if m.ctrl => self.run_string(!m.shift, if self.rep_given { count as usize } else { 200 }),
                 'R' if m.ctrl => self.toggle_regions(2),
                 'V' => self.save_object(),

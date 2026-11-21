@@ -49,6 +49,10 @@ options
   --string-tol B,P,G[,W]  convergence: for W (5) iterations in a row the barrier changes by less than B kT
                      (1e-3), the energy profile E(s) by less than P kT RMS (0.1), and the climbing image has
                      |Gp| < G (1e-4); the run stops then (at the latest after N iterations)
+  --weights W        recompute the Sobolev weights before the steps / string / --save-object: power0 (wf = 1),
+                     power1, power2 (wf = (4/(l^2(l+1)^2))^p), physical (bending + shear stiffness per degree l),
+                     hessian / hessian-l (diagonal of the Hessian of the Lagrangian at the current members and C0,
+                     32 Hutchinson probes per member, per row (l,m) / per degree l); keys Ctrl+0..Ctrl+4 in the window
   --temperature T    temperature in kelvin for energies in units of kT (default 298.15 K: kT = 0.004116 aJ)
   --string-images M  images inserted between the two ends for --string and for Ctrl+K in the window
                      (default 34, i.e. 36 members with the ends)
@@ -92,6 +96,8 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Ctrl+N: plot energies without the C0 terms -K_b C0 C + 1/2 K_b C0^2 A (column E_wo_C0 in the tables)
   Shift+X: x axis of the plot (C0 / arc length s / C)
   Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
+  Ctrl+0 / Ctrl+1 / Ctrl+4: Sobolev weights power 0 / 1 / 2 | Ctrl+2 (Shift: per degree l): from the Hessian
+  diagonal at the current members | Ctrl+3: physical (bending + shear) weights; V saves them in $basis
   Ctrl+Q: quit (Esc only stops a running minimisation) | Alt+Q: tracks over steps / frames
   Shift+I: insert a chain member after the current one (C0 and coefficients: means of it and the next)
   A / a: add a chain member after the last / before the first (C0 = 2 C0(last) - C0(last-1), resp.
@@ -133,10 +139,11 @@ pub struct Opts {
     pub string_images: usize,
     pub string_climb: Option<bool>,
     pub string_tol: memrbcv_core::string::StringTol,
+    pub weights: Option<memrbcv_core::minimize::Weights>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default() };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -202,6 +209,10 @@ fn parse_args() -> Result<Opts, String> {
                     _ => return Err("--string-climb on|off|auto".into()),
                 }
             }
+            "--weights" => {
+                let v = val(&mut i)?;
+                o.weights = Some(memrbcv_core::minimize::Weights::parse(&v).ok_or("--weights power0|power1|power2|physical|hessian|hessian-l")?);
+            }
             "--temperature" => memrbcv_core::string::set_temperature(val(&mut i)?.parse().map_err(|_| "--temperature T (kelvin)")?),
             "--string-tol" => {
                 // B: barrier change (kT), P: RMS profile change (kT), G: |Gp| of the climbing image[, W: window]
@@ -262,7 +273,7 @@ pub fn print_doc(doc: &Doc, o: &Opts) {
                 let _ = out.flush();
             }
         }
-        let _ = writeln!(out, "(E in aJ; E_wo_C0 = E + K_b C0 C - 1/2 K_b C0^2 A; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
+        let _ = writeln!(out, "(E in aJ; E_wo_C0 = E + K_b C0 C - 1/2 K_b C0^2 A; v = reduced volume; |Gp| = Sobolev gradient (weights of the object or recomputed) projected on the Area/Volume tangent space)");
     }
     let _ = out.flush();
 }
@@ -413,8 +424,18 @@ fn run() -> i32 {
             }
         }
     }
-    if !o.insert_after.is_empty() || o.keep.is_some() {
-        if o.steps.is_none() && o.overall.is_none() {
+    if let Some(w) = &o.weights {
+        let t0 = std::time::Instant::now();
+        match doc.recompute_weights(w, &|t: &str| eprintln!("  {t}"), &|| false) {
+            Ok(m) => println!("{m} ({:.1} s){}", t0.elapsed().as_secs_f64(), if doc.weights_saveable() { "" } else { "; not stored on saving (no $basis in this object)" }),
+            Err(e) => {
+                eprintln!("error: --weights: {e}");
+                return 1;
+            }
+        }
+    }
+    if !o.insert_after.is_empty() || o.keep.is_some() || o.weights.is_some() {
+        if o.steps.is_none() && o.overall.is_none() && o.string.is_none() {
             if let Some(f) = &o.save_object {
                 return match doc.save_object(f) {
                     Ok(_) => {
@@ -522,10 +543,10 @@ fn run() -> i32 {
                             break;
                         }
                         let r = match k {
-                            's' => ses.prsd_step(mm, &quiet),
-                            'S' => ses.prsd_bb(mm, &quiet),
-                            'n' => ses.newton_fd(mm, &quiet),
-                            _ => ses.newton_exact(mm, &quiet),
+                            's' => ses.prsd_step(&mm, &quiet),
+                            'S' => ses.prsd_bb(&mm, &quiet),
+                            'n' => ses.newton_fd(&mm, &quiet),
+                            _ => ses.newton_exact(&mm, &quiet),
                         };
                         record_tips(&doc, j, &mut ses);
                         pr(&r);
@@ -612,7 +633,7 @@ fn run() -> i32 {
                         println!("{r}");
                     }
                 }
-                println!("(E in aJ; E_wo_C0 = E + K_b C0 C - 1/2 K_b C0^2 A; v = reduced volume; |Gp| = Sobolev (power 1) gradient projected on the Area/Volume tangent space)");
+                println!("(E in aJ; E_wo_C0 = E + K_b C0 C - 1/2 K_b C0^2 A; v = reduced volume; |Gp| = Sobolev gradient (weights of the object or recomputed) projected on the Area/Volume tangent space)");
             }
         });
         gui::run_window(Some(doc), o.field, o.shape.saturating_sub(1), o.theta, o.phi, Some(file), o.plot);
@@ -764,7 +785,7 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
             Op::Select(_) => {}
             Op::Insert(_) | Op::Extend(_) => {
                 if !stage.is_empty() {
-                    if let Err(code) = run_stage(&doc, mm, &stage, &out) {
+                    if let Err(code) = run_stage(&doc, &mm, &stage, &out) {
                         return code;
                     }
                     stage.clear();
@@ -838,10 +859,10 @@ fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u6
                     break 'groups;
                 }
                 let r = match k {
-                    's' => ses.prsd_step(mm, &quiet),
-                    'S' => ses.prsd_bb(mm, &quiet),
-                    'n' => ses.newton_fd(mm, &quiet),
-                    _ => ses.newton_exact(mm, &quiet),
+                    's' => ses.prsd_step(&mm, &quiet),
+                    'S' => ses.prsd_bb(&mm, &quiet),
+                    'n' => ses.newton_fd(&mm, &quiet),
+                    _ => ses.newton_exact(&mm, &quiet),
                 };
                 nstep += 1;
                 if nstep % 2 == 0 || i == count {
@@ -932,10 +953,10 @@ fn record_tips(doc: &Doc, j: usize, ses: &mut memrbcv_core::minimize::Session) {
 fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<()> {
     use std::io::Write;
     let n = doc.n_shapes();
-    let head = "member,C0,inserted,E_aJ,E_wo_C0,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,steps,seconds,temt_s";
+    let head = format!("member,C0,inserted,E_aJ,E_wo_C0,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,{},steps,seconds,temt_s", Doc::REGION_COLS.join(","));
     let mut rows: Vec<String> = Vec::with_capacity(n);
     println!("\nfinal state (recomputed):");
-    println!("member        C0  E_aJ                 E_wo_C0              E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp  steps  temt");
+    println!("member        C0  E_aJ                 E_wo_C0              E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp{}  steps  temt", Doc::REGION_HEAD);
     for j in 0..n {
         let Some(v) = doc.view(j) else { continue };
         let e = &v.energy;
@@ -948,7 +969,7 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
         };
         let temt = doc.total_seconds(j);
         println!(
-            "{:>4}{} {:>8}  {:<20} {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4} {:>6}  {}",
+            "{:>4}{} {:>8}  {:<20} {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4}{} {:>6}  {}",
             j + 1,
             if doc.is_inserted(j) { "*" } else { " " },
             memrbcv_core::rser::fmt_g(doc.c0(j)),
@@ -961,11 +982,12 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
             gpm,
             cmax,
             nsp,
+            doc.region_cells(j),
             steps,
             memrbcv_core::ui::fmt_hms(temt)
         );
         rows.push(format!(
-            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{},{:.3},{:.3}",
+            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{}{},{},{:.3},{:.3}",
             j + 1,
             doc.c0(j),
             doc.is_inserted(j) as i32,
@@ -986,6 +1008,7 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
             gpm,
             cmax,
             if nsp < 0 { "NA".to_string() } else { nsp.to_string() },
+            doc.region_csv(j),
             steps,
             secs,
             temt
@@ -1060,14 +1083,15 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
     let e_ref = r.e[0].min(*r.e.last().unwrap_or(&r.e[0]));
     let emax = r.e.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     println!("\nbarrier {:.6} aJ = {:.2} kT (T = {} K, kT = {:.6} aJ)", emax - r.e[0].max(*r.e.last().unwrap_or(&r.e[0])), (emax - r.e[0].max(*r.e.last().unwrap_or(&r.e[0]))) / kt, memrbcv_core::string::temperature(), kt);
-    println!("\nenergy profile:\nimage        s          E_aJ             E_wo_C0          E/Es          E-Emin/kT  C          |g_perp|");
-    let mut csv = String::from("image,s,E_aJ,E_wo_C0,E_Es,dE_kT,C,C0,g_perp\n");
+    println!("\nenergy profile:\nimage        s          E_aJ             E_wo_C0          E/Es          E-Emin/kT  C          |g_perp|     Nsp{}", Doc::REGION_HEAD);
+    let mut csv = format!("image,s,E_aJ,E_wo_C0,E_Es,dE_kT,C,C0,g_perp,Nsp,{}\n", Doc::REGION_COLS.join(","));
     for j in 0..r.e.len() {
         // the members' area is held at its target; C of the image from the string result
         let area = doc.view(j).map(|v| v.energy.area).unwrap_or(f64::NAN);
         let ewo = doc.e_wo_c0(j, r.e[j], area, r.c[j]);
-        println!("{:>5}{} {:>9.5}  {:<16} {:<16} {:<13.8} {:<10.3} {:<10.5} {:.3e}", j + 1, if r.climb == Some(j) { "*" } else { " " }, r.s[j], memrbcv_core::rser::fmt_sig(r.e[j], 12), memrbcv_core::rser::fmt_sig(ewo, 12), r.e_es[j], (r.e[j] - e_ref) / kt, r.c[j], r.gperp.get(j).copied().unwrap_or(0.0));
-        csv.push_str(&format!("{},{:.10},{:.15e},{:.15e},{:.15e},{:.6},{:.10e},{},{:.6e}\n", j + 1, r.s[j], r.e[j], ewo, r.e_es[j], (r.e[j] - e_ref) / kt, r.c[j], r.c0[j], r.gperp.get(j).copied().unwrap_or(0.0)));
+        let nsp = doc.spicules(j).map_or("NA".to_string(), |s| s.n.to_string());
+        println!("{:>5}{} {:>9.5}  {:<16} {:<16} {:<13.8} {:<10.3} {:<10.5} {:.3e} {:>6}{}", j + 1, if r.climb == Some(j) { "*" } else { " " }, r.s[j], memrbcv_core::rser::fmt_sig(r.e[j], 12), memrbcv_core::rser::fmt_sig(ewo, 12), r.e_es[j], (r.e[j] - e_ref) / kt, r.c[j], r.gperp.get(j).copied().unwrap_or(0.0), nsp, doc.region_cells(j));
+        csv.push_str(&format!("{},{:.10},{:.15e},{:.15e},{:.15e},{:.6},{:.10e},{},{:.6e},{}{}\n", j + 1, r.s[j], r.e[j], ewo, r.e_es[j], (r.e[j] - e_ref) / kt, r.c[j], r.c0[j], r.gperp.get(j).copied().unwrap_or(0.0), nsp, doc.region_csv(j)));
     }
     match doc.save_object(&out) {
         Ok(_) => println!("saved {} ({} images, {} iterations)", out.display(), r.e.len(), r.iterations),

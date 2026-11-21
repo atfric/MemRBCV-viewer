@@ -299,7 +299,7 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - the icon, converted to `.icns`, and an ad-hoc signature.
 - `macos/install.sh` / `uninstall.sh` install the app into `/Applications` and the command `memrbcv-view` into `/usr/local/bin`.
 - GitHub Actions workflow `.github/workflows/macos.yml` builds and zips the app on GitHub's macOS machines.
-- Checked in the Linux build environment by a type check for `aarch64-apple-darwin`: the minifb Objective-C part needs Apple's SDK, so a macOS binary can only be built on a Mac or by the workflow.
+- Checked in the Linux build environment by a type check for `aarch64-apple-darwin`: the minifb Objective-C part needs the macOS SDK, so a macOS binary can only be built on a Mac or by the workflow.
 
 ---
 
@@ -394,3 +394,39 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - Column renamed **E_wo_sqrC0 → E_wo_C0** (console table, `--overall-process` report and CSV, string profile and CSV); plot titles say "without C0 terms".
 - Check on a 25-member chain with C0 = 0 … 12: E rises from 20.6 to 1825 aJ, E_wo_C0 only from 20.6 to 40.9 aJ, and equals E + K_b C0 C − ½ K_b C0² A from the table's A and C.
 
+### 57. SECURITY.md
+
+- New document on IT risks: compiler and toolchain (Ubuntu rustc 1.91.1, `-Zbuild-std` with `RUSTC_BOOTSTRAP` for the Windows cross-build, unsigned binaries), third-party crates (about 30 compiled, pinned in `Cargo.lock`), `unsafe` code (FFI only), runtime exposure (preview handler), development process; with recommendations.
+- Linked from README.
+
+### 58. No company names
+
+- Documents and metadata name no companies, only operating systems: author line without affiliation, `authors` in Cargo.toml without e-mail, Windows version resource CompanyName = author (resource objects regenerated with windres, exe rebuilt), macOS bundle identifier `org.memrbcv.viewer`; "Apple Silicon / Intel" → arm64 / x86_64, "Apple's SDK" → macOS SDK, "Microsoft 3D viewer" → Windows 3D viewer.
+- Technical identifiers stay: registry path `Software\Microsoft\Windows\…`, Rust targets `*-apple-darwin`, `com.apple.quarantine`.
+
+### 59. Sobolev weights de novo
+
+- **Keys:** Ctrl+0 power 0 (wf = 1), Ctrl+1 power 1, Ctrl+2 Hessian diagonal (Ctrl+Shift+2 per degree l), Ctrl+3 physical (bending + shear), Ctrl+4 power 2. Plain digits stay repeat counts. Command line: `--weights power0|power1|power2|physical|hessian|hessian-l`.
+- **Port of `Chain_weights()` (MemRBC.CUDA):**
+  - physical: w = K_b (l−1)l(l+1)(l+2)/R⁴ + μ l(l+1)/R² + 1, wf = min(w)/w;
+  - Hessian: Hutchinson estimate with 32 Rademacher probes per member and exact H·v (forward-mode AD), λ by least squares, averaged over members and x, y, z, floor 10⁻³ × median, wf = min(d)/d. Runs in the background; Esc stops.
+- **Doc:** the minimisation model is replaceable (`RwLock<Option<Arc<MinModel>>>`). `recompute_weights` replaces it, clears the cached gradient norms and resets the BB history and trust radius of the sessions. Inserted / kept / string documents inherit the weights.
+- **Saving:**
+  - MemChain: `$basis$wf`, `$weights_power` (p or NA) and `$weights_type` (list as in R) are replaced, or appended to `$basis`. The R reference table is kept intact: the symbol `names` is referenced, or defined in place when the replaced element or the first attribute after the list defined it.
+  - Converted 0.7.0 objects: written into the new MemChain.
+  - Old MemRBC objects without `$basis`: the weights are used in the session only.
+- **Fix:** saving a file with a stored `$StringTrans` without a string run in the session wrote `$StringTrans` as NULL. It is now left unchanged.
+- **Tests:**
+  - Hutchinson against the exact diagonal (L12 sample): median deviation 5 % per row with 32 probes (`cargo test --release -p memrbcv-core weights -- --ignored`).
+  - Round trips on chain.qs2, L12-stomatoflip.qs2, Disco-Echino-Mf9-String.qs2 and memrbc.rds: energies unchanged; saving twice replaces `$weights_type`.
+  - Minimisation of an inserted L12 member with S: E/Es = 5.3335227 after 3 presses with physical / Hessian weights, after 10 with power 1; power 2: 5.69 after 30.
+
+### 60. Spicule count and spiculated areas in the tables
+
+- New columns: `spic_S_pct`, `trans_S_pct`, `nonsp_S_pct` (Ctrl+S, (H, α, β) mixture) and `spic_R_pct`, `trans_R_pct`, `nonsp_R_pct` (Ctrl+R, linked tips). Each is the area of the class in % of the shape's area, from `Regions::frac` on the display mesh.
+- Where they appear:
+  - console table (after `P`);
+  - `--overall-process` report and CSV (after `Nsp`);
+  - string profile and CSV, which now also have `Nsp`.
+- `Doc::region_pcts / region_cells / region_csv`; missing values print as NA. In the console table, a shape without a spicule result now prints NA in the spicule columns, so the columns stay aligned.
+- Cost: about 0.1 s per member (16 members of the Disco–Echino string: 2.4 s for the whole table).
