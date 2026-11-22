@@ -345,6 +345,7 @@ dependencies = [
 name = "memrbcv-view"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memrbcv-core",
  "windows-sys",
 ]

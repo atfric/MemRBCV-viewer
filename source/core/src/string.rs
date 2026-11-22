@@ -42,24 +42,6 @@ static THREADS_PER_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 /// threads per image of the string iterations (--threads-per-image; default 6)
 pub fn set_threads_per_image(k: usize) {
     THREADS_PER_IMAGE.store(k.max(1), std::sync::atomic::Ordering::Relaxed);
-    if k > 1 {
-        THREADS_PER_IMAGE_SAVED.store(k, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-static THREADS_PER_IMAGE_SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(6);
-
-/// Ctrl+O: switch between the set threads per image (default 6, or --threads-per-image) and 1 (one thread per
-/// image, all images side by side); returns the new value
-pub fn toggle_threads_per_image() -> usize {
-    use std::sync::atomic::Ordering::Relaxed;
-    let cur = threads_per_image();
-    let new = if cur == 1 { THREADS_PER_IMAGE_SAVED.load(Relaxed).max(2) } else { 1 };
-    if cur > 1 {
-        THREADS_PER_IMAGE_SAVED.store(cur, Relaxed);
-    }
-    THREADS_PER_IMAGE.store(new, Relaxed);
-    new
 }
 
 pub fn threads_per_image() -> usize {

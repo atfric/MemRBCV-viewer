@@ -468,3 +468,12 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - f = (x_j − x_1) / (x_N − x_1) along the current Shift+X axis (C0, normalised arc length s, or C). The member fraction is used where x is not usable (constant C0, unknown C). See `baseline_fracs`.
 - It applies to E in the string plot (kT axis and barrier follow) and to E/Es and Wb in the chain plot. Titles: "baseline energy (no clear physical interpretation)". There is no effect on tables or files.
 - Checked on the Disco–Echino string (C0 0 … 20, axes C0 and s) and on chain.qs2 (C0 1 … 1.6, axes C0 and C).
+
+### 65. Ctrl+O: watch a command-line string run in a window
+
+- The request "switch on screen by Ctrl+O" was first misread as a threads toggle in the window (step 63). That toggle is removed again; `--threads-per-image` stays.
+- `--string`, `--string-continue` and `--string-hsteps` now run in a worker thread (`string_work`), and the main thread waits.
+  - **Terminal key:** Ctrl+O typed in the terminal is read in raw key mode. Linux / macOS: `libc` termios with ICANON and ECHO off and ISIG on; the terminal is restored at the end, while the window is open, and on SIGINT / SIGTERM. Windows: `ReadConsoleInputW`. The key opens `run_window` on the main thread.
+  - **Shared state:** `ui::LiveRun` holds the current document, the result, the status, a cancel flag and the window's notifier. The worker publishes every iteration and every new document (refinement level). `View::start` attaches to it: the profile is shown live, the document is swapped at each level, and Esc sets the cancel flag.
+  - **Closing the window:** the run continues; Ctrl+O opens the window again. `--show` opens the window from the start.
+- Tested through a pseudo-terminal under Xvfb with `--string-hsteps 1,2` and `1,4` (Ctrl+O, live 17-image profile, Ctrl+Q): the run continued and saved its result.

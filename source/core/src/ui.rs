@@ -80,6 +80,64 @@ impl Notify {
 
 pub type Notifier = Arc<dyn Fn(Notify) + Send + Sync>;
 
+/// a string run started from the command line (--string, --string-continue, --string-hsteps) that a window can show
+/// while it runs: Ctrl+O in the terminal or --show opens it
+pub struct LiveRun {
+    /// the current document (a refinement level replaces it)
+    pub doc: Mutex<Arc<Doc>>,
+    pub result: Arc<Mutex<Option<crate::string::StringResult>>>,
+    pub status: Arc<Mutex<Option<String>>>,
+    /// set by Esc in the window: the run stops after the current iteration
+    pub cancel: Arc<AtomicBool>,
+    /// the open window's notifier (None: no window)
+    pub notifier: Mutex<Option<Notifier>>,
+    pub done: AtomicBool,
+}
+
+impl LiveRun {
+    pub fn new(doc: Arc<Doc>) -> Arc<LiveRun> {
+        Arc::new(LiveRun { doc: Mutex::new(doc), result: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(None)), cancel: Arc::new(AtomicBool::new(false)), notifier: Mutex::new(None), done: AtomicBool::new(false) })
+    }
+    fn notify(&self, n: Notify) {
+        let f = self.notifier.lock().unwrap().clone();
+        if let Some(f) = f {
+            f(n);
+        }
+    }
+    /// after every string iteration
+    pub fn publish(&self, r: &crate::string::StringResult, status: String) {
+        *self.result.lock().unwrap() = Some(r.clone());
+        *self.status.lock().unwrap() = Some(status);
+        self.notify(Notify::Status);
+    }
+    /// a new document (refinement level)
+    pub fn set_doc(&self, d: Arc<Doc>, status: String) {
+        *self.doc.lock().unwrap() = d;
+        *self.status.lock().unwrap() = Some(status);
+        self.notify(Notify::Status);
+    }
+    /// end of the run
+    pub fn finish(&self, msg: String) {
+        self.done.store(true, Ordering::Relaxed);
+        *self.status.lock().unwrap() = Some(msg);
+        self.notify(Notify::MinDone(usize::MAX));
+    }
+    pub fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+static LIVE: Mutex<Option<Arc<LiveRun>>> = Mutex::new(None);
+
+/// register (or clear) the command-line string run a window shows
+pub fn set_live(l: Option<Arc<LiveRun>>) {
+    *LIVE.lock().unwrap() = l;
+}
+
+pub fn live() -> Option<Arc<LiveRun>> {
+    LIVE.lock().unwrap().clone()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     Left,
@@ -227,6 +285,8 @@ pub struct View {
     rep_given: bool,
     /// stop a repeated minimisation after the current step (Esc)
     min_cancel: Arc<AtomicBool>,
+    /// a string run of the command line shown in this window (Ctrl+O in the terminal, --show)
+    live: Option<Arc<LiveRun>>,
     trace_cache: Option<(usize, Vec<crate::minimize::TraceRow>)>,
     message: Option<String>,
     px_per_unit: f64,
@@ -323,13 +383,32 @@ impl View {
             message: None,
             px_per_unit: 1.0,
             notifier: None,
+            live: None,
             last_size: (800, 600),
         }
     }
 
     /// set the notifier (posts background notifications to the UI thread) and start the background work
     pub fn start(&mut self, notifier: Notifier) {
-        self.notifier = Some(notifier);
+        self.notifier = Some(notifier.clone());
+        // a string run of the command line: show it live
+        if let Some(l) = live().filter(|l| !l.done.load(Ordering::Relaxed)) {
+            let d = l.doc.lock().unwrap().clone();
+            self.swap_doc(d);
+            self.string_live = l.result.clone();
+            self.min_status = l.status.clone();
+            self.min_cancel = l.cancel.clone();
+            self.min_busy = true;
+            self.min_job = None;
+            self.prefer_profile = true;
+            self.show_profile = true;
+            if let Some(r) = l.result.lock().unwrap().clone() {
+                self.string_cache = Some(r);
+            }
+            self.message = Some("string run of the command line \u{2013} Esc stops after the current iteration; closing the window lets the run continue in the terminal".into());
+            *l.notifier.lock().unwrap() = Some(notifier);
+            self.live = Some(l);
+        }
         self.refresh_trace();
         self.ensure_grad();
         self.start_prefetch();
@@ -473,10 +552,17 @@ impl View {
                     println!("{m}");
                     self.message = Some(m);
                 }
+                // a live string run of the command line refined its members: show the new document
+                if let Some(l) = self.live.clone() {
+                    let d = l.doc.lock().unwrap().clone();
+                    if !self.doc.as_ref().map_or(false, |x| Arc::ptr_eq(x, &d)) {
+                        self.swap_doc(d);
+                    }
+                }
                 if let Some(r) = self.string_live.lock().unwrap().take() {
                     self.string_cache = Some(r);
                 }
-                Resp::redraw()
+                Resp { redraw: true, title: self.live.is_some(), ..Default::default() }
             }
             Notify::MinStep(j) => {
                 self.step_t0 = Instant::now();
@@ -490,6 +576,14 @@ impl View {
                 Resp::redraw()
             }
             Notify::MinDone(j) => {
+                if j == usize::MAX {
+                    if let Some(l) = self.live.take() {
+                        let d = l.doc.lock().unwrap().clone();
+                        if !self.doc.as_ref().map_or(false, |x| Arc::ptr_eq(x, &d)) {
+                            self.swap_doc(d);
+                        }
+                    }
+                }
                 self.min_busy = false;
                 self.min_job = None;
                 if j == usize::MAX - 1 {
@@ -1183,6 +1277,24 @@ impl View {
         }
     }
 
+    /// show another document (a new or refined string): caches reset, first member selected
+    fn swap_doc(&mut self, d: Arc<Doc>) {
+        if let Some(c) = self.prefetch.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.doc = Some(d.clone());
+        self.pending.clear();
+        self.trace_cache = None;
+        self.tips_cache.clear();
+        self.tracks_cache = None;
+        self.elapsed_cache.clear();
+        self.scatter_cache = None;
+        self.playing = false;
+        self.string_cache = d.string_run.lock().unwrap().as_ref().map(|r| r.result.clone());
+        self.shape = 0;
+        self.main = 0;
+    }
+
     /// mode 0: continue the string, 1: new string from the end members, 2: refine (Ctrl+H), then `iters` iterations
     fn run_string_mode(&mut self, mode: u8, iters: usize) -> Resp {
         let new = mode != 0;
@@ -1195,21 +1307,8 @@ impl View {
         let doc = if new {
             match if mode == 2 { doc.refine_string() } else { doc.new_string(crate::string::string_images()) } {
                 Ok(d) => {
-                    if let Some(c) = self.prefetch.take() {
-                        c.store(true, Ordering::Relaxed);
-                    }
                     let d = Arc::new(d);
-                    self.doc = Some(d.clone());
-                    self.pending.clear();
-                    self.trace_cache = None;
-                    self.tips_cache.clear();
-                    self.tracks_cache = None;
-                    self.elapsed_cache.clear();
-                    self.scatter_cache = None;
-                    self.playing = false;
-                    self.string_cache = d.string_run.lock().unwrap().as_ref().map(|r| r.result.clone());
-                    self.shape = 0;
-                    self.main = 0;
+                    self.swap_doc(d.clone());
                     d
                 }
                 Err(e) => {
@@ -1862,18 +1961,6 @@ impl View {
                     Resp::redraw()
                 }
                 'C' => Resp { copy: Some(self.full_info()), ..Default::default() },
-                // Ctrl+O: string threads per image, set value (default 6) <-> 1
-                'O' if m.ctrl => {
-                    let k = crate::string::toggle_threads_per_image();
-                    let n = self.doc.as_ref().map_or(0, |d| d.n_shapes()).saturating_sub(2);
-                    let (pi, pt) = crate::string::parallel_layout(n.max(1));
-                    self.message = Some(format!(
-                        "string threads per image: {k} (Ctrl+O toggles) \u{2013} {n} inner image(s): {pi} at a time with {pt} thread(s) each ({} threads available)",
-                        crate::geom::total_threads()
-                    ));
-                    println!("{}", self.message.as_deref().unwrap_or(""));
-                    Resp::redraw()
-                }
                 'O' if self.top_level => Resp { open_dialog: true, ..Default::default() },
                 _ => Resp::none(),
             },

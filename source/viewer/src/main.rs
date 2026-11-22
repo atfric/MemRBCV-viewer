@@ -34,7 +34,9 @@ options
                      C0 + / - 0.05 (as Ctrl+Shift+A / Ctrl+A) and minimise it next; x<k> selects member k
                      for the following steps, e.g. --steps x19,5S,A,10N
   --save-object FILE with --steps: write the whole object with the new coefficients as qs2 (RData input: RData)
-  --show             with --steps: open the window afterwards (with the trace)
+  --show             with --steps: open the window afterwards (with the trace); with --string, --string-continue,
+                     --string-hsteps: show the run live in a window from the start (Ctrl+O in the terminal does
+                     it later; closing the window lets the run continue in the terminal)
   --save-rds FILE    with --steps: write the resulting coefficients as .rds (matrix [K, 3], attribute C0)
   --threads N        worker threads for energies, gradients and minimisation (default: all logical CPUs, at most
                      16; 0 = automatic). Applies to the window as well
@@ -106,7 +108,6 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
   k Ctrl+H: hierarchical string step: a new member (spline midpoint) between every two members, then k iterations
   Ctrl+B: baseline energy plot (C0 terms removed, right end brought to the left end, linear along the x axis)
-  Ctrl+O: string threads per image: --threads-per-image value (default 6) <-> 1
   Ctrl+0 / Ctrl+1 / Ctrl+4: Sobolev weights power 0 / 1 / 2 | Ctrl+2 (Shift: per degree l): from the Hessian
   diagonal at the current members | Ctrl+3: physical (bending + shear) weights; V saves them in $basis
   Ctrl+Q: quit (Esc only stops a running minimisation) | Alt+Q: tracks over steps / frames
@@ -477,10 +478,10 @@ fn run() -> i32 {
         }
     }
     if let Some((iters, new)) = o.string {
-        return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol, o.hsteps);
+        return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol, o.hsteps, &o);
     }
     if let Some(h) = o.hsteps {
-        return string_process(doc, &file, 0, false, o.string_images, o.string_climb, &o.string_tol, Some(h));
+        return string_process(doc, &file, 0, false, o.string_images, o.string_climb, &o.string_tol, Some(h), &o);
     }
     if let Some(cmd) = &o.overall {
         return overall_process(&doc, &file, cmd);
@@ -1054,12 +1055,50 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
 }
 
 /// --string / --string-continue: string iterations, then save the object and the energy profile
-fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n_inner: usize, climb: Option<bool>, tol: &memrbcv_core::string::StringTol, hsteps: Option<(usize, usize)>) -> i32 {
+/// --string / --string-continue / --string-hsteps: the run goes on in a worker thread; Ctrl+O in the terminal (or
+/// --show from the start) opens a window that shows it live; closing the window lets it continue in the terminal
+fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n_inner: usize, climb: Option<bool>, tol: &memrbcv_core::string::StringTol, hsteps: Option<(usize, usize)>, o: &Opts) -> i32 {
+    use memrbcv_core::ui::LiveRun;
+    let live = LiveRun::new(doc.clone());
+    memrbcv_core::ui::set_live(Some(live.clone()));
+    let (file2, tol2, l2) = (file.to_path_buf(), *tol, live.clone());
+    let worker = std::thread::spawn(move || {
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| string_work(doc, &file2, iters, new, n_inner, climb, &tol2, hsteps, &l2))).unwrap_or(1);
+        l2.finish(if code == 0 { "string run finished (see the terminal)".into() } else { "string run ended with an error (see the terminal)".into() });
+        code
+    });
+    let key = term_key::start();
+    let mut open = o.show && o.window;
+    loop {
+        if worker.is_finished() {
+            break;
+        }
+        if open || key.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            open = false;
+            term_key::pause();
+            let d = live.doc.lock().unwrap().clone();
+            gui::run_window(Some(d), o.field, 0, o.theta, o.phi, Some(file.to_path_buf()), o.plot);
+            *live.notifier.lock().unwrap() = None;
+            term_key::resume();
+            if !worker.is_finished() {
+                println!("window closed; the string run continues (Ctrl+O opens the window again)");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    term_key::stop();
+    memrbcv_core::ui::set_live(None);
+    worker.join().unwrap_or(1)
+}
+
+fn string_work(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n_inner: usize, climb: Option<bool>, tol: &memrbcv_core::string::StringTol, hsteps: Option<(usize, usize)>, live: &memrbcv_core::ui::LiveRun) -> i32 {
     let doc = if new {
         match doc.new_string(n_inner) {
             Ok(d) => {
                 println!("new string: {} images between member 1 and member {} of {} (C constraint off)", n_inner, doc.n_shapes(), doc.name);
-                Arc::new(d)
+                let d = Arc::new(d);
+                live.set_doc(d.clone(), format!("new string: {n_inner} images"));
+                d
             }
             Err(e) => {
                 eprintln!("error: --string: {e}");
@@ -1087,6 +1126,7 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
     println!("parallel: {pi} image(s) at a time with {pt} thread(s) each ({} threads available)", memrbcv_core::geom::total_threads());
     let progress = |_: &str| {};
     let after = |r: &memrbcv_core::string::StringResult| {
+        live.publish(r, format!("string iteration {} (command line run; Esc stops)", r.iterations));
         let (imax, emax) = r.e.iter().enumerate().fold((0, f64::NEG_INFINITY), |m, (i, &e)| if e > m.1 { (i, e) } else { m });
         let gmax = r.gperp.iter().copied().fold(0.0, f64::max);
         println!(
@@ -1112,7 +1152,7 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
     let mut r = None;
     // the plain run: a new string (also before a hierarchy), or --string-continue
     if new || hsteps.is_none() {
-        r = match doc.run_string(iters, climb, tol, &progress, &after, &|| false) {
+        r = match doc.run_string(iters, climb, tol, &progress, &after, &|| live.stopped()) {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1123,6 +1163,10 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
     // hierarchy: per level a new member between every two neighbours (spline), then k string iterations
     if let Some((levels, k)) = hsteps {
         for lev in 1..=levels {
+            if live.stopped() {
+                println!("stopped before level {lev}");
+                break;
+            }
             let n0 = doc.n_shapes();
             doc = match doc.refine_string() {
                 Ok(d) => Arc::new(d),
@@ -1133,7 +1177,8 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
             };
             let (pi, pt) = memrbcv_core::string::parallel_layout(doc.n_shapes().saturating_sub(2));
             println!("level {lev} / {levels}: {n0} -> {} members (spline midpoints), {k} string iterations ({pi} image(s) at a time with {pt} thread(s) each)", doc.n_shapes());
-            r = match doc.run_string(k, climb, tol, &progress, &after, &|| false) {
+            live.set_doc(doc.clone(), format!("level {lev} / {levels}: {n0} -> {} members", doc.n_shapes()));
+            r = match doc.run_string(k, climb, tol, &progress, &after, &|| live.stopped()) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -1169,3 +1214,129 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
     }
     0
 }
+
+/// Ctrl+O typed in the terminal during a command-line string run (raw key input on the console)
+#[cfg(unix)]
+mod term_key {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    static ORIG: Mutex<Option<libc::termios>> = Mutex::new(None);
+    static mut ORIG_SIG: Option<libc::termios> = None;
+
+    extern "C" fn on_signal(sig: libc::c_int) {
+        unsafe {
+            if let Some(t) = (*std::ptr::addr_of!(ORIG_SIG)).as_ref() {
+                libc::tcsetattr(0, libc::TCSANOW, t);
+            }
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+
+    fn raw() {
+        if let Some(t) = *ORIG.lock().unwrap() {
+            let mut r = t;
+            r.c_lflag &= !(libc::ICANON | libc::ECHO);
+            r.c_cc[libc::VMIN] = 1;
+            r.c_cc[libc::VTIME] = 0;
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &r);
+            }
+        }
+    }
+
+    /// start watching the terminal; the flag is set when Ctrl+O is typed
+    pub fn start() -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        unsafe {
+            if libc::isatty(0) != 1 {
+                return flag;
+            }
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) != 0 {
+                return flag;
+            }
+            *ORIG.lock().unwrap() = Some(t);
+            ORIG_SIG = Some(t);
+            libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        }
+        raw();
+        println!("(Ctrl+O: show the string run in a window)");
+        let f = flag.clone();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 1];
+            loop {
+                let n = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, 1) };
+                if n <= 0 {
+                    break;
+                }
+                if b[0] == 0x0F {
+                    f.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        flag
+    }
+    /// normal terminal while a window is open
+    pub fn pause() {
+        if let Some(t) = *ORIG.lock().unwrap() {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+    }
+    pub fn resume() {
+        raw();
+    }
+    pub fn stop() {
+        pause();
+    }
+}
+
+#[cfg(windows)]
+mod term_key {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT, LEFT_CTRL_PRESSED, RIGHT_CTRL_PRESSED, STD_INPUT_HANDLE};
+
+    pub fn start() -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut mode = 0u32;
+        if h.is_null() || unsafe { GetConsoleMode(h, &mut mode) } == 0 {
+            return flag;
+        }
+        println!("(Ctrl+O: show the string run in a window)");
+        let f = flag.clone();
+        let hv = h as usize;
+        std::thread::spawn(move || loop {
+            let mut rec: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            let mut n = 0u32;
+            if unsafe { ReadConsoleInputW(hv as _, &mut rec, 1, &mut n) } == 0 {
+                break;
+            }
+            if n == 1 && rec.EventType == KEY_EVENT as u16 {
+                let k = unsafe { rec.Event.KeyEvent };
+                if k.bKeyDown != 0 && k.wVirtualKeyCode == 0x4F && k.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0 {
+                    f.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        flag
+    }
+    pub fn pause() {}
+    pub fn resume() {}
+    pub fn stop() {}
+}
+
+#[cfg(not(any(unix, windows)))]
+mod term_key {
+    pub fn start() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+    pub fn pause() {}
+    pub fn resume() {}
+    pub fn stop() {}
+}
+
