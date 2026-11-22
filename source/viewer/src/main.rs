@@ -105,6 +105,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Shift+X: x axis of the plot (C0 / arc length s / C)
   Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
   k Ctrl+H: hierarchical string step: a new member (spline midpoint) between every two members, then k iterations
+  Ctrl+B: baseline energy plot (C0 terms removed, right end brought to the left end, linear along the x axis)
   Ctrl+O: string threads per image: --threads-per-image value (default 6) <-> 1
   Ctrl+0 / Ctrl+1 / Ctrl+4: Sobolev weights power 0 / 1 / 2 | Ctrl+2 (Shift: per degree l): from the Hessian
   diagonal at the current members | Ctrl+3: physical (bending + shear) weights; V saves them in $basis

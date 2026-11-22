@@ -461,3 +461,10 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - 7 images on 64 threads: 7 × 9;
   - 15 images on 64 threads: 10 × 6.
 - Ctrl+O switches between K (the `--threads-per-image` value) and 1 and prints the layout for the current string.
+
+### 64. Baseline energy plot (Ctrl+B)
+
+- Ctrl+B toggles `Ui.baseline`. The C0 terms are removed (as with Ctrl+N), then the line E_left + f (E_right − E_left) is subtracted, so the right end comes down to the left end's value.
+- f = (x_j − x_1) / (x_N − x_1) along the current Shift+X axis (C0, normalised arc length s, or C). The member fraction is used where x is not usable (constant C0, unknown C). See `baseline_fracs`.
+- It applies to E in the string plot (kT axis and barrier follow) and to E/Es and Wb in the chain plot. Titles: "baseline energy (no clear physical interpretation)". There is no effect on tables or files.
+- Checked on the Disco–Echino string (C0 0 … 20, axes C0 and s) and on chain.qs2 (C0 1 … 1.6, axes C0 and C).

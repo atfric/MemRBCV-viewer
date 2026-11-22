@@ -89,6 +89,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.17 | The spicule count and the spiculated / non-spiculated areas (Ctrl+S, Ctrl+R) in % as columns of the terminal tables and the CSV files. | `Nsp`, `spic_S_pct`, `trans_S_pct`, `nonsp_S_pct`, `spic_R_pct`, `trans_R_pct`, `nonsp_R_pct` in the console table, the `--overall-process` report and CSV, and the string profile and CSV |
 | 6.18 | Parallel string computation with many threads: a fixed number of threads per image (e.g. 6) and as many images in parallel as the threads allow. | `--threads-per-image K` (default 6; applies to `--string`, `--string-hsteps`, Ctrl+K, Ctrl+H); spare threads go to the images (one image: up to 16); Ctrl+O toggles K ↔ 1; total from `--threads N` or all logical CPUs |
 | 6.19 | Hierarchical string: insert new members between all members (spline-interpolated), each level followed by k string iterations (k required); n levels by `--string-hsteps n,k`; a key to start / repeat. | `--string-hsteps n,k`; k Ctrl+H (one level, k typed first); `Doc::refine_string`, `string::spline_midpoints` |
+| 6.20 | Baseline energy plot for strings between different C0, and the other Shift+X plots: after removing the C0 terms, both ends brought to the same (left) energy, the baseline subtraction interpolated linearly for the intermediates; toggle Ctrl+B; no clear physical interpretation. | Ctrl+B; linear along the current x axis (C0 / s / C); string plot (E) and chain plot (E/Es, Wb) |
 
 ## 7. Saving
 

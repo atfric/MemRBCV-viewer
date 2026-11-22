@@ -186,6 +186,9 @@ pub struct View {
     pub xaxis: u8,
     /// Ctrl+N: energies in the plot panel without the C0 terms −K_b C0 C + 1/2 K_b C0² A of the Helfrich energy
     pub minus_c0sq: bool,
+    /// Ctrl+B: baseline energy plot of a string (C0 terms removed, then a linear baseline over the arc length that
+    /// brings the right end to the left end's value)
+    pub baseline: bool,
     /// Ctrl+L / Ctrl+Shift+L: dry run of the GIF sweep (members to show, position, state to restore)
     dry: Option<(Vec<usize>, usize, (usize, usize, bool))>,
     /// message of the GIF writer thread
@@ -296,6 +299,7 @@ impl View {
             scatter: false,
             xaxis: 0,
             minus_c0sq: false,
+            baseline: false,
             dry: None,
             gif_done: Arc::new(Mutex::new(None)),
             string_cache: None,
@@ -1308,6 +1312,15 @@ impl View {
         }
     }
 
+    /// Ctrl+B: position of each member between the two ends along the current x axis (0 .. 1), for the linear
+    /// baseline; the member fraction where the x values are not usable (constant C0, unknown C)
+    fn baseline_fracs(&self, d: &Doc, n: usize, sr: Option<&crate::string::StringResult>) -> Vec<f64> {
+        let (x, _, member) = self.axis_values(d, n, sr);
+        let fr = |j: usize| j as f64 / (n - 1).max(1) as f64;
+        let ok = !member && n >= 2 && x[0].is_finite() && x[n - 1].is_finite() && (x[n - 1] - x[0]).abs() > 1e-12 * x[0].abs().max(1.0);
+        (0..n).map(|j| if ok && x[j].is_finite() { (x[j] - x[0]) / (x[n - 1] - x[0]) } else { fr(j) }).collect()
+    }
+
     /// energy profile of the string over the normalised arc length (instead of the chain plot over C0)
     fn draw_string_profile(&mut self, g: &mut Image, d: &Doc, r: &crate::string::StringResult, rect: (i32, i32, i32, i32), fh: i32, dark: bool) {
         let n = r.e.len();
@@ -1389,7 +1402,7 @@ impl View {
         let jm = r.e.iter().position(|&v| v == emax).unwrap_or(0);
         let barrier = emax - r.e[0].max(r.e[n - 1]);
         let gmax = r.gperp.iter().copied().fold(0.0, f64::max);
-        text(g, rx + 14, ry + 8, &format!("string: E{} (aJ), {} images, iteration {}{}", if self.minus_c0sq { " without C0 terms" } else { "" }, n, r.iterations, if r.converged { ", converged" } else { "" }), fsize, FontKind::Normal, fg, Align::Left);
+        text(g, rx + 14, ry + 8, &format!("string: {} (aJ), {} images, iteration {}{}", if self.baseline { "baseline energy (no clear physical interpretation)" } else if self.minus_c0sq { "E without C0 terms" } else { "E" }, n, r.iterations, if r.converged { ", converged" } else { "" }), fsize, FontKind::Normal, fg, Align::Left);
         let kt = crate::string::kt_aj();
         if r.iterations > 0 && r.d_barrier.is_finite() {
             text(
@@ -1822,6 +1835,15 @@ impl View {
                     self.minus_c0sq = !self.minus_c0sq;
                     Resp::redraw()
                 }
+                'B' if m.ctrl => {
+                    self.baseline = !self.baseline;
+                    self.message = Some(if self.baseline {
+                        "baseline energy plot (Ctrl+B)".into()
+                    } else {
+                        "baseline energy plot off".into()
+                    });
+                    Resp::redraw()
+                }
                 'N' => self.run_min(if m.shift { 'N' } else { 'n' }, count),
                 'X' if m.shift => {
                     self.xaxis = (self.xaxis + 1) % 3;
@@ -2103,13 +2125,25 @@ impl View {
         let n = d.n_shapes();
         // a string: this session's run, else the $StringTrans of the file (with the members' current energies)
         if let Some(mut sr) = self.string_cache.clone().filter(|sr| sr.e.len() == n).or_else(|| d.stored_string()) {
-            if self.minus_c0sq {
-                let es = d.set.as_ref().map(|s| s.par.es).unwrap_or(1.0);
+            let es = d.set.as_ref().map(|s| s.par.es).unwrap_or(1.0);
+            if self.minus_c0sq || self.baseline {
                 for j in 0..n {
                     let t = Self::c0_terms(d, j, sr.c.get(j).copied());
                     sr.e[j] -= t;
                     if j < sr.e_es.len() {
                         sr.e_es[j] -= t / es;
+                    }
+                }
+            }
+            if self.baseline && n >= 2 {
+                // linear baseline along the current x axis (Shift+X: C0, s, C) from the left end to the right end
+                let de = sr.e[n - 1] - sr.e[0];
+                let f = self.baseline_fracs(d, n, Some(&sr));
+                for j in 0..n {
+                    let s = f[j];
+                    sr.e[j] -= s * de;
+                    if j < sr.e_es.len() {
+                        sr.e_es[j] -= s * de / es;
                     }
                 }
             }
@@ -2136,8 +2170,9 @@ impl View {
         }
         let q = self.quantity;
         let es = d.set.as_ref().map(|s| s.par.es).unwrap_or(1.0);
-        let minus = self.minus_c0sq && (q == 0 || q == 1);
-        let vals: Vec<Option<f64>> = (0..n)
+        let base = self.baseline && (q == 0 || q == 1);
+        let minus = (self.minus_c0sq || base) && (q == 0 || q == 1);
+        let mut vals: Vec<Option<f64>> = (0..n)
             .map(|j| {
                 if q == 5 {
                     d.cached_spicules(j).map(|sp| sp.n as f64)
@@ -2150,6 +2185,17 @@ impl View {
                 }
             })
             .collect();
+        // Ctrl+B: both ends to the left end's value, linear along the current x axis (once both ends are known)
+        if base && n >= 2 {
+            if let (Some(a), Some(b)) = (vals[0], vals[n - 1]) {
+                let f = self.baseline_fracs(d, n, None);
+                for j in 0..n {
+                    if let Some(v) = vals[j].as_mut() {
+                        *v -= f[j] * (b - a);
+                    }
+                }
+            }
+        }
         let fin: Vec<f64> = vals.iter().flatten().copied().filter(|v| v.is_finite()).collect();
         let (mut lo, mut hi) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
         if !lo.is_finite() {
@@ -2228,7 +2274,7 @@ impl View {
             4 => "reduced volume v",
             _ => "number of spicules",
         };
-        let title = format!("{qname}{} along the chain{}", if minus { " without C0 terms" } else { "" }, if comp < n { format!("  ({comp} / {n})") } else { String::new() });
+        let title = format!("{qname}{} along the chain{}", if base { " baseline (no clear physical interpretation)" } else if minus { " without C0 terms" } else { "" }, if comp < n { format!("  ({comp} / {n})") } else { String::new() });
         text(g, rx + 14, ry + 8, &title, fsize, FontKind::Normal, fg, Align::Left);
         if !compact {
             text(g, rx + 14, ry + 8 + fh + 5, "click / drag: member \u{b7} E: quantity \u{b7} P: hide", ssize, FontKind::Normal, fg, Align::Left);
