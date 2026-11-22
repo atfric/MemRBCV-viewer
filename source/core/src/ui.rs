@@ -1840,6 +1840,18 @@ impl View {
                     Resp::redraw()
                 }
                 'C' => Resp { copy: Some(self.full_info()), ..Default::default() },
+                // Ctrl+O: string threads per image, set value (default 6) <-> 1
+                'O' if m.ctrl => {
+                    let k = crate::string::toggle_threads_per_image();
+                    let n = self.doc.as_ref().map_or(0, |d| d.n_shapes()).saturating_sub(2);
+                    let (pi, pt) = crate::string::parallel_layout(n.max(1));
+                    self.message = Some(format!(
+                        "string threads per image: {k} (Ctrl+O toggles) \u{2013} {n} inner image(s): {pi} at a time with {pt} thread(s) each ({} threads available)",
+                        crate::geom::total_threads()
+                    ));
+                    println!("{}", self.message.as_deref().unwrap_or(""));
+                    Resp::redraw()
+                }
                 'O' if self.top_level => Resp { open_dialog: true, ..Default::default() },
                 _ => Resp::none(),
             },

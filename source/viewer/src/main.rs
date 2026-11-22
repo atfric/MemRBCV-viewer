@@ -59,7 +59,8 @@ options
                      after --string N on the new string; writes <file>-hstring-nxk.qs2 and the profile .csv.
                      Key Ctrl+H in the window: one level, with the typed count as k (e.g. 50 Ctrl+H)
   --threads-per-image K  string iterations (--string, Ctrl+K): K threads per image and as many images side by
-                     side as the threads allow (--threads, else all logical CPUs); default 1 (serial images)
+                     side as the threads allow (--threads, else all logical CPUs); default 6; with fewer images the
+                     spare threads go to the images (one image: up to 16 threads)
   --temperature T    temperature in kelvin for energies in units of kT (default 298.15 K: kT = 0.004116 aJ)
   --string-images M  images inserted between the two ends for --string and for Ctrl+K in the window
                      (default 34, i.e. 36 members with the ends)
@@ -104,6 +105,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Shift+X: x axis of the plot (C0 / arc length s / C)
   Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
   k Ctrl+H: hierarchical string step: a new member (spline midpoint) between every two members, then k iterations
+  Ctrl+O: string threads per image: --threads-per-image value (default 6) <-> 1
   Ctrl+0 / Ctrl+1 / Ctrl+4: Sobolev weights power 0 / 1 / 2 | Ctrl+2 (Shift: per degree l): from the Hessian
   diagonal at the current members | Ctrl+3: physical (bending + shear) weights; V saves them in $basis
   Ctrl+Q: quit (Esc only stops a running minimisation) | Alt+Q: tracks over steps / frames

@@ -37,25 +37,46 @@ pub fn set_string_images(n: usize) {
     STRING_IMAGES.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
-static THREADS_PER_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static THREADS_PER_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(6);
 
-/// threads per image of the string iterations (--threads-per-image; default 1)
+/// threads per image of the string iterations (--threads-per-image; default 6)
 pub fn set_threads_per_image(k: usize) {
     THREADS_PER_IMAGE.store(k.max(1), std::sync::atomic::Ordering::Relaxed);
+    if k > 1 {
+        THREADS_PER_IMAGE_SAVED.store(k, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+static THREADS_PER_IMAGE_SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(6);
+
+/// Ctrl+O: switch between the set threads per image (default 6, or --threads-per-image) and 1 (one thread per
+/// image, all images side by side); returns the new value
+pub fn toggle_threads_per_image() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cur = threads_per_image();
+    let new = if cur == 1 { THREADS_PER_IMAGE_SAVED.load(Relaxed).max(2) } else { 1 };
+    if cur > 1 {
+        THREADS_PER_IMAGE_SAVED.store(cur, Relaxed);
+    }
+    THREADS_PER_IMAGE.store(new, Relaxed);
+    new
 }
 
 pub fn threads_per_image() -> usize {
     THREADS_PER_IMAGE.load(std::sync::atomic::Ordering::Relaxed).max(1)
 }
 
-/// (images computed side by side, threads per image) for `inner` inner images: as many images as
-/// total_threads / threads_per_image allows; with fewer images than that the spare threads go to the images
+/// (images computed side by side, threads per image) for `inner` inner images: each image gets at least
+/// threads_per_image threads (as far as available), and as many images run side by side as total /
+/// threads_per_image allows; with fewer images than that the spare threads go to the images (one evaluation uses
+/// at most max(16, threads_per_image) threads)
 pub fn parallel_layout(inner: usize) -> (usize, usize) {
     let total = crate::geom::total_threads().max(1);
-    let tpi = threads_per_image().min(total);
+    let k = threads_per_image();
+    let tpi = k.min(total);
     let nimg = (total / tpi).max(1).min(inner.max(1));
-    // e.g. 64 threads, 6 per image, 8 images: 8 x 8 threads instead of 8 x 6
-    let tpi = if nimg == inner && threads_per_image() > 1 { (total / nimg).max(tpi) } else { tpi };
+    // e.g. 1 inner image on 32 threads: 1 x 16 threads; 8 images, 6 per image, 64 threads: 8 x 8
+    let tpi = (total / nimg).max(tpi).min(k.max(16)).min(total);
     (nimg, tpi)
 }
 

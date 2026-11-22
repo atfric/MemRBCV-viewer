@@ -453,3 +453,11 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - `--string-images 7 --string 30`: 9 images, barrier 0.443054 aJ = 107.63 kT;
   - `--string-hsteps 2,3`: 9 → 17 → 33 images with the barrier unchanged and |dB| < 1.3e-4 kT per iteration;
   - Ctrl+H in the window: 9 → 17 images.
+
+### 63. Threads per image: default 6, spare threads, Ctrl+O
+
+- With few inner images (e.g. one member inserted), every image was computed with 1 thread. Now `parallel_layout` gives each image at least K threads (default K = 6, as far as available) and shares the spare threads among the images, at most max(16, K) per image.
+  - 1 inner image: 2 / 6 / 12 / 16 threads with 2 / 6 / 12 / 64 available;
+  - 7 images on 64 threads: 7 × 9;
+  - 15 images on 64 threads: 10 × 6.
+- Ctrl+O switches between K (the `--threads-per-image` value) and 1 and prints the layout for the current string.
