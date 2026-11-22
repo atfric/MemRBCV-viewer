@@ -37,6 +37,28 @@ pub fn set_string_images(n: usize) {
     STRING_IMAGES.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+static THREADS_PER_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// threads per image of the string iterations (--threads-per-image; default 1)
+pub fn set_threads_per_image(k: usize) {
+    THREADS_PER_IMAGE.store(k.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn threads_per_image() -> usize {
+    THREADS_PER_IMAGE.load(std::sync::atomic::Ordering::Relaxed).max(1)
+}
+
+/// (images computed side by side, threads per image) for `inner` inner images: as many images as
+/// total_threads / threads_per_image allows; with fewer images than that the spare threads go to the images
+pub fn parallel_layout(inner: usize) -> (usize, usize) {
+    let total = crate::geom::total_threads().max(1);
+    let tpi = threads_per_image().min(total);
+    let nimg = (total / tpi).max(1).min(inner.max(1));
+    // e.g. 64 threads, 6 per image, 8 images: 8 x 8 threads instead of 8 x 6
+    let tpi = if nimg == inner && threads_per_image() > 1 { (total / nimg).max(tpi) } else { tpi };
+    (nimg, tpi)
+}
+
 pub fn string_images() -> usize {
     STRING_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -295,6 +317,16 @@ impl StringRun {
         StringRun { images, c0, targets, alpha: vec![1e-3; n], result: StringResult::default(), nbb: 10, smooth_left: 0 }
     }
 
+    /// the BB step lengths per image (for carrying them over to a refined string)
+    pub fn alphas(&self) -> &[f64] {
+        &self.alpha
+    }
+    pub fn set_alphas(&mut self, a: Vec<f64>) {
+        if a.len() == self.images.len() {
+            self.alpha = a;
+        }
+    }
+
     /// a new string from two end shapes: `n_inner` images interpolated linearly in the coefficients after the
     /// second end has been rotated onto the first; C0 and targets interpolated as well
     pub fn from_ends(mm: &MinModel, a0: &[f64], a1: &[f64], c0: (f64, f64), t: ([f64; 2], [f64; 2]), n_inner: usize) -> StringRun {
@@ -424,14 +456,16 @@ impl StringRun {
         // no image moves farther than half the mean image spacing per iteration (keeps the path smooth)
         let l = self.arclen(mm);
         let step_cap = 0.5 * l[n - 1] / (n - 1) as f64;
-        progress(&format!("string: iteration {} ({} images)", self.result.iterations + 1, n - 2));
-        // the inner images in parallel, each with serial evaluations
+        let (pi, pt) = parallel_layout(n - 2);
+        progress(&format!("string: iteration {} ({} images, {pi} at a time with {pt} thread(s) each)", self.result.iterations + 1, n - 2));
+        // the inner images in parallel: total_threads / threads_per_image images at a time, each with
+        // threads_per_image threads per evaluation (default 1: serial evaluations)
         let next = std::sync::atomic::AtomicUsize::new(1);
         let out: Vec<std::sync::Mutex<Option<(Vec<f64>, f64, f64)>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-        let nt = crate::geom::nthreads().min(n - 2).max(1);
+        let (nt, tpi) = parallel_layout(n - 2);
         let (images, c0s, tg, alphas, nbb) = (&self.images, &self.c0, &self.targets, &self.alpha, self.nbb);
         let work = || {
-            crate::geom::serial(|| loop {
+            crate::geom::with_threads(tpi, || loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if j >= n - 1 {
                     break;
@@ -568,5 +602,68 @@ impl StringRun {
         let gmax = r.gperp.iter().copied().fold(0.0, f64::max);
         let emax = r.e.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         r.history.push([gmax, emax, f64::NAN, f64::NAN, f64::NAN]);
+    }
+}
+
+/// midpoints of the natural cubic spline through the points `y[i]` (vectors) at the parameters `t[i]` (strictly
+/// increasing): the value at (t[i] + t[i+1]) / 2 for every interval; two points give the mean
+pub fn spline_midpoints(t: &[f64], y: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = t.len();
+    let m = y.first().map_or(0, |v| v.len());
+    let h: Vec<f64> = (0..n.saturating_sub(1)).map(|i| t[i + 1] - t[i]).collect();
+    // second derivatives M (natural: M_0 = M_{n-1} = 0) from the tridiagonal system, all components at once
+    let mut mm = vec![vec![0.0; m]; n];
+    if n >= 3 && h.iter().all(|x| *x > 0.0) {
+        let k = n - 2;
+        let mut diag: Vec<f64> = (0..k).map(|i| 2.0 * (h[i] + h[i + 1])).collect();
+        let mut rhs: Vec<Vec<f64>> = (0..k).map(|i| (0..m).map(|c| 6.0 * ((y[i + 2][c] - y[i + 1][c]) / h[i + 1] - (y[i + 1][c] - y[i][c]) / h[i])).collect()).collect();
+        for i in 1..k {
+            let w = h[i] / diag[i - 1];
+            diag[i] -= w * h[i];
+            let (prev, cur) = rhs.split_at_mut(i);
+            for c in 0..m {
+                cur[0][c] -= w * prev[i - 1][c];
+            }
+        }
+        for i in (0..k).rev() {
+            for c in 0..m {
+                let up = if i + 1 < k { h[i + 1] * mm[i + 2][c] } else { 0.0 };
+                mm[i + 1][c] = (rhs[i][c] - up) / diag[i];
+            }
+        }
+    }
+    (0..n.saturating_sub(1))
+        .map(|i| (0..m).map(|c| 0.5 * (y[i][c] + y[i + 1][c]) - (mm[i][c] + mm[i + 1][c]) * h[i] * h[i] / 16.0).collect())
+        .collect()
+}
+
+
+#[cfg(test)]
+mod spline_tests {
+    use super::spline_midpoints;
+
+    #[test]
+    fn midpoints() {
+        // straight line: the means
+        let t = [0.0, 0.7, 1.5, 3.0];
+        let y: Vec<Vec<f64>> = t.iter().map(|&x| vec![2.0 * x + 1.0, -x]).collect();
+        for (i, m) in spline_midpoints(&t, &y).iter().enumerate() {
+            let x = 0.5 * (t[i] + t[i + 1]);
+            assert!((m[0] - (2.0 * x + 1.0)).abs() < 1e-12 && (m[1] + x).abs() < 1e-12);
+        }
+        // smooth curve, uneven parameters: much closer than the linear means
+        let t: Vec<f64> = (0..12).map(|i| (i as f64 * 0.31) + 0.02 * (i as f64).powi(2)).collect();
+        let y: Vec<Vec<f64>> = t.iter().map(|&x| vec![x.sin()]).collect();
+        let m = spline_midpoints(&t, &y);
+        let (mut es, mut el) = (0.0f64, 0.0f64);
+        for i in 1..t.len() - 2 {
+            let x = 0.5 * (t[i] + t[i + 1]);
+            es = es.max((m[i][0] - x.sin()).abs());
+            el = el.max((0.5 * (y[i][0] + y[i + 1][0]) - x.sin()).abs());
+        }
+        println!("inner intervals: spline error {es:.2e}, linear error {el:.2e}");
+        assert!(es < 0.05 * el);
+        // two points: the mean
+        assert_eq!(spline_midpoints(&[0.0, 1.0], &[vec![1.0], vec![3.0]]), vec![vec![2.0]]);
     }
 }

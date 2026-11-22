@@ -1031,6 +1031,88 @@ impl Doc {
         Ok(d)
     }
 
+    /// hierarchical refinement of a string (Ctrl+H, --string-hsteps): a new member between every two neighbouring
+    /// members, at the parameter midpoint of the natural cubic spline through the members over their arc length in
+    /// the W metric (each member rotated onto its predecessor first). Coefficients and C0 are spline-interpolated,
+    /// the Area / Volume targets are the means of the neighbours, and the new members are put back onto them.
+    /// N members become 2N - 1; the BB step lengths of a running string are carried over.
+    pub fn refine_string(&self) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if s.chain_nodes.is_none() && s.conv.is_none() {
+            return Err("a string needs a MemChain or MemRBC 0.7.0 object".into());
+        }
+        let n = s.n;
+        if n < 2 {
+            return Err("a string needs at least 2 members".into());
+        }
+        if let Some(b) = self.chain_off.as_ref().and_then(|c| c.blocked.clone()) {
+            return Err(format!("the chain cannot be written back with new members: {b}"));
+        }
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
+        // members rotated onto their predecessors, arc length in the W metric
+        let mut img: Vec<Vec<f64>> = Vec::with_capacity(n);
+        let mut t = vec![0.0; n];
+        for j in 0..n {
+            let a = self.coef(j).ok_or("no coefficients")?;
+            let a = match img.last() {
+                Some(p) => string::rotate(&a, &string::best_rotation(mm, p, &a), mm.ai),
+                None => a.to_vec(),
+            };
+            if j > 0 {
+                let d: Vec<f64> = a.iter().zip(&img[j - 1]).map(|(x, y)| x - y).collect();
+                t[j] = t[j - 1] + mm.nw(&d);
+                if !(t[j] > t[j - 1]) {
+                    return Err(format!("members {} and {} coincide", j, j + 1));
+                }
+            }
+            img.push(a);
+        }
+        // spline through coefficients and C0 together
+        let y: Vec<Vec<f64>> = (0..n).map(|j| img[j].iter().copied().chain(std::iter::once(self.c0(j))).collect()).collect();
+        let mids = string::spline_midpoints(&t, &y);
+        let tg: Vec<[f64; 2]> = (0..n).map(|j| s.targets[j].unwrap_or_else(|| { let e = mm.energy_only(&img[j], self.c0(j)); [e.area, e.volume] })).collect();
+        let mut new: Vec<(Vec<f64>, f64, [f64; 2])> = Vec::with_capacity(n - 1);
+        for (i, m) in mids.into_iter().enumerate() {
+            let c0 = m[m.len() - 1];
+            let target = [0.5 * (tg[i][0] + tg[i + 1][0]), 0.5 * (tg[i][1] + tg[i + 1][1])];
+            let a = mm.consiter(m[..m.len() - 1].to_vec(), c0, &target, 5, 1e-11);
+            new.push((a, c0, target));
+        }
+        // insert from the back so that the positions before stay valid
+        let mut d: Option<Doc> = None;
+        for i in (0..n - 1).rev() {
+            let (a, c0, target) = new[i].clone();
+            let nd = match &d {
+                Some(x) => x.with_member(i + 1, a, c0, Some(target)),
+                None => self.with_member(i + 1, a, c0, Some(target)),
+            };
+            d = Some(nd);
+        }
+        let mut d = d.unwrap();
+        // the old members in the aligned frame (rotations do not change the energy)
+        for j in 1..n {
+            d.set_coef(2 * j, Some(img[j].clone()));
+        }
+        d.c_constraint = false;
+        d.replace_stringtrans = true;
+        let images: Vec<Vec<f64>> = (0..2 * n - 1).map(|j| d.coef(j).unwrap_or_default()).collect();
+        let c0s: Vec<f64> = (0..2 * n - 1).map(|j| d.c0(j)).collect();
+        let targets: Vec<[f64; 2]> = (0..2 * n - 1).map(|j| if j % 2 == 0 { tg[j / 2] } else { new[j / 2].2 }).collect();
+        let mut run = string::StringRun::new(images, c0s, targets);
+        if let Some(old) = self.string_run.lock().unwrap().as_ref().filter(|r| r.images.len() == n) {
+            let oa = old.alphas();
+            run.set_alphas((0..2 * n - 1).map(|j| if j % 2 == 0 { oa[j / 2] } else { (oa[j / 2] * oa[j / 2 + 1]).sqrt() }).collect());
+            run.result.iterations = old.result.iterations;
+            run.result.history = old.result.history.clone();
+        } else if let Some(st) = s.string_trans.as_ref() {
+            run.result.iterations = st.iterations;
+        }
+        run.update_result(mm, vec![0.0; 2 * n - 1]);
+        *d.string_run.lock().unwrap() = Some(run);
+        Ok(d)
+    }
+
     /// run at most `iters` string iterations on the members, until the convergence criterion `tol` holds;
     /// climbing image: `climb` Some(true) always, Some(false) never, None (auto): without until the path is
     /// stationary (or half the iterations are used), then with it until the saddle has converged too; the

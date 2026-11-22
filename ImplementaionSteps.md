@@ -430,3 +430,26 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - string profile and CSV, which now also have `Nsp`.
 - `Doc::region_pcts / region_cells / region_csv`; missing values print as NA. In the console table, a shape without a spicule result now prints NA in the spicule columns, so the columns stay aligned.
 - Cost: about 0.1 s per member (16 members of the Disco–Echino string: 2.4 s for the whole table).
+
+### 61. Threads per image for the string method
+
+- `--threads-per-image K`: each string image's BB block runs with K threads per evaluation (`geom::with_threads`, a thread-local replacing the serial flag), and total / K images at a time (`string::parallel_layout`). The total comes from `geom::total_threads`: `--threads N`, else all logical CPUs, not limited to 16.
+- With fewer inner images than total / K, the spare threads go to the images. Default K = 1, which keeps the previous behaviour (serial images), except that more than 16 CPUs are now used.
+- The layout is printed at the start of `--string` and shown in the window's progress line.
+- Results are identical for the layouts 2 × 1, 1 × 2 and 10 × 6 (2 iterations on the Disco–Echino string). No speed-up could be measured in the 2-core build environment.
+
+### 62. Hierarchical string (--string-hsteps n,k, Ctrl+H)
+
+- `string::spline_midpoints`: natural cubic spline, one tridiagonal solve for all components, value at the parameter midpoint of every interval. Unit test: exact for straight lines; 2.1e-3 against 5.9e-2 for the linear means on sin over uneven parameters.
+- `Doc::refine_string`, for N members giving 2N − 1:
+  - members rotated onto their predecessors (Horn) and the W arc length as parameter;
+  - coefficients and C0 spline-interpolated; targets the neighbours' means;
+  - constraint restoration (5 passes, 1e-11);
+  - members inserted from the back (`with_member`);
+  - a new `StringRun` with the BB step lengths carried over (geometric mean for new images) and the iteration count / history continued.
+- **CLI** `--string-hsteps n,k` (k required): n × (refine, k iterations). It works on the current members, or after `--string N`. Output `<file>-hstring-nxk.qs2` / `<file>-string-N-hnxk.qs2` and the profile CSV.
+- **Window:** k Ctrl+H runs one level, then k iterations (`run_string_mode(2, k)`). Without a count, a message asks for it.
+- **Test** (L12 stomatocyte flip):
+  - `--string-images 7 --string 30`: 9 images, barrier 0.443054 aJ = 107.63 kT;
+  - `--string-hsteps 2,3`: 9 → 17 → 33 images with the barrier unchanged and |dB| < 1.3e-4 kT per iteration;
+  - Ctrl+H in the window: 9 → 17 images.

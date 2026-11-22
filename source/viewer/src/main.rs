@@ -53,6 +53,13 @@ options
                      power1, power2 (wf = (4/(l^2(l+1)^2))^p), physical (bending + shear stiffness per degree l),
                      hessian / hessian-l (diagonal of the Hessian of the Lagrangian at the current members and C0,
                      32 Hutchinson probes per member, per row (l,m) / per degree l); keys Ctrl+0..Ctrl+4 in the window
+  --string-hsteps n,k  hierarchical string: n levels; each puts a new member between every two neighbouring
+                     members (natural cubic spline over the W arc length, coefficients and C0; N -> 2N-1 members)
+                     and then runs k string iterations (k required). On the current members (a string file), or
+                     after --string N on the new string; writes <file>-hstring-nxk.qs2 and the profile .csv.
+                     Key Ctrl+H in the window: one level, with the typed count as k (e.g. 50 Ctrl+H)
+  --threads-per-image K  string iterations (--string, Ctrl+K): K threads per image and as many images side by
+                     side as the threads allow (--threads, else all logical CPUs); default 1 (serial images)
   --temperature T    temperature in kelvin for energies in units of kT (default 298.15 K: kT = 0.004116 aJ)
   --string-images M  images inserted between the two ends for --string and for Ctrl+K in the window
                      (default 34, i.e. 36 members with the ends)
@@ -96,6 +103,7 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Ctrl+N: plot energies without the C0 terms -K_b C0 C + 1/2 K_b C0^2 A (column E_wo_C0 in the tables)
   Shift+X: x axis of the plot (C0 / arc length s / C)
   Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
+  k Ctrl+H: hierarchical string step: a new member (spline midpoint) between every two members, then k iterations
   Ctrl+0 / Ctrl+1 / Ctrl+4: Sobolev weights power 0 / 1 / 2 | Ctrl+2 (Shift: per degree l): from the Hessian
   diagonal at the current members | Ctrl+3: physical (bending + shear) weights; V saves them in $basis
   Ctrl+Q: quit (Esc only stops a running minimisation) | Alt+Q: tracks over steps / frames
@@ -140,10 +148,11 @@ pub struct Opts {
     pub string_climb: Option<bool>,
     pub string_tol: memrbcv_core::string::StringTol,
     pub weights: Option<memrbcv_core::minimize::Weights>,
+    pub hsteps: Option<(usize, usize)>,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -184,6 +193,10 @@ fn parse_args() -> Result<Opts, String> {
                 o.window = false;
             }
             "--steps" => o.steps = Some(val(&mut i)?),
+            "--threads-per-image" => {
+                let k: usize = val(&mut i)?.parse().map_err(|_| "--threads-per-image K (1, 2, ...)")?;
+                memrbcv_core::string::set_threads_per_image(k);
+            }
             "--threads" => {
                 let n: usize = val(&mut i)?.parse().map_err(|_| "--threads N (1, 2, ...; 0 = automatic)")?;
                 memrbcv_core::geom::set_nthreads(n);
@@ -200,6 +213,16 @@ fn parse_args() -> Result<Opts, String> {
             "--overall-command" => o.overall = Some(val(&mut i)?),
             "--keep" => o.keep = Some(val(&mut i)?),
             "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
+            "--string-hsteps" => {
+                let v = val(&mut i)?;
+                let e = "--string-hsteps n,k (n levels of insertions, each followed by k string iterations; k is required)";
+                let (a, b) = v.split_once(',').ok_or(e)?;
+                let (n, k): (usize, usize) = (a.trim().parse().map_err(|_| e)?, b.trim().parse().map_err(|_| e)?);
+                if n == 0 || k == 0 {
+                    return Err(e.into());
+                }
+                o.hsteps = Some((n, k));
+            }
             "--string-continue" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string-continue N (iterations)")?, false)),
             "--string-climb" => {
                 o.string_climb = match val(&mut i)?.as_str() {
@@ -435,7 +458,7 @@ fn run() -> i32 {
         }
     }
     if !o.insert_after.is_empty() || o.keep.is_some() || o.weights.is_some() {
-        if o.steps.is_none() && o.overall.is_none() && o.string.is_none() {
+        if o.steps.is_none() && o.overall.is_none() && o.string.is_none() && o.hsteps.is_none() {
             if let Some(f) = &o.save_object {
                 return match doc.save_object(f) {
                     Ok(_) => {
@@ -451,7 +474,10 @@ fn run() -> i32 {
         }
     }
     if let Some((iters, new)) = o.string {
-        return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol);
+        return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol, o.hsteps);
+    }
+    if let Some(h) = o.hsteps {
+        return string_process(doc, &file, 0, false, o.string_images, o.string_climb, &o.string_tol, Some(h));
     }
     if let Some(cmd) = &o.overall {
         return overall_process(&doc, &file, cmd);
@@ -1025,7 +1051,7 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
 }
 
 /// --string / --string-continue: string iterations, then save the object and the energy profile
-fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n_inner: usize, climb: Option<bool>, tol: &memrbcv_core::string::StringTol) -> i32 {
+fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n_inner: usize, climb: Option<bool>, tol: &memrbcv_core::string::StringTol, hsteps: Option<(usize, usize)>) -> i32 {
     let doc = if new {
         match doc.new_string(n_inner) {
             Ok(d) => {
@@ -1042,13 +1068,20 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
     };
     let base = doc.tagged_path(file);
     let stem = base.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
-    let mut out = base.with_file_name(format!("{stem}-string-{iters}.{}", doc.object_ext()));
+    let tag = match (hsteps, new) {
+        (Some((n, k)), true) => format!("string-{iters}-h{n}x{k}"),
+        (Some((n, k)), false) => format!("hstring-{n}x{k}"),
+        (None, _) => format!("string-{iters}"),
+    };
+    let mut out = base.with_file_name(format!("{stem}-{tag}.{}", doc.object_ext()));
     let mut k = 2;
     while out.exists() {
-        out = base.with_file_name(format!("{stem}-string-{iters}-{k}.{}", doc.object_ext()));
+        out = base.with_file_name(format!("{stem}-{tag}-{k}.{}", doc.object_ext()));
         k += 1;
     }
     let t0 = std::time::Instant::now();
+    let (pi, pt) = memrbcv_core::string::parallel_layout(doc.n_shapes().saturating_sub(2));
+    println!("parallel: {pi} image(s) at a time with {pt} thread(s) each ({} threads available)", memrbcv_core::geom::total_threads());
     let progress = |_: &str| {};
     let after = |r: &memrbcv_core::string::StringResult| {
         let (imax, emax) = r.e.iter().enumerate().fold((0, f64::NEG_INFINITY), |m, (i, &e)| if e > m.1 { (i, e) } else { m });
@@ -1072,13 +1105,41 @@ fn string_process(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool
             t0.elapsed().as_secs_f64()
         );
     };
-    let r = match doc.run_string(iters, climb, tol, &progress, &after, &|| false) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
+    let mut doc = doc;
+    let mut r = None;
+    // the plain run: a new string (also before a hierarchy), or --string-continue
+    if new || hsteps.is_none() {
+        r = match doc.run_string(iters, climb, tol, &progress, &after, &|| false) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+    }
+    // hierarchy: per level a new member between every two neighbours (spline), then k string iterations
+    if let Some((levels, k)) = hsteps {
+        for lev in 1..=levels {
+            let n0 = doc.n_shapes();
+            doc = match doc.refine_string() {
+                Ok(d) => Arc::new(d),
+                Err(e) => {
+                    eprintln!("error: --string-hsteps: {e}");
+                    return 1;
+                }
+            };
+            let (pi, pt) = memrbcv_core::string::parallel_layout(doc.n_shapes().saturating_sub(2));
+            println!("level {lev} / {levels}: {n0} -> {} members (spline midpoints), {k} string iterations ({pi} image(s) at a time with {pt} thread(s) each)", doc.n_shapes());
+            r = match doc.run_string(k, climb, tol, &progress, &after, &|| false) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
         }
-    };
+    }
+    let Some(r) = r else { return 1 };
     let kt = memrbcv_core::string::kt_aj();
     let e_ref = r.e[0].min(*r.e.last().unwrap_or(&r.e[0]));
     let emax = r.e.iter().copied().fold(f64::NEG_INFINITY, f64::max);

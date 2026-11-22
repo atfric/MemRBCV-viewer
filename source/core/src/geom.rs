@@ -422,25 +422,41 @@ pub fn set_nthreads(n: usize) {
 }
 
 thread_local! {
-    /// evaluations on this thread run serially (set by callers that parallelise over shapes themselves)
-    static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// worker threads of the evaluations on this thread (0: global setting); set by callers that parallelise over
+    /// shapes themselves
+    static LOCAL_NT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// run `f` with serial evaluations on the current thread
 pub fn serial<R>(f: impl FnOnce() -> R) -> R {
-    SERIAL.with(|s| s.set(true));
+    with_threads(1, f)
+}
+
+/// run `f` with `k` worker threads per evaluation on the current thread
+pub fn with_threads<R>(k: usize, f: impl FnOnce() -> R) -> R {
+    let old = LOCAL_NT.with(|s| s.replace(k.max(1)));
     let r = f();
-    SERIAL.with(|s| s.set(false));
+    LOCAL_NT.with(|s| s.set(old));
     r
 }
 
 /// worker threads used per evaluation
 pub fn nthreads() -> usize {
-    if SERIAL.with(|s| s.get()) {
-        return 1;
+    let l = LOCAL_NT.with(|s| s.get());
+    if l > 0 {
+        return l;
     }
     match NTHREADS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16),
+        n => n,
+    }
+}
+
+/// all threads available to work that runs several evaluations side by side (--threads, else all logical CPUs,
+/// without the limit of 16 of a single evaluation)
+pub fn total_threads() -> usize {
+    match NTHREADS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         n => n,
     }
 }

@@ -150,6 +150,11 @@ This is a port of MemRBC.CUDA's chain minimisers to the CPU. Each member is mini
 - **Deterministic results:** each chunk sums its own contributions; the chunk sums are then added in chunk order. The result therefore does not depend on which thread computed which chunk.
 - **Threads per call:** the threads live for one evaluation (`std::thread::scope`), and the calling thread works as one of them. There is no global thread pool.
 - **Number of threads:** by default all logical CPUs, at most 16. `--threads N` sets it, e.g. `--threads 4`; `0` means automatic. This applies to the command-line runs and to the window. Measured in the 2-core build environment for one S step: 16.9 s with 1 thread, 9.7 s with 2.
+- **String iterations:** the inner images are relaxed side by side, each image's 10 BB steps by one worker.
+  - `--threads-per-image K` (default 1) sets K threads per evaluation in each worker, through a thread-local override (`geom::with_threads`; `serial` is K = 1).
+  - The number of workers is total / K, at most the number of inner images. The total is `--threads N`, else all logical CPUs, without the limit of 16 of a single evaluation (`geom::total_threads`).
+  - With more threads than images × K, K is raised to total / images.
+  - Each image's evaluations are independent of the layout, so the results are the same for every layout (checked: 2 × 1, 1 × 2, 10 × 6).
 
 ### Background work in the window (`ui.rs`)
 

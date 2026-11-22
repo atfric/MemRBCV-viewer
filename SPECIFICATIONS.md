@@ -87,6 +87,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.15 | A saved string shows its energy profile again when reopened. | `$StringTrans` read on opening; string plot with the members' current energies; C constraint off |
 | 6.16 | A key to compute the Sobolev weights de novo: power 1, no weights, physical weights from the Hessian, and others. | Ctrl+0 power 0 (wf = 1), Ctrl+1 power 1, Ctrl+2 Hessian diagonal (Ctrl+Shift+2 per degree l), Ctrl+3 physical (bending + shear), Ctrl+4 power 2; `--weights …`; saved in `$basis` (plain digits stay repeat counts) |
 | 6.17 | The spicule count and the spiculated / non-spiculated areas (Ctrl+S, Ctrl+R) in % as columns of the terminal tables and the CSV files. | `Nsp`, `spic_S_pct`, `trans_S_pct`, `nonsp_S_pct`, `spic_R_pct`, `trans_R_pct`, `nonsp_R_pct` in the console table, the `--overall-process` report and CSV, and the string profile and CSV |
+| 6.18 | Parallel string computation with many threads: a fixed number of threads per image (e.g. 6) and as many images in parallel as the threads allow. | `--threads-per-image K` (applies to `--string` and Ctrl+K); total from `--threads N` or all logical CPUs |
+| 6.19 | Hierarchical string: insert new members between all members (spline-interpolated), each level followed by k string iterations (k required); n levels by `--string-hsteps n,k`; a key to start / repeat. | `--string-hsteps n,k`; k Ctrl+H (one level, k typed first); `Doc::refine_string`, `string::spline_midpoints` |
 
 ## 7. Saving
 

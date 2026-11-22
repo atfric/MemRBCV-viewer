@@ -1164,13 +1164,32 @@ impl View {
     /// Ctrl+K (new string from the first and the last member, 34 images) / Ctrl+Shift+K (continue): `iters` string
     /// iterations in the background; the energy profile over the arc length is shown and updated per iteration
     fn run_string(&mut self, new: bool, iters: usize) -> Resp {
+        self.run_string_mode(if new { 1 } else { 0 }, iters)
+    }
+
+    /// Ctrl+H: one level of the hierarchical string: a new member between every two neighbours (spline midpoints),
+    /// then `k` string iterations; k is the typed count and required (e.g. 50 Ctrl+H)
+    fn run_hstep(&mut self, k: Option<usize>) -> Resp {
+        match k {
+            Some(k) if k > 0 => self.run_string_mode(2, k),
+            _ => {
+                self.message = Some("Ctrl+H: type the number of string iterations first, e.g. 50 Ctrl+H (one level: a new member between every two members, then 50 iterations)".into());
+                Resp::redraw()
+            }
+        }
+    }
+
+    /// mode 0: continue the string, 1: new string from the end members, 2: refine (Ctrl+H), then `iters` iterations
+    fn run_string_mode(&mut self, mode: u8, iters: usize) -> Resp {
+        let new = mode != 0;
         let Some(doc) = self.doc.clone() else { return Resp::none() };
         if self.min_busy {
             self.message = Some("a minimisation step is still running".into());
             return Resp::redraw();
         }
+        let n0 = doc.n_shapes();
         let doc = if new {
-            match doc.new_string(crate::string::string_images()) {
+            match if mode == 2 { doc.refine_string() } else { doc.new_string(crate::string::string_images()) } {
                 Ok(d) => {
                     if let Some(c) = self.prefetch.take() {
                         c.store(true, Ordering::Relaxed);
@@ -1190,7 +1209,7 @@ impl View {
                     d
                 }
                 Err(e) => {
-                    self.message = Some(format!("cannot set up a string: {e}"));
+                    self.message = Some(format!("cannot {}: {e}", if mode == 2 { "refine the string" } else { "set up a string" }));
                     return Resp::redraw();
                 }
             }
@@ -1202,7 +1221,11 @@ impl View {
         self.min_busy = true;
         self.min_job = None;
         self.min_cancel.store(false, Ordering::Relaxed);
-        self.message = Some(format!("string: {iters} iterations on {} images (Esc: stop after the current iteration)", doc.n_shapes()));
+        self.message = Some(format!(
+            "{}string: {iters} iterations on {} images (Esc: stop after the current iteration)",
+            if mode == 2 { format!("refined: {n0} \u{2192} {} members (spline midpoints); ", doc.n_shapes()) } else { String::new() },
+            doc.n_shapes()
+        ));
         *self.min_status.lock().unwrap() = Some("string: starting ...".into());
         let status = self.min_status.clone();
         let cancel = self.min_cancel.clone();
@@ -1786,6 +1809,8 @@ impl View {
                 '2' if m.ctrl => self.run_weights(crate::minimize::Weights::Hessian { nprobe: 32, per_l: m.shift, floor: 1e-3, c0: Vec::new() }),
                 '3' if m.ctrl => self.run_weights(crate::minimize::Weights::Physical { c: 1.0, c0: 1.0 }),
                 '4' if m.ctrl => self.run_weights(crate::minimize::Weights::Power(2.0)),
+                // Ctrl+H: hierarchical string, one level (typed count: iterations, required)
+                'H' if m.ctrl => self.run_hstep(if self.rep_given { Some(count as usize) } else { None }),
                 'K' if m.ctrl => self.run_string(!m.shift, if self.rep_given { count as usize } else { 200 }),
                 'R' if m.ctrl => self.toggle_regions(2),
                 'V' => self.save_object(),

@@ -226,6 +226,15 @@ Implemented in `source/core/src/string.rs`. The path between two fixed end shape
 6. **Reparametrisation.** As in the simplified string method [28], the images are redistributed to equal arc length by piecewise linear interpolation of the coefficients along the polygon. With a climbing image, the images are equally spaced on either side of it.
 7. **Restoration.** Area and Volume of the inner images are restored by constraint iteration (section 2.3).
 
+**Hierarchical refinement** (Ctrl+H, `--string-hsteps n,k`). N members become 2N − 1 as follows:
+
+- **Midpoints:** a new member is put between every two neighbours, at the midpoint (t_i + t_{i+1})/2 of the natural cubic spline through the members. The parameter t is the W arc length; each member is rotated onto its predecessor first. Coefficients and C0 are interpolated together, with S(mid) = (y_i + y_{i+1})/2 − (M_i + M_{i+1}) h_i²/16, where M are the spline's second derivatives from one tridiagonal solve for all components.
+- **Constraints:** the new members get the mean Area / Volume targets of their neighbours and are restored onto them (5 constraint passes).
+- **Step lengths:** each new image takes the geometric mean of its neighbours' BB step lengths.
+- **Iterations:** k string iterations follow; the climbing image is chosen anew in each level.
+
+Coarse strings converge in few, cheap iterations, and the refined members start almost on the path: the profile changed by less than 1 kT RMS right after an insertion in the example below.
+
 **Convergence criterion** (`StringTol`; `--string-tol B,P,G,W`). The run stops when, for W = 5 iterations in a row:
 1. the barrier (highest image above the higher end) changes by less than B = 10⁻³ kT;
 2. the energy profile changes by less than P = 0.1 kT RMS over the non-climbing inner images. Each image's new energy is compared with the old profile E(s) interpolated at its new arc length, so sliding along the path (from the reparametrisation) does not count;
