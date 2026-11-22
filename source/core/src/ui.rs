@@ -1290,7 +1290,8 @@ impl View {
         self.elapsed_cache.clear();
         self.scatter_cache = None;
         self.playing = false;
-        self.string_cache = d.string_run.lock().unwrap().as_ref().map(|r| r.result.clone());
+        // never wait for a running string (its state is outside the document while it iterates)
+        self.string_cache = d.string_run.try_lock().ok().and_then(|g| g.as_ref().map(|r| r.result.clone()));
         self.shape = 0;
         self.main = 0;
     }

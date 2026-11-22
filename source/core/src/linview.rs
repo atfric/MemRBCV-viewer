@@ -269,6 +269,7 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
         let mut fresh = false;
         if dirty && w > 0 && h > 0 {
             let img = v.paint(w, h);
+
             buf = img.px;
             dirty = false;
             fresh = true;

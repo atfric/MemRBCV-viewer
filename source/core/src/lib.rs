@@ -1120,14 +1120,17 @@ impl Doc {
     pub fn run_string(&self, iters: usize, climb: Option<bool>, tol: &string::StringTol, progress: &dyn Fn(&str), after: &dyn Fn(&string::StringResult), stop: &dyn Fn() -> bool) -> Result<string::StringResult, String> {
         let mm_arc = self.min_model().ok_or("no minimisation model")?;
         let mm = &*mm_arc;
-        let mut g = self.string_run.lock().unwrap();
+        // the run state is taken out of the document while iterating, so that the window (which reads the
+        // document) is never blocked by the lock during a long run; it is put back at the end
+        let taken = self.string_run.lock().unwrap().take();
+        let mut g = taken;
         if g.is_none() {
             // continue on the current members
             let s = self.set.as_ref().map_err(|e| e.clone())?;
             let n = s.n;
             let images: Vec<Vec<f64>> = (0..n).map(|j| self.coef(j).unwrap_or_default()).collect();
             let targets: Vec<[f64; 2]> = (0..n).map(|j| s.targets[j].unwrap_or_else(|| { let e = mm.energy_only(&images[j], self.c0(j)); [e.area, e.volume] })).collect();
-            *g = Some(string::StringRun::new(images, (0..n).map(|j| self.c0(j)).collect(), targets));
+            g = Some(string::StringRun::new(images, (0..n).map(|j| self.c0(j)).collect(), targets));
         }
         let run = g.as_mut().unwrap();
         run.result.converged = false;
@@ -1159,7 +1162,9 @@ impl Doc {
                 break;
             }
         }
-        Ok(run.result.clone())
+        let r = run.result.clone();
+        *self.string_run.lock().unwrap() = g;
+        Ok(r)
     }
 
     /// a MemRBC 0.7.0 object (read as a chain) as a MemChain object, as MemRBC.CUDA Chain_from_MemRBC() builds it

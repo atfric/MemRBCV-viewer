@@ -477,3 +477,11 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - **Shared state:** `ui::LiveRun` holds the current document, the result, the status, a cancel flag and the window's notifier. The worker publishes every iteration and every new document (refinement level). `View::start` attaches to it: the profile is shown live, the document is swapped at each level, and Esc sets the cancel flag.
   - **Closing the window:** the run continues; Ctrl+O opens the window again. `--show` opens the window from the start.
 - Tested through a pseudo-terminal under Xvfb with `--string-hsteps 1,2` and `1,4` (Ctrl+O, live 17-image profile, Ctrl+Q): the run continued and saved its result.
+
+### 66. Esc did not stop a command-line string run shown in the window (fix)
+
+- **Cause:** `Doc::run_string` held the document's `string_run` lock for the whole run. When a refinement level gave the window a new document, the window read the lock (`swap_doc`) and waited until the level was finished. Its keys, Esc included, were only handled then (Esc pressed at 14 s, seen at 45.7 s).
+- **Fix:**
+  - `run_string` takes the run state out of the document while it iterates and puts it back at the end.
+  - `swap_doc` only uses `try_lock`.
+- **Test** (pseudo-terminal, `--show --string-hsteps 2,6`, Esc at 14 s): handled at once; the run stopped after the current iteration (32), skipped level 2 and saved 17 images. A normal run still writes `$StringTrans`.
