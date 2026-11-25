@@ -91,6 +91,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.19 | Hierarchical string: insert new members between all members (spline-interpolated), each level followed by k string iterations (k required); n levels by `--string-hsteps n,k`; a key to start / repeat. | `--string-hsteps n,k`; k Ctrl+H (one level, k typed first); `Doc::refine_string`, `string::spline_midpoints` |
 | 6.20 | Baseline energy plot for strings between different C0, and the other Shift+X plots: after removing the C0 terms, both ends brought to the same (left) energy, the baseline subtraction interpolated linearly for the intermediates; toggle Ctrl+B; no clear physical interpretation. | Ctrl+B; linear along the current x axis (C0 / s / C); string plot (E) and chain plot (E/Es, Wb) |
 | 6.21 | Switch on the screen (window with the plot) by Ctrl+O while a string run of the command line (e.g. `--string-hsteps`) is going on. | Ctrl+O in the terminal (raw key input; Linux / macOS: termios, Windows: console input) opens the window showing the run live; Esc stops the run; closing the window lets it continue; `--show` opens it from the start |
+| 6.22 | Files that give negative V, C and/or A: switch coordinates automatically so that all are positive (z alone suffices). | On loading, shapes with V < 0 are mirrored in z (A is positive by definition; V and C change sign with the orientation); listed under "Orientation"; saved mirrored |
 
 ## 7. Saving
 

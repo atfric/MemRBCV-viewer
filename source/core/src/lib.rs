@@ -105,6 +105,10 @@ pub struct Doc {
     pub weights_new: std::sync::Mutex<Option<minimize::Weights>>,
     /// the object's $basis list in the payload (to write new Sobolev weights)
     basis_span: Option<TopSpan>,
+    /// the object's $StringTrans list in the payload (to add fields MemRBC.CUDA needs to strings of older viewers)
+    st_span: Option<TopSpan>,
+    /// shapes mirrored in z on loading because their volume was negative
+    pub orient_note: Option<String>,
     /// the file's R serialization stream and container (to write the object back), and per shape the byte offset of
     /// its coefficient vector in it with the index of the first element
     source: Option<rser::Source>,
@@ -274,6 +278,17 @@ impl Doc {
             }),
             _ => None,
         };
+        // $StringTrans of a MemChain
+        let st_span = match (&set, source.as_ref()) {
+            (Ok(st), Some(src)) if st.conv.is_none() => loaded.obj.get_exact("StringTrans").filter(|b| b.is_list()).and_then(|b| {
+                let list = src.layout.lists.get(&(std::rc::Rc::as_ptr(&b) as usize))?.clone();
+                let nm = b.attr("names")?;
+                let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
+                let nms = b.names();
+                Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
+            }),
+            _ => None,
+        };
         if let Some(src) = source.as_mut() {
             src.reals = std::collections::HashMap::new();
             src.layout = rser::Layout::default();
@@ -297,7 +312,7 @@ impl Doc {
             },
             Err(_) => Vec::new(),
         };
-        Ok(Doc {
+        let mut d = Doc {
             name: name.to_string(),
             format: loaded.format,
             obj_name: loaded.obj_name,
@@ -313,6 +328,7 @@ impl Doc {
             min_model: std::sync::RwLock::new(None),
             weights_new: std::sync::Mutex::new(None),
             basis_span,
+            st_span,
             source,
             shape_off,
             chain_off,
@@ -326,7 +342,46 @@ impl Doc {
             top,
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             sp_settings: spicules::SpiculeSettings::default(),
-        })
+            orient_note: None,
+        };
+        d.fix_orientation();
+        Ok(d)
+    }
+
+    /// shapes with negative volume (inward normal: V and C = ∫2H dA negative, the area is positive by definition)
+    /// are mirrored in z (z coefficients negated), which turns V and C positive and gives the MemRBC orientation
+    /// (outward normal, the sign convention of H and C0). Volume sign on a coarse GLS grid; the mirrored shapes
+    /// count as edited, so saving writes them.
+    fn fix_orientation(&mut self) {
+        let Ok(s) = &self.set else { return };
+        let (k, nsh) = (s.k, s.n + s.n_la);
+        let basis = Basis::new(s.l, s.pointsym);
+        if basis.ai != k {
+            return;
+        }
+        let model = Model::new(basis, Grid::gls(geom::grid_n(s.l).min(40)), s.par.clone(), s.aref);
+        let mut flipped = Vec::new();
+        for j in 0..nsh {
+            let Some(a) = self.coef(j) else { continue };
+            if model.evaluate(&a, self.c0(j), false).energy.volume < 0.0 {
+                let mut b = a;
+                b[2 * k..3 * k].iter_mut().for_each(|x| *x = -*x);
+                self.set_coef(j, Some(b));
+                flipped.push(j);
+            }
+        }
+        if !flipped.is_empty() {
+            let list: Vec<String> = flipped.iter().map(|&j| self.shape_label(j)).collect();
+            let msg = format!(
+                "{} of {} shape(s) had negative volume (inward normal) and were mirrored in z, so that V and C are positive: {}{}",
+                flipped.len(),
+                nsh,
+                list.iter().take(12).cloned().collect::<Vec<_>>().join(", "),
+                if list.len() > 12 { ", ..." } else { "" }
+            );
+            eprintln!("{}: {msg}", self.name);
+            self.orient_note = Some(msg);
+        }
     }
 
     pub fn from_path(p: &std::path::Path) -> Result<Doc, String> {
@@ -615,6 +670,7 @@ impl Doc {
         }
         self.write_tracks(&mut payload, s, src.xdr, &mut splices)?;
         self.write_weights(&mut payload, src.xdr, &mut splices)?;
+        self.upgrade_stringtrans(&mut payload, src.xdr, &mut splices)?;
         splices.sort_by(|a, b| b.0.cmp(&a.0));
         for (a, b, r) in splices {
             payload.splice(a..b, r);
@@ -838,6 +894,57 @@ impl Doc {
             splices.push((top.names.1, top.names.1, c));
         }
         Ok(())
+    }
+
+    /// a $StringTrans written by a viewer before 2026-11-23 (no $E_unit, E already in aJ) and not replaced in this
+    /// session: the fields MemRBC.CUDA expects are added (E_unit = "aJ", x0, GN, c0_mode, ortho_proj); without
+    /// E_unit, R's Chain_load() would take E for E/Es and multiply it by Es
+    fn upgrade_stringtrans(&self, payload: &mut [u8], xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+        let Some(span) = &self.st_span else { return Ok(()) };
+        if self.string_result().is_some() || self.replace_stringtrans {
+            return Ok(()); // written anew by write_tracks
+        }
+        let Ok(s) = &self.set else { return Ok(()) };
+        let Some(st) = s.string_trans.as_ref() else { return Ok(()) };
+        if span.elem_names.iter().any(|x| x == "E_unit") || !st.method.starts_with("MemRBCV viewer") {
+            return Ok(());
+        }
+        let wi = move |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let wf = move |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let na = f64::from_bits(0x7FF0_0000_0000_07A2);
+        let reals = move |v: &[f64]| {
+            let mut b = Vec::new();
+            wi(&mut b, 14);
+            wi(&mut b, v.len() as i32);
+            for &x in v {
+                wf(&mut b, if x.is_nan() { na } else { x });
+            }
+            b
+        };
+        let strsxp = move |t: &str| {
+            let mut b = Vec::new();
+            wi(&mut b, 16);
+            wi(&mut b, 1);
+            wi(&mut b, 9 | (1 << 18));
+            wi(&mut b, t.len() as i32);
+            b.extend_from_slice(t.as_bytes());
+            b
+        };
+        let mut lgl = Vec::new();
+        wi(&mut lgl, 10);
+        wi(&mut lgl, 1);
+        wi(&mut lgl, 1);
+        let n = st.x.len();
+        let x0: Vec<f64> = (0..n).map(|j| j as f64 / (n.max(2) - 1) as f64).collect();
+        let mut items: Vec<(&str, Vec<u8>)> = vec![("E_unit", strsxp("aJ")), ("c0_mode", strsxp("arc")), ("ortho_proj", lgl)];
+        if !span.elem_names.iter().any(|x| x == "x0") {
+            items.push(("x0", reals(&x0)));
+        }
+        if !span.elem_names.iter().any(|x| x == "GN") {
+            items.push(("GN", reals(&st.gperp)));
+        }
+        let elems: Vec<(&str, Box<dyn Fn(NamesSym) -> Option<Vec<u8>> + '_>)> = items.into_iter().map(|(k, b)| (k, Box::new(move |_| Some(b.clone())) as Box<dyn Fn(NamesSym) -> Option<Vec<u8>> + '_>)).collect();
+        set_list_elems(payload, span, xdr, elems, splices)
     }
 
     /// new Sobolev weights (recomputed in the viewer) into $basis: $wf, $weights_power (p, or NA) and
@@ -1310,12 +1417,17 @@ impl Doc {
                 "StringTrans",
                 W::named(vec![
                     ("x", W::real(r.s.clone())),
+                    ("x0", W::real((0..r.e.len()).map(|j| j as f64 / (r.e.len().max(2) - 1) as f64).collect())),
+                    ("GN", W::real(r.gperp.clone())),
+                    ("GN_perp", W::real(r.gperp.clone())),
                     ("E", W::real(r.e.clone())),
                     ("E_Es", W::real(r.e_es.clone())),
-                    ("GN_perp", W::real(r.gperp.clone())),
+                    ("E_unit", W::str1("aJ")),
                     ("C", W::real(r.c.clone())),
                     ("C0", W::real(r.c0.clone())),
                     ("PLength", W::real1(r.length)),
+                    ("c0_mode", W::str1("arc")),
+                    ("ortho_proj", W::lgl1(Some(true))),
                     ("iterations", W::real1(r.iterations as f64)),
                     ("climbing_image", W::real1(r.climb.map_or(rwrite::na_real(), |c| (c + 1) as f64))),
                     ("history_GN_perp_max", W::real(r.history.iter().map(|h| h[0]).collect())),
@@ -1324,7 +1436,7 @@ impl Doc {
                     ("history_dX_rel", W::real(r.history.iter().map(|h| h[3]).collect())),
                     ("history_G_climb", W::real(r.history.iter().map(|h| h[4]).collect())),
                     ("converged", W::lgl1(Some(r.converged))),
-                    ("method", W::str1("MemRBCV viewer: simplified string method (Sobolev metric, arc-length parametrisation, perpendicular PRSD_BB steps, climbing image)")),
+                    ("method", W::str1(STRING_METHOD)),
                 ]),
             ));
         }
@@ -1560,6 +1672,8 @@ impl Doc {
             min_model,
             weights_new,
             basis_span: self.basis_span.clone(),
+            st_span: self.st_span.clone(),
+            orient_note: self.orient_note.clone(),
             source: self.source.clone(),
             shape_off,
             chain_off: self.chain_off.clone(),
@@ -1847,6 +1961,9 @@ impl Doc {
                 for n in &s.info.notes {
                     line("Note", n.clone());
                 }
+                if let Some(n) = &self.orient_note {
+                    line("Orientation", n.clone());
+                }
                 for h in &s.info.history {
                     line("History", h.clone());
                 }
@@ -2054,44 +2171,69 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8
     let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
     let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
     let na = f64::from_bits(0x7FF0_0000_0000_07A2);
-    let items: Vec<(&str, Vec<f64>)> = vec![
-        ("x", r.s.clone()),
-        ("E", r.e.clone()),
-        ("E_Es", r.e_es.clone()),
-        ("GN_perp", r.gperp.clone()),
-        ("C", r.c.clone()),
-        ("C0", r.c0.clone()),
-        ("PLength", vec![r.length]),
-        ("iterations", vec![r.iterations as f64]),
-        ("climbing_image", vec![r.climb.map_or(na, |c| (c + 1) as f64)]),
-        ("history_GN_perp_max", r.history.iter().map(|h| h[0]).collect()),
-        ("history_E_max", r.history.iter().map(|h| h[1]).collect()),
-        ("history_dE_max", r.history.iter().map(|h| h[2]).collect()),
-        ("history_dX_rel", r.history.iter().map(|h| h[3]).collect()),
-        ("history_G_climb", r.history.iter().map(|h| h[4]).collect()),
-        ("converged", vec![if r.converged { 1.0 } else { 0.0 }]),
+    // fields as MemRBC.CUDA StringTrans() writes them (x, x0, GN, GN_perp, E in aJ with E_unit = "aJ", E_Es, C,
+    // C0, PLength, c0_mode, ortho_proj), then those of the viewer
+    enum It {
+        R(Vec<f64>),
+        L(bool),
+        S(&'static str),
+    }
+    let n = r.e.len();
+    let x0: Vec<f64> = (0..n).map(|j| j as f64 / (n.max(2) - 1) as f64).collect();
+    let items: Vec<(&str, It)> = vec![
+        ("x", It::R(r.s.clone())),
+        ("x0", It::R(x0)),
+        ("GN", It::R(r.gperp.clone())),
+        ("GN_perp", It::R(r.gperp.clone())),
+        ("E", It::R(r.e.clone())),
+        ("E_Es", It::R(r.e_es.clone())),
+        ("E_unit", It::S("aJ")),
+        ("C", It::R(r.c.clone())),
+        ("C0", It::R(r.c0.clone())),
+        ("PLength", It::R(vec![r.length])),
+        ("c0_mode", It::S("arc")),
+        ("ortho_proj", It::L(true)),
+        ("iterations", It::R(vec![r.iterations as f64])),
+        ("climbing_image", It::R(vec![r.climb.map_or(na, |c| (c + 1) as f64)])),
+        ("history_GN_perp_max", It::R(r.history.iter().map(|h| h[0]).collect())),
+        ("history_E_max", It::R(r.history.iter().map(|h| h[1]).collect())),
+        ("history_dE_max", It::R(r.history.iter().map(|h| h[2]).collect())),
+        ("history_dX_rel", It::R(r.history.iter().map(|h| h[3]).collect())),
+        ("history_G_climb", It::R(r.history.iter().map(|h| h[4]).collect())),
+        ("converged", It::L(r.converged)),
+        ("method", It::S(STRING_METHOD)),
     ];
-    let method = "MemRBCV viewer: simplified string method (Sobolev metric, arc-length parametrisation, perpendicular PRSD_BB steps, climbing image)";
     wi(&mut b, 19 | (1 << 9));
-    wi(&mut b, items.len() as i32 + 1);
+    wi(&mut b, items.len() as i32);
     for (_, v) in &items {
-        wi(&mut b, 14);
-        wi(&mut b, v.len() as i32);
-        for &x in v {
-            wf(&mut b, if x.is_nan() { na } else { x });
+        match v {
+            It::R(v) => {
+                wi(&mut b, 14);
+                wi(&mut b, v.len() as i32);
+                for &x in v {
+                    wf(&mut b, if x.is_nan() { na } else { x });
+                }
+            }
+            It::L(t) => {
+                wi(&mut b, 10);
+                wi(&mut b, 1);
+                wi(&mut b, *t as i32);
+            }
+            It::S(t) => {
+                wi(&mut b, 16);
+                wi(&mut b, 1);
+                wi(&mut b, 9 | (1 << 18));
+                wi(&mut b, t.len() as i32);
+                b.extend_from_slice(t.as_bytes());
+            }
         }
     }
-    wi(&mut b, 16);
-    wi(&mut b, 1);
-    wi(&mut b, 9 | (1 << 18));
-    wi(&mut b, method.len() as i32);
-    b.extend_from_slice(method.as_bytes());
     // attributes: names
     wi(&mut b, 2 | (1 << 10));
     wi(&mut b, ((names_ref << 8) | 255) as i32);
     wi(&mut b, 16);
-    wi(&mut b, items.len() as i32 + 1);
-    for nm in items.iter().map(|x| x.0).chain(std::iter::once("method")) {
+    wi(&mut b, items.len() as i32);
+    for nm in items.iter().map(|x| x.0) {
         wi(&mut b, 9 | (1 << 18));
         wi(&mut b, nm.len() as i32);
         b.extend_from_slice(nm.as_bytes());
@@ -2099,6 +2241,9 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8
     wi(&mut b, 254);
     b
 }
+
+/// $StringTrans$method of strings computed in the viewer
+const STRING_METHOD: &str = "MemRBCV viewer: simplified string method (Sobolev metric 1/wf for the arc length x, perpendicular PRSD_BB steps, climbing image)";
 
 /// how a written named list refers to the R symbol `names`
 #[derive(Clone, Copy)]

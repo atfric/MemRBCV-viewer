@@ -205,7 +205,14 @@ fn string_trans(obj: &RObj, n: usize) -> Option<StringTrans> {
     if x.len() != n || n < 2 {
         return None;
     }
-    let e = v("E").filter(|e| e.len() == n).unwrap_or_default();
+    let mut e = v("E").filter(|e| e.len() == n).unwrap_or_default();
+    // MemRBC.CUDA strings saved before 2026-11-05 hold E/Es in $E (no $E_unit; R's Chain_load converts them the same
+    // way); strings of the viewer always held aJ
+    if st.get_exact("E_unit").is_none() && st.get_exact("method").is_none() {
+        if let Some(es) = obj.path(&["par", "Es"]).and_then(|x| x.num()).and_then(|x| x.first().copied()).filter(|x| x.is_finite() && *x > 0.0) {
+            e.iter_mut().for_each(|x| *x *= es);
+        }
+    }
     let gperp = v("GN_perp").filter(|g| g.len() == n).unwrap_or_else(|| vec![f64::NAN; n]);
     let c = v("C").filter(|c| c.len() == n).unwrap_or_else(|| vec![f64::NAN; n]);
     let one = |nm: &str| v(nm).and_then(|a| a.first().copied());

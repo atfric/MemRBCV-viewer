@@ -330,6 +330,7 @@ dependencies = [
  "lzma-rs",
  "minifb",
  "ruzstd",
+ "twox-hash",
  "windows-sys",
 ]
 

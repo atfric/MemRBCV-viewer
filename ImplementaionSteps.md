@@ -485,3 +485,30 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - `run_string` takes the run state out of the document while it iterates and puts it back at the end.
   - `swap_doc` only uses `try_lock`.
 - **Test** (pseudo-terminal, `--show --string-hsteps 2,6`, Esc at 14 s): handled at once; the run stopped after the current iteration (32), skipped level 2 and saved 17 images. A normal run still writes `$StringTrans`.
+
+### 67. Harmonisation with MemRBC.CUDA
+
+- The R sources were checked (StringTrans, StringTrans_newton, StringTrans_resample, Chain_saddle, PRSD_Chain, Newton_Chain, Chain_weights, Chain_load / Chain_save / Chain_members / Chain_bind). R can continue every chain and string of the viewer on the GPU. The details are in [HARMONIZATION.md](HARMONIZATION.md).
+- **Fix:** `$StringTrans` without `E_unit` is converted by R's `Chain_load` as the old E/Es format (E × Es). The viewer now writes `E_unit = "aJ"` plus `x0`, `GN`, `c0_mode = "arc"`, `ortho_proj = TRUE` and a logical `converged`, for both the patched stream and converted 0.7.0 objects.
+- **Reading:** R strings of the old format (no `E_unit`, no `method`) are converted to aJ, as R does.
+- **Open points**, see HARMONIZATION.md: the arc-length metric (R wf, viewer 1/wf), the automatic C constraint of the viewer against R's `fixC`, the per-member viewer fields after R member operations (R patch suggested, not applied), and `$history`.
+
+### 68. MemRBC.CUDA: member chunks for long strings (R side)
+
+- In MemRBC.CUDA (not the viewer): `options(MemRBC.CUDA.chunk = k)` / `chunk = k` in `StringTrans`, `PRSD_Chain`, `Newton_Chain` and `Chain_weights`. `.ch_energy`, `.ch_eg` and `.ch_hvp_op` work on at most k members at a time (`narrow` slices), so viewer strings with up to 129 images fit on one GPU.
+- Syntax-checked with R 4.1 from the Ubuntu archive. torch could not be installed in the build environment (CRAN / torch CDN not reachable), so `tests/testthat/test-chunk.R` (chunked = unchunked for energy, gradients, H·v, PRSD sd / bb, Newton, StringTrans) is still to be run. Uncommitted in the MemRBC-CUDA git repository.
+
+### 69. qs2 checksum; upgrade of older viewer strings on saving
+
+- R's `qs_read` warned "hash not stored" for viewer files, because the header hash was 0.
+  - The viewer now writes the hash as qs2 does: XXH3-64 (`twox-hash`, already a dependency of ruzstd) over all bytes after the 24-byte header, 0 → 1, little endian at offset 16.
+  - Checked against qs2's own `xxhash.c`, compiled with gcc: the stored and recomputed values agree.
+- **Upgrade on saving:** a `$StringTrans` of an older viewer (no `E_unit`, method "MemRBCV viewer …") that was not replaced in the session gets `E_unit`, `c0_mode`, `ortho_proj`, `x0` and `GN` appended. This uses `set_list_elems` on the `$StringTrans` list span (`st_span`). Without `E_unit`, R's `Chain_load` multiplies E by Es.
+- **Test:** D2E22p-C0_0-14-string-string-4000-string-6000.qs2 (128 images) resaved with `--keep N:1-128`: hash valid, 21 `$StringTrans` fields, all 14 top-level elements kept.
+
+### 70. Orientation: shapes with negative volume are mirrored in z
+
+- `Doc::fix_orientation` runs on loading. It computes each shape's volume on a coarse GLS grid (n = min(grid_n(L), 40)); for V < 0 the z block of the coefficients is negated (`set_coef`, so the shape counts as edited and is saved mirrored). The mirrored shapes are reported (`orient_note`, info line "Orientation", stderr).
+- A = ∫|Xu × Xv| is always positive. V and C change sign with the orientation, so the volume sign is the criterion: a C < 0 with V > 0 can be physical and is left alone.
+- Test `core/tests/orient.rs`: chain.qs2 with members 2 and 4 mirrored, saved and loaded again: both are mirrored back, and V, C and E equal the original values to 1e-9.
+- Cost: 128 members at L = 22 load in 2.3 s in total (2 cores).

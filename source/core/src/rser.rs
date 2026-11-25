@@ -801,13 +801,21 @@ impl Source {
         {
             {
                 hdr[7] = 0; // no byte shuffle
-                hdr[16..24].fill(0); // no stored checksum (qs_read validates only when asked to)
+                hdr[16..24].fill(0);
                 let mut out = hdr.to_vec();
                 for chunk in payload.chunks(1 << 20) {
                     let z = ruzstd::encoding::compress_to_vec(chunk, ruzstd::encoding::CompressionLevel::Fastest);
                     out.extend_from_slice(&(z.len() as u32).to_le_bytes());
                     out.extend_from_slice(&z);
                 }
+                // checksum as qs2 writes it: XXH3 64-bit of everything after the 24-byte header (block sizes and
+                // compressed blocks), 0 replaced by 1 (0 means "no hash"), little endian at byte 16; qs_read
+                // validates it (without it R warns "hash not stored")
+                let mut h = twox_hash::XxHash3_64::oneshot(&out[24..]);
+                if h == 0 {
+                    h = 1;
+                }
+                out[16..24].copy_from_slice(&h.to_le_bytes());
                 out
             }
         }

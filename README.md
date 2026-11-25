@@ -20,7 +20,7 @@ The geometry and energy code is ported from the R package MemRBCV 0.2.0:
 
 It reads MemRBC 0.7.0, MemRBC4 and MemRBC.CUDA objects (`MemRBC`, `MemChain`, `MemRBC_Ens`) as well as plain coefficient arrays.
 
-Implementation details (file formats, numerics, automatic differentiation, threads) are in [IMPLEMENTATION.md](IMPLEMENTATION.md). The minimisation methods s, S, n and N are explained in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md). The change log of the implementation steps is [ImplementaionSteps.md](ImplementaionSteps.md). IT security considerations (toolchain, crates, `unsafe` code, runtime exposure) are in [SECURITY.md](SECURITY.md).
+Implementation details (file formats, numerics, automatic differentiation, threads) are in [IMPLEMENTATION.md](IMPLEMENTATION.md). The minimisation methods s, S, n and N are explained in [NUMERICAL_METHODS.md](NUMERICAL_METHODS.md). The change log of the implementation steps is [ImplementaionSteps.md](ImplementaionSteps.md). Compatibility with MemRBC.CUDA (file format, what R can continue, remaining differences) is described in [HARMONIZATION.md](HARMONIZATION.md). IT security considerations (toolchain, crates, `unsafe` code, runtime exposure) are in [SECURITY.md](SECURITY.md).
 
 ## Install
 
@@ -329,6 +329,8 @@ The port is checked against the reference values in `Spicules.R` (D2E22p series)
 | `qs2::qd_save` (`.qdata`) | yes |
 | `saveRDS` | gzip, bzip2, xz, zstd or uncompressed; XDR or binary; versions 2 and 3, including ALTREP compact sequences and wrappers |
 | `save` (`.RData`, `.rda`) | the first MemRBC object in the file is shown, and the console lists the others |
+
+**Orientation.** On loading, every shape (members and `$LA` snapshots) with negative volume is mirrored in z (its z coefficients are negated). A negative volume means the surface normal points inward, which also makes C = ∫2H dA negative; the area is positive by definition. Mirroring makes V and C positive and gives the MemRBC sign convention of H and C0, which matters for the spontaneous-curvature terms of the energy. The info panel and the terminal list the mirrored shapes ("Orientation"). Mirrored shapes count as edited, so V / `--save-object` writes them in the corrected orientation.
 
 Environments, closures and byte code inside the objects are skipped. The console table, the `--overall-process` report and the string profile (screen and `.csv`) contain the column `E_wo_C0` = E + K_b C0·C − ½ K_b C0² A (aJ), the energy without the C0 terms of the Helfrich energy (C = ∫2H dA). They also contain the spicule count `Nsp` and the spiculated / transition / non-spiculated area in % of the shape's area, by the (H, α, β) mixture of Ctrl+S (`spic_S_pct`, `trans_S_pct`, `nonsp_S_pct`) and by the linked spicule tips of Ctrl+R (`spic_R_pct`, `trans_R_pct`, `nonsp_R_pct`). The areas are computed on the display mesh. Legacy `qs` (`qs::qsave`) files are not supported.
 
