@@ -512,3 +512,114 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - A = ∫|Xu × Xv| is always positive. V and C change sign with the orientation, so the volume sign is the criterion: a C < 0 with V > 0 can be physical and is left alone.
 - Test `core/tests/orient.rs`: chain.qs2 with members 2 and 4 mirrored, saved and loaded again: both are mirrored back, and V, C and E equal the original values to 1e-9.
 - Cost: 128 members at L = 22 load in 2.3 s in total (2 cores).
+
+### 71. Tip traces across the members (Ctrl+T)
+
+- `Ui.show_tip_trace`, `tiptrace_lines`: the members are ordered by C0 (ties by number) and taken up to the current member. Their tips (`tips_uv`) are linked with `spicules::tracks` (closest pairs, cutoff 0.35 rad) and mapped onto the current surface (`track_points`). The polylines are cached by tips and coefficients.
+- In the window only spicules already computed by the background prefetch are used ("k of m ready"; redraw on each prefetch notification). GIF frames and the dry run compute missing ones, so every frame is complete.
+- Renderer: colour per polyline (`RenderOpts::line_colors`, `render_lines(..., line_colors, ...)`). Tip traces are pink (1.0, 0.36, 0.72), the tracks of Q / Alt+Q stay green.
+- Checked on the Disco–Echino string: 19 traces over 13 members at member 13; GIF of 30 frames with the traces growing over the sweep.
+
+### 72. Chains without SEN reference; Shift+Ctrl+F inserts the standard one
+
+- `ShapeSet.sen` is false for a MemChain with `$ref` NULL or missing. Then `model_par()` sets Ka = μ = 0 for all energy models, so Ws and its gradient vanish as in MemRBC.CUDA. Info "Assumed: no SEN reference …".
+- Shift+Ctrl+F (`Doc::with_standard_ref`): `aref = aref_standard()`, `sen = true`. The models are rebuilt (display, GLS, minimisation model on the stored grid), cached results are dropped, the current member stays selected, and `ref_new` is set.
+- Saving (`write_ref`): top-level `$ref` = list(gi11, gi12 = −2F/D, gi22, dA, ARef [3×3] with dim, Lref = 1, source), replacing `$ref = NULL` or appended. It uses the `names` and `dim` symbols defined before it.
+- **Test:** example chain D2E9 of MemRBC.CUDA with `$ref <- NULL` (R 4.1, `saveRDS`):
+  - the viewer shows Ws = 0;
+  - after Shift+Ctrl+F and V the energies equal the original (Ws 0.6656 / 67.1296);
+  - R's `readRDS` of the written stream gives gi11 / gi22 / dA equal to R's reference (rel. 1e-13; gi12 is round-off zero) and ARef identical.
+
+### 73. Reference shape (Ctrl+F); reference recomputed on loading
+
+- `MinModel::from_set` always builds the reference from `ARef` (l = 1) on the stored grid (`Model::new`), as `Chain_load(ref_init = TRUE)` does. Stored gi11 / gi12 / gi22 / dA are only compared: the deviation is relative to the metric scale, gi12 scaled by gi11 / gi22 because it is round-off zero for the ellipsoids. It is reported when above 1e-8. D2E9, L12-stomatoflip: equal to round-off.
+- Ctrl+F (`Ui.show_ref`): `Doc::reference_view` (coefficients with only the l = 1 rows = ARef, computed once) is drawn through `render_lines(REF_SHAPE, …)` in the current view, scale and colour field. Info panel: semi-axes (column norms × 0.4886), A_ref, V_ref, and whether / how the reference is used.
+
+### 74. Grid switch Fibonacci ↔ Gauss–Legendre (Ctrl+G, --other-grid)
+
+- `Grid::fibonacci(n)` reproduces MemRBC.CUDA `Grid_Fibonacci(n)` (U, V; weights wp = 4π/n/sin U).
+- `MinModel::with_grid` gives the same model on another grid.
+- `Doc::toggle_grid`: stored WGrid ↔ `Grid::gls(grid_n(L))` (= `Grid_for_L(L, "RGrid")`), and GLS / no stored grid ↔ `Grid::fibonacci(n(n+1))` (= `Grid_for_L(L, "WGrid")`). Sobolev weights are kept, entries (views, |Gp|) are cleared, sessions reset their metric. With `grid_alt`, energies and |Gp| come from the minimisation model. The file's grid is unchanged; `write_ref` always uses the stored grid.
+- The key is Ctrl+G, because Ctrl+B is the baseline energy plot.
+- **Test, L12-stomatoflip** (stored Fibonacci, 4692 points ↔ GLS n = 68, also 4692 points):
+  - member 1: A 140.0000 / 140.0047, V 100.0000 / 99.9898, E 109.35253 / 109.35182 aJ;
+  - inserted member, 15 S: E/Es 5.3335227 (Fibonacci) vs 5.3333541 (GLS), |Gp| 8.1e-6 vs 3.4e-6.
+- **Test, chain.qs2** (GLS 1482 points ↔ Fibonacci 1482): E 18.43060 / 18.42965.
+
+### 75. Gradient spectrum per degree l (Ctrl+D)
+
+- `MinModel::gradient_spectrum`: projected Sobolev gradient d (as for |Gp|, Area / Volume) and unweighted d / S, summed in squares per degree l. `Doc::gradient_spectrum(j)` uses the minimisation model in use, so the grid switch of Ctrl+G applies.
+- `Ui::draw_spectrum`: log plot over l in the plot panel (blue Sobolev, orange unweighted), cached by coefficients / C0 / grid / weights, so it updates after every step. Switching it on prints the table to the terminal.
+- **Example:** L12-stomatoflip member 1, converged on the Fibonacci grid (|Gp| 3.7e-14), has |Gp| 2.1e-3 on the GLS grid of the same size. The unweighted spectrum rises from 1.9e-3 (l = 1) to 0.44 (l = 11), mostly odd l. For the inserted, unrelaxed member the spectra of the two grids nearly coincide; the gradient is dominated by the physics.
+
+### 76. Cyclic x-y-z coefficient rotation (Ctrl+X all members, Alt+X current shape)
+
+- `Doc::rotate_xyz(which)`: coefficient blocks [x, y, z] → [y, z, x] (`set_coef`, so edited). Minimisation sessions (coefficients and undo stack; BB / trust region reset) and the images of a running string are permuted alike. ARef / `$ref` are unchanged.
+- A cyclic permutation is a proper rotation (det +1): the first fundamental form E, F, G of the shape and the reference metric at each parameter point stay, so A, V, C, Wb and Ws are invariant.
+- Test `core/tests/xyz.rs` (L12-stomatoflip): E, A, V, C, Ws unchanged to 1e-9 after one rotation, the blocks permuted as specified, three rotations give the original coefficients. Window: the stomatocyte seen along the three axes in turn.
+
+### 77. Pole alignment by re-parametrisation (Ctrl+J, Ctrl+Shift+J)
+
+- `Doc::reparametrised(j, R)`: X′(p) = X(Rp) projected onto the harmonics (GL in cos u with L + 4 points × uniform v with 2L + 4 points, exact). Identity reproduces the coefficients to 3e-14.
+- `Doc::pole_rotation(j)`:
+  - the shape axis is the distinct principal axis of the area-weighted second moment (Jacobi eigen-solver);
+  - the two pole points are the surface points nearest to that axis (sampling grid, then a local search on the sphere down to 1e-10 rad);
+  - the reference pole is the distinct axis of GᵀG, with G = ARefᵀ T and T the l = 1 harmonics at the unit vectors (no assumption on the m ordering);
+  - R is the smallest rotation taking the reference pole to the shape pole (Rodrigues).
+- `Doc::align_poles(from, which)`: applies R of `from` to the members `which`. Sessions get the new coefficients (undo cleared, metric reset), a running string its images. The report gives the tilt, the miss of the second pole and Ws before / after.
+- MemRBC4 had `rotUV` (least-squares refit on the grid) and the Pinchon–Hoggan block rotation with precomputed J matrices (`RotateX.R`). The projection gives the same as the latter for any L without precomputed matrices.
+- **Test** `core/tests/poles.rs` (L12-stomatoflip):
+  - the file's stomatocyte is already aligned (0.03°);
+  - after a 40° tilt (Ws 1.4997 → 29.24 aJ), alignment gives 0.006° and Ws = 1.499653 aJ;
+  - A, V, C, Wb are invariant to 1e-9 on the GLS grid and to ~1e-5 on the Fibonacci grid.
+
+### 78. Free rotation of the parameter sphere (Ctrl+U mode); axis shuffle and principal-axis alignment removed
+
+- Removed on request: Ctrl+X / Alt+X (`rotate_xyz`, embedding permutation) and Ctrl+J / Ctrl+Shift+J (`pole_rotation`, `align_poles`, principal-axis search) with their tests.
+- Kept: `Doc::reparametrised(j, R)` (exact projection).
+- New:
+  - `Doc::rotate_param(which, R)`: coefficients, minimisation sessions (undo cleared) and running string;
+  - `param_rotation(axis, deg)`.
+- Ctrl+U toggles the mode (`Ui.uv_mode`):
+  - ↑↓ ±5° about the parameter y-axis (as rotUV du), ←→ about z (dv), PgUp / PgDn about x;
+  - Shift: all members;
+  - the pole axis is switched on;
+  - the message shows the net rotation (angle, axis) of the mode and Ws before / after, E;
+  - Esc or Ctrl+U leaves it.
+- Test `core/tests/poles.rs`: 8 × 5° about y gives Ws 1.4997 → 30.25 aJ, A / V / C / Wb unchanged (GLS: 1e-9 … 1e-14, Fibonacci: < 1e-4); 8 × −5° restores the coefficients to 3e-13. Window: 6 × ↑, Ws 1.50 → 17.97 aJ, the pole axis turned, the surface unchanged.
+
+### 79. Linux binary for older glibc; macOS check
+
+- The Linux binary built on Ubuntu 22.04 needed glibc 2.34 and did not start on albedo (glibc 2.28).
+- `source/tools/build-linux-oldglibc.sh` links against the C library of Ubuntu 18.04 (glibc 2.27, libgcc 8):
+  - the sysroot is unpacked from the archive packages, with absolute symlinks made to point into it, and libgcc_s from 18.04;
+  - libdl / libpthread / librt are linked explicitly, since they are separate libraries before glibc 2.34;
+  - only the target binary is linked this way, the build scripts keep the host libraries.
+- Result: highest symbol version GLIBC_2.25. Same energy table under the glibc 2.27 loader (`ld-2.27.so --library-path …`) as on the host; the window opens.
+- `bin/linux/memrbcv-view` is now this build.
+- macOS: `cargo check --target aarch64-apple-darwin -Zbuild-std` passes with all new code (terminal key reader via libc). For the check only, minifb's build script needs the x11 feature (it tests the host OS) and a stub C compiler for its Objective-C files. The app itself is built by `macos/build_app.sh` on a Mac or by the GitHub Actions workflow.
+
+### 80. Reference symmetry axis (green); re-orientations marked in the trace
+
+- `Doc::ref_axis_dir`: embedding direction of the distinct semi-axis of the ARef ellipsoid (eigenvector of G Gᵀ, G = ARefᵀ T; z for `ARef_standard()`). `Doc::ref_axis` draws it through the shape centre with the length of the pole axis.
+- Renderer: `RenderOpts::axis2`, drawn like the pole axis in green. Info panel: direction and angle to the pole axis.
+- Re-orientations: `Doc::rotate_param(which, R, label)` creates a session for each rotated member if needed and appends a trace row with method "Reorient" (`Session::mark`): E, |Gp|, max|c| after the rotation. `draw_trace` draws green dashed vertical lines with the label "reorient" (once per run of consecutive rotations). `$min_trace` stores method code 5, so the marks survive saving and reloading.
+- No automatic re-orientation, as requested; the rotation stays manual (Ctrl+U).
+- Checked in the window: 2 × ↑, 10 S, 1 × ↑, 5 S, V, reload. The trace shows the earlier sessions, the restarts and the green "reorient" lines; |Gp| jumps to ~1 at each re-orientation and decreases under S.
+
+### 81. String images along the full gradient (--string-perp off, Alt+K)
+
+- `string::set_string_perp` / `string_perp` (default on). In `bb_block`, non-climbing images use d instead of d⊥ when off, with the Armijo test on ⟨d, d⟩_W. The climbing image and g0 = |d⊥| (convergence measure) are unchanged. `$StringTrans$ortho_proj` records the mode; the `--string` output names it.
+- **L12 stomatocyte flip**, 9 images, 30 iterations, no climbing image:
+
+  | Iteration | Barrier, perpendicular (aJ) | Barrier, full gradient (aJ) |
+  |---|---|---|
+  | 10 | 0.460045 | 0.458046 |
+  | 20 | 0.444651 | 0.443944 |
+  | 30 | 0.443054 | 0.443057 |
+
+  max |g⊥| at the end 3.0e-2 vs 2.2e-2: practically the same (symmetric barrier).
+- **Disco–Echino string** (C0 0 … 20, E rises by ~5000 aJ along the path), 10 iterations:
+  - full gradient: profile change per iteration 1.7e4 kT (3.5e4 at it 5) vs 9.4e3 kT;
+  - max |g⊥| 6.7 vs 9.1; path length 4.72 vs 4.41;
+  - the images slide downhill and are pulled back by the reparametrisation each iteration.

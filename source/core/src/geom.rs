@@ -185,7 +185,7 @@ pub fn grid_n(l: usize) -> usize {
     n
 }
 
-fn gauss_legendre(n: usize, a: f64, b: f64) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn gauss_legendre(n: usize, a: f64, b: f64) -> (Vec<f64>, Vec<f64>) {
     let mut x = vec![0.0; n];
     let mut w = vec![0.0; n];
     for i in 0..n {
@@ -218,6 +218,25 @@ fn gauss_legendre(n: usize, a: f64, b: f64) -> (Vec<f64>, Vec<f64>) {
 
 impl Grid {
     /// Gauss-Legendre (u) x Simpson (v) grid "GLS" / RGrid, as grid_gls(n) in MemRBCV
+    /// Fibonacci grid as MemRBC.CUDA Grid_Fibonacci(n) (type "WGrid"): weights wp = 4 pi / n / sin(U) for the
+    /// parametric integrands (no triangulation)
+    pub fn fibonacci(n: usize) -> Grid {
+        let ga = PI * (3.0 - 5f64.sqrt());
+        let (mut u, mut v, mut w) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for i in 0..n {
+            let y = 1.0 - (i as f64 / (n - 1) as f64) * 2.0;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let th = ga * i as f64;
+            let x = [th.cos() * r, y, th.sin() * r];
+            let nn = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+            let uu = (x[2] / nn).clamp(-1.0, 1.0).acos();
+            u.push(uu);
+            v.push(x[1].atan2(x[0]) + PI);
+            w.push(4.0 * PI / n as f64 / uu.sin());
+        }
+        Grid { n: 0, nu: 0, nv: 0, u, v, w, faces: Vec::new() }
+    }
+
     pub fn gls(n: usize) -> Grid {
         let n = if n % 2 == 1 { n + 1 } else { n }.max(4);
         let nu = n;

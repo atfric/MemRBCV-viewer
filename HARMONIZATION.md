@@ -89,3 +89,13 @@ The viewer has no memory limit for the number of images. MemRBC.CUDA computes al
 - **Cost:** Hessian-vector products cost about twice as much with chunks.
 - **Status:** written and syntax-checked without torch; run `tests/testthat/test-chunk.R` before production use.
 
+
+## 7. SEN reference (2026-11-26)
+
+- A MemChain without `$ref` (NULL) has no shear-elastic energy in MemRBC.CUDA (`.ch_energy`: Ws = 0, and `Chain_load` skips `Chain_Ref`).
+  - The viewer now does the same: Ka = μ = 0 for such chains, shown under "Assumed".
+  - Before, it silently used the standard ellipsoid, so its energies differed from R's.
+- Shift+Ctrl+F inserts the standard reference, and V writes `$ref` as `Chain_Ref(ch, ARef_standard(), 1)` stores it.
+- Check: `$ref` = NULL set in R on the example chain D2E9 (which carries this reference), then inserted again in the viewer and saved. R's `readRDS` of the written stream gives gi11, gi22 and dA equal to R's own reference to 1e-13, ARef identical, and the energies equal the original.
+
+- **Recomputed on loading** (2026-11-26): the viewer builds the SEN reference from `ARef` (l = 1) on the stored grid, as `Chain_load(ref_init = TRUE)` does, instead of taking the stored `$ref` fields. A stored `$ref` that deviates (e.g. after `Chain_load(ref_init = FALSE)` and a different reference) is reported in the "Energy grid" info line. For the sample files the two agree to round-off.

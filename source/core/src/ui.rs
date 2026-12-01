@@ -80,6 +80,9 @@ impl Notify {
 
 pub type Notifier = Arc<dyn Fn(Notify) + Send + Sync>;
 
+/// colour of the tip traces (Ctrl+T)
+pub const TIPTRACE_COLOR: [f32; 3] = [1.0, 0.36, 0.72];
+
 /// a string run started from the command line (--string, --string-continue, --string-hsteps) that a window can show
 /// while it runs: Ctrl+O in the terminal or --show opens it
 pub struct LiveRun {
@@ -270,6 +273,20 @@ pub struct View {
     /// over the chain frames (Alt+Q switches)
     pub show_tracks: bool,
     pub tracks_frames: bool,
+    /// Ctrl+T: spicule tips traced across the members in pink, from the member of lowest C0 up to the current one
+    pub show_tip_trace: bool,
+    /// Ctrl+F: the SEN reference shape is shown instead of the current member
+    pub show_ref: bool,
+    /// Ctrl+U: rotation mode of the parameter sphere (arrows / PgUp / PgDn: 5 degree steps); net rotation
+    pub uv_mode: bool,
+    uv_net: [[f64; 3]; 3],
+    /// Ctrl+D: the plot panel shows the gradient spectrum per degree l of the current member
+    pub show_spectrum: bool,
+    /// (key, sobolev, unweighted, |Gp|) of the spectrum shown
+    spectrum_cache: Option<(u64, Vec<f64>, Vec<f64>, f64)>,
+    /// (key, number of traces, members used, surface polylines)
+    tiptrace_cache: Option<(u64, usize, usize, Arc<Vec<Vec<[f32; 3]>>>)>,
+    tiptrace_want: usize,
     /// (key, number of tracks, snapshots, surface polylines)
     tracks_cache: Option<(u64, usize, usize, Arc<Vec<Vec<[f32; 3]>>>)>,
     /// spicule tip parameters per minimisation step of the current shape (copied with the trace)
@@ -371,6 +388,14 @@ impl View {
             pending_delete: None,
             show_tracks: false,
             tracks_frames: false,
+            show_tip_trace: false,
+            show_ref: false,
+            uv_mode: false,
+            uv_net: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            show_spectrum: false,
+            spectrum_cache: None,
+            tiptrace_cache: None,
+            tiptrace_want: 0,
             tracks_cache: None,
             tips_cache: Vec::new(),
             min_live: Arc::new(Mutex::new(None)),
@@ -611,7 +636,7 @@ impl View {
                 self.ensure_grad();
                 Resp { redraw: true, title: true, ..Default::default() }
             }
-            Notify::Prefetch(j) => Resp { redraw: self.show_profile || j == self.shape, ..Default::default() },
+            Notify::Prefetch(j) => Resp { redraw: self.show_profile || self.show_tip_trace || j == self.shape, ..Default::default() },
             Notify::Grad(j) => {
                 self.pending.retain(|&x| x != j);
                 Resp { redraw: j == self.shape, ..Default::default() }
@@ -815,6 +840,7 @@ impl View {
         let out = crate::modified_path(&base, doc.object_ext());
         let wnew = doc.weights_new.lock().unwrap().as_ref().map(|w| w.describe());
         self.message = Some(match doc.save_object(&out) {
+            Ok(0) if !doc.restructured() && doc.ref_new => format!("saved {} (standard SEN reference in $ref; no shape was minimised)", out.display()),
             Ok(0) if !doc.restructured() && wnew.is_some() => format!("saved {} (new {} Sobolev weights; no shape was minimised)", out.display(), wnew.unwrap_or_default()),
             Ok(0) if !doc.restructured() => format!("saved {} (unchanged: no shape was minimised)", out.display()),
             Ok(k) if doc.restructured() => format!(
@@ -1275,6 +1301,85 @@ impl View {
                 Resp::redraw()
             }
         }
+    }
+
+    /// Shift+Ctrl+F: a chain without SEN reference ($ref NULL, Ws = 0 as in MemRBC.CUDA) gets the standard one;
+    /// the current member stays selected
+    fn insert_reference(&mut self) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        match doc.with_standard_ref() {
+            Ok(d) => {
+                let (sh, mn) = (self.shape, self.main);
+                self.swap_doc(Arc::new(d));
+                self.shape = sh;
+                self.main = mn;
+                self.message = Some("standard SEN reference inserted (ellipsoid of ARef_standard(), Lref = 1): energies now include Ws \u{2013} V saves it in $ref".into());
+                self.start_prefetch();
+                self.ensure_grad();
+            }
+            Err(e) => self.message = Some(format!("SEN reference: {e}")),
+        }
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    /// one step of the Ctrl+U rotation mode: the parameter sphere of the current member (or all members) is rotated
+    /// by `deg` about the parameter axis `axis`; the message gives the net rotation and Ws / E
+    fn uv_step(&mut self, axis: usize, deg: f64, all: bool) -> Resp {
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        if self.shape >= d.n_shapes() && all {
+            return Resp::none();
+        }
+        let r = crate::param_rotation(axis, deg);
+        let ws0 = d.view(self.shape).map(|v| v.energy.ws);
+        let which: Vec<usize> = if all { (0..d.n_shapes()).collect() } else { vec![self.shape] };
+        d.rotate_param(&which, &r, &format!("parameter rotation {:+.0}\u{b0} about {}", deg, ["x", "y", "z"][axis]));
+        // net rotation of this mode (rotations act as X'(p) = X(R p): the new one is applied after the earlier ones)
+        let n = self.uv_net;
+        let mut net = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                net[i][j] = (0..3).map(|k| n[i][k] * r[k][j]).sum();
+            }
+        }
+        self.uv_net = net;
+        let tr = (net[0][0] + net[1][1] + net[2][2] - 1.0) / 2.0;
+        let ang = tr.clamp(-1.0, 1.0).acos().to_degrees();
+        let ax = [net[2][1] - net[1][2], net[0][2] - net[2][0], net[1][0] - net[0][1]];
+        let an = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt().max(1e-300);
+        let v = d.view(self.shape);
+        self.trace_cache = None;
+        self.tracks_cache = None;
+        self.tiptrace_cache = None;
+        self.scatter_cache = None;
+        self.pending.clear();
+        self.start_prefetch();
+        self.ensure_grad();
+        self.refresh_trace();
+        self.message = Some(format!(
+            "rotation mode: {} {}{:+.0}\u{b0} about the parameter {} axis; net {:.1}\u{b0} about ({:.2}, {:.2}, {:.2}); Ws {} \u{2192} {} aJ, E {} aJ   (Esc: off)",
+            if all { format!("all {} members", which.len()) } else { d.shape_label(self.shape) },
+            "",
+            deg,
+            ["x", "y", "z"][axis],
+            ang,
+            ax[0] / an,
+            ax[1] / an,
+            ax[2] / an,
+            ws0.map_or("?".into(), |x| format!("{x:.6}")),
+            v.as_ref().map_or("?".into(), |v| format!("{:.6}", v.energy.ws)),
+            v.as_ref().map_or("?".into(), |v| format!("{:.9}", v.energy.e))
+        ));
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp { redraw: true, title: true, ..Default::default() }
     }
 
     /// show another document (a new or refined string): caches reset, first member selected
@@ -1799,6 +1904,11 @@ impl View {
             }
         }
         if let Key::Escape = k {
+            if self.uv_mode {
+                self.uv_mode = false;
+                self.message = Some("rotation mode off (Ctrl+U on again)".into());
+                return Resp::redraw();
+            }
             if let Some((seq, _, saved)) = self.dry.take() {
                 self.end_dry(saved, seq.len());
                 return Resp { redraw: true, title: true, ..Default::default() };
@@ -1829,6 +1939,21 @@ impl View {
     }
 
     fn key_inner(&mut self, k: Key, m: Mods, count: u32) -> Resp {
+        // Ctrl+U rotation mode: arrows / PgUp / PgDn rotate the parameter sphere in 5 degree steps (Shift: all members)
+        if self.uv_mode && !m.ctrl && !m.alt {
+            let step = match k {
+                Key::Up => Some((1, 5.0)),
+                Key::Down => Some((1, -5.0)),
+                Key::Right => Some((2, 5.0)),
+                Key::Left => Some((2, -5.0)),
+                Key::PageUp => Some((0, 5.0)),
+                Key::PageDown => Some((0, -5.0)),
+                _ => None,
+            };
+            if let Some((axis, deg)) = step {
+                return self.uv_step(axis, deg, m.shift);
+            }
+        }
         match k {
             // move the boundary between the 3D view and the plot panel
             Key::Left if m.ctrl => {
@@ -1872,6 +1997,48 @@ impl View {
             // Esc does not close the window (Ctrl+Q does)
             Key::Escape => Resp::none(),
             Key::Char(c) => match c {
+                // Shift+Ctrl+F: insert the standard SEN reference into a chain without one
+                'F' if m.ctrl && m.shift => self.insert_reference(),
+                // Ctrl+G: energies and minimisation on the other grid (Fibonacci <-> Gauss-Legendre)
+                'G' if m.ctrl => {
+                    let Some(d) = self.doc.clone() else { return Resp::none() };
+                    if self.min_busy {
+                        self.message = Some("a minimisation step is still running".into());
+                        return Resp::redraw();
+                    }
+                    self.message = Some(match d.toggle_grid() {
+                        Ok(info) => format!("energy grid: {} \u{2013} energies and |Gp| recomputed; the file keeps its own grid", info.split(", ").next().unwrap_or("")),
+                        Err(e) => format!("grid: {e}"),
+                    });
+                    println!("{}", self.message.as_deref().unwrap_or(""));
+                    self.pending.clear();
+                    self.trace_cache = None;
+                    self.start_prefetch();
+                    self.ensure_grad();
+                    Resp { redraw: true, title: true, ..Default::default() }
+                }
+                // Ctrl+D: gradient spectrum per degree l in the plot panel
+                'D' if m.ctrl => {
+                    self.show_spectrum = !self.show_spectrum;
+                    // the numbers to the terminal (for comparisons of grids / steps)
+                    if self.show_spectrum {
+                        if let Some(d) = self.doc.clone() {
+                            if let Some((sob, raw, gp)) = d.gradient_spectrum(self.shape) {
+                                let grid = d.min_model().map(|m| m.info.split(", ").next().unwrap_or("").to_string()).unwrap_or_default();
+                                println!("{}: gradient spectrum, |Gp| = {:.6e} ({grid})\n    l   Sobolev       unweighted", d.shape_label(self.shape), gp);
+                                for l in 1..sob.len() {
+                                    println!("{:>5}   {:<12.4e}  {:.4e}", l, sob[l], raw[l]);
+                                }
+                            }
+                        }
+                    }
+                    Resp::redraw()
+                }
+                // Ctrl+F: show the SEN reference shape instead of the member
+                'F' if m.ctrl => {
+                    self.show_ref = !self.show_ref;
+                    Resp::redraw()
+                }
                 'F' => {
                     self.field = self.field.next();
                     Resp::redraw()
@@ -1902,6 +2069,11 @@ impl View {
                     self.show_tracks = m.shift;
                     Resp::redraw()
                 }
+                'T' if m.ctrl => {
+                    self.show_tip_trace = !self.show_tip_trace;
+                    self.message = Some(if self.show_tip_trace { "tip traces (Ctrl+T): spicule tips linked across the members, from the lowest C0 up to the current member, in pink".into() } else { "tip traces off".into() });
+                    Resp::redraw()
+                }
                 'T' => {
                     self.show_tips = !self.show_tips;
                     Resp::redraw()
@@ -1924,6 +2096,18 @@ impl View {
                 '4' if m.ctrl => self.run_weights(crate::minimize::Weights::Power(2.0)),
                 // Ctrl+H: hierarchical string, one level (typed count: iterations, required)
                 'H' if m.ctrl => self.run_hstep(if self.rep_given { Some(count as usize) } else { None }),
+                // Alt+K: string images along the full gradient instead of perpendicular to the path (and back)
+                'K' if m.alt => {
+                    let on = !crate::string::string_perp();
+                    crate::string::set_string_perp(on);
+                    self.message = Some(if on {
+                        "string: images move perpendicular to the path (default; Alt+K: full gradient)".into()
+                    } else {
+                        "string: images move along the full projected gradient (simplified string method; the reparametrisation takes over the motion along the path); Alt+K: perpendicular again".into()
+                    });
+                    println!("{}", self.message.as_deref().unwrap_or(""));
+                    Resp::redraw()
+                }
                 'K' if m.ctrl => self.run_string(!m.shift, if self.rep_given { count as usize } else { 200 }),
                 'R' if m.ctrl => self.toggle_regions(2),
                 'V' => self.save_object(),
@@ -1945,6 +2129,18 @@ impl View {
                     Resp::redraw()
                 }
                 'N' => self.run_min(if m.shift { 'N' } else { 'n' }, count),
+                // Ctrl+U: rotation mode for the parameter sphere (reference poles vs shape), arrows / PgUp / PgDn
+                'U' if m.ctrl => {
+                    self.uv_mode = !self.uv_mode;
+                    if self.uv_mode {
+                        self.show_axis = true;
+                        self.uv_net = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                        self.message = Some("rotation mode (Ctrl+U): \u{2191}\u{2193} about the parameter y-axis, \u{2190}\u{2192} about z, PgUp/PgDn about x, 5\u{b0} per press; Shift: all members; the reference stays; Esc / Ctrl+U: off".into());
+                    } else {
+                        self.message = Some("rotation mode off".into());
+                    }
+                    Resp::redraw()
+                }
                 'X' if m.shift => {
                     self.xaxis = (self.xaxis + 1) % 3;
                     Resp::redraw()
@@ -1989,7 +2185,7 @@ impl View {
         let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && (t.1.len() > 1 || self.min_busy)) && !(self.prefer_profile && n > 1);
         // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones);
         // the |Gp| monitor is always shown while a minimisation runs
-        let plot_rect: Option<(i32, i32, i32, i32)> = if (self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace) {
+        let plot_rect: Option<(i32, i32, i32, i32)> = if self.show_spectrum || ((self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace)) {
             if wi >= 520 && hi >= 220 {
                 let pw = ((wi as f32 * self.plot_frac) as i32).clamp(160.min(wi - 160), (wi - 160).max(160));
                 Some((wi - pw, 0, pw, hi))
@@ -2028,10 +2224,22 @@ impl View {
             let r = self.radius as f64;
             let usable = (vw.min(vh) as f64) * if vw > 200 { 0.42 } else { 0.46 };
             self.px_per_unit = usable / r.max(1e-9) * zoom;
-            let lines = if self.show_tracks { self.track_lines(d) } else { Arc::new(Vec::new()) };
+            let mut lines: Vec<Vec<[f32; 3]>> = if self.show_tracks { self.track_lines(d).as_ref().clone() } else { Vec::new() };
+            let mut line_cols: Vec<[f32; 3]> = vec![[0.05, 0.75, 0.15]; lines.len()];
+            if self.show_tip_trace {
+                let tt = self.tiptrace_lines(d);
+                line_cols.extend(std::iter::repeat(TIPTRACE_COLOR).take(tt.len()));
+                lines.extend(tt.iter().cloned());
+            }
             let axis = if self.show_axis { d.pole_axis(self.shape, 1.2) } else { None };
+            let axis2 = if self.show_axis { d.ref_axis(self.shape, 1.2) } else { None };
             let vcols: Option<Vec<[f32; 3]>> = self.cur_regions(d).map(|rg| rg.class.iter().map(|&c| crate::regions::class_color(c)).collect());
-            d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines, axis, vcols.as_deref())
+            if self.show_ref {
+                // Ctrl+F: the SEN reference shape, same scale and view as the members
+                d.render_lines(crate::REF_SHAPE, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &[], &[], &[], None, None, None)
+            } else {
+                d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines, &line_cols, axis, axis2, vcols.as_deref())
+            }
         });
         if let Some((px, py, pw, ph)) = plot_rect {
             let c = crate::render::rgb(if dark { [0.12, 0.12, 0.13] } else { [0.995, 0.995, 0.995] });
@@ -2067,7 +2275,9 @@ impl View {
             self.temt = self.elapsed(d);
         }
         if let (Some(r), Some(d)) = (plot_rect, &doc) {
-            if has_trace {
+            if self.show_spectrum {
+                self.draw_spectrum(&mut g, d, r, fh, dark);
+            } else if has_trace {
                 self.draw_trace(&mut g, d, r, fh, dark);
             } else {
                 self.draw_profile(&mut g, d, r, fh, dark);
@@ -2103,10 +2313,17 @@ impl View {
                                     }
                                 }
                             } else {
-                                lines.extend(d.shape_lines(self.shape));
+                                if self.show_ref {
+                                    lines.extend(ref_lines(d));
+                                } else {
+                                    lines.extend(d.shape_lines(self.shape));
+                                }
                                 lines.push(format!("colour: {}", self.field.label()));
                                 if self.show_tracks {
                                     lines.push(self.tracks_line());
+                                }
+                                if self.show_tip_trace {
+                                    lines.push(self.tiptrace_line());
                                 }
                                 if let Some(rg) = self.cur_regions(d) {
                                     lines.push(regions_line(&rg, self.region_mode));
@@ -2122,6 +2339,10 @@ impl View {
                                         let dv = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
                                         let l = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt().max(1e-300);
                                         lines.push(format!("pole axis (magenta, Alt+Z): pole distance {:.6}, direction ({:.6}, {:.6}, {:.6}); drawn 1.2 x z-range", l, dv[0] / l, dv[1] / l, dv[2] / l));
+                                        if let Some(e) = d.ref_axis_dir() {
+                                            let c = ((dv[0] * e[0] + dv[1] * e[1] + dv[2] * e[2]) / l).abs().clamp(0.0, 1.0);
+                                            lines.push(format!("reference symmetry axis (green): direction ({:.4}, {:.4}, {:.4}), angle to the pole axis {:.2}\u{b0}", e[0], e[1], e[2], c.acos().to_degrees()));
+                                        }
                                     }
                                 }
                                 if set.n_la > 0 {
@@ -2433,12 +2654,147 @@ impl View {
         pts
     }
 
+    /// Ctrl+T: the members from the lowest C0 up to the current one (ordered by C0, ties by member number)
+    fn tiptrace_members(&self, d: &Doc) -> Vec<usize> {
+        let n = d.n_shapes();
+        if self.shape >= n {
+            return Vec::new();
+        }
+        let mut ord: Vec<usize> = (0..n).collect();
+        ord.sort_by(|&a, &b| d.c0(a).partial_cmp(&d.c0(b)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        let pos = ord.iter().position(|&j| j == self.shape).unwrap_or(0);
+        ord.truncate(pos + 1);
+        ord
+    }
+
+    /// Ctrl+T: spicule tips linked across the members (from the lowest C0 up to the current member) as polylines on
+    /// the current surface (cached); the tips are those of each member's own surface parametrisation
+    fn tiptrace_lines(&mut self, d: &Doc) -> Arc<Vec<Vec<[f32; 3]>>> {
+        use std::hash::{Hash, Hasher};
+        let mem = self.tiptrace_members(d);
+        self.tiptrace_want = mem.len();
+        // in the window the spicules of the background prefetch (members not ready yet are left out and come in
+        // later); for GIF frames and the dry run all of them, computed if needed
+        let snaps: Vec<Vec<[f64; 2]>> = mem.iter().filter_map(|&k| if self.sweeping { d.spicules(k) } else { d.cached_spicules(k) }.map(|sp| sp.tips_uv.clone())).collect();
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (self.shape, d.is_edited(self.shape)).hash(&mut hs);
+        for s in &snaps {
+            s.len().hash(&mut hs);
+            for p in s {
+                p[0].to_bits().hash(&mut hs);
+                p[1].to_bits().hash(&mut hs);
+            }
+        }
+        if let Some(c) = d.coef(self.shape) {
+            for x in c.iter().take(8) {
+                x.to_bits().hash(&mut hs);
+            }
+        }
+        let key = hs.finish();
+        if let Some(c) = self.tiptrace_cache.as_ref().filter(|c| c.0 == key) {
+            return c.3.clone();
+        }
+        let tr = crate::spicules::tracks(&snaps, crate::spicules::TRACK_CUTOFF);
+        let pts = Arc::new(d.track_points(self.shape, &tr));
+        self.tiptrace_cache = Some((key, tr.len(), snaps.len(), pts.clone()));
+        pts
+    }
+
+    fn tiptrace_line(&self) -> String {
+        match &self.tiptrace_cache {
+            Some((_, nt, ns, _)) => format!("tip traces (pink): {nt} over {ns} member(s) from the lowest C0{}   Ctrl+T off", if *ns < self.tiptrace_want { format!(" ({ns} of {} ready)", self.tiptrace_want) } else { String::new() }),
+            None => "tip traces (pink): from the lowest C0   Ctrl+T off".into(),
+        }
+    }
+
     fn tracks_line(&self) -> String {
         let src = if self.tracks_frames { "chain frames" } else { "minimisation steps" };
         match &self.tracks_cache {
             Some((_, nt, ns, _)) => format!("spicule tracks (green): {nt} over {ns} {src}   q off \u{b7} Alt+Q {}", if self.tracks_frames { "steps" } else { "frames" }),
             None => format!("spicule tracks (green): {src}"),
         }
+    }
+
+    /// Ctrl+D: the projected gradient of the current member per spherical-harmonic degree l (log scale): Sobolev
+    /// gradient (the parts of |Gp|) and unweighted gradient (high-l content, e.g. quadrature noise of the grid)
+    fn draw_spectrum(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
+        use std::hash::{Hash, Hasher};
+        let j = self.shape;
+        let Some(a) = d.coef(j) else { return };
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (j, d.grid_alt(), d.weights_info()).hash(&mut hs);
+        d.c0(j).to_bits().hash(&mut hs);
+        for x in &a {
+            x.to_bits().hash(&mut hs);
+        }
+        let key = hs.finish();
+        if self.spectrum_cache.as_ref().map_or(true, |c| c.0 != key) {
+            if let Some((s, w, gp)) = d.gradient_spectrum(j) {
+                self.spectrum_cache = Some((key, s, w, gp));
+            }
+        }
+        let Some((_, sob, raw, gp)) = self.spectrum_cache.clone() else { return };
+        let (rx, ry, rw, rh) = r;
+        let (fg, grid) = if dark { (0xF0F0F0u32, 0x404048u32) } else { (0x202020u32, 0xD8D8DCu32) };
+        let (fsize, ssize) = (fh as f32, (fh - 3).max(11) as f32);
+        let (cs, cw) = (if dark { 0x90C0FFu32 } else { 0x3060C0u32 }, 0xD07010u32);
+        let x0 = rx + 72;
+        let x1 = rx + rw - 22;
+        let y0 = ry + 3 * fh + 40;
+        let y1 = ry + rh - (3 * fh + 14);
+        if x1 - x0 < 40 || y1 - y0 < 30 || sob.len() < 2 {
+            return;
+        }
+        if rx > 0 {
+            frame(g, rx, ry, rx, ry + rh - 1, grid, 1);
+        } else {
+            frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
+        }
+        let lmax = sob.len() - 1;
+        let lg = |v: f64| v.max(1e-300).log10();
+        let vals: Vec<f64> = sob.iter().chain(raw.iter()).skip(1).filter(|v| **v > 0.0).map(|&v| lg(v)).collect();
+        let (mut lo, mut hi) = vals.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        if !lo.is_finite() {
+            lo = -16.0;
+            hi = 0.0;
+        }
+        lo = lo.floor().max(-18.0);
+        hi = hi.ceil().max(lo + 1.0);
+        let px = |l: usize| x0 + ((x1 - x0) as f64 * (l as f64 - 1.0) / (lmax as f64 - 1.0).max(1.0)).round() as i32;
+        let py = |v: f64| y1 - ((y1 - y0) as f64 * (v.clamp(lo, hi) - lo) / (hi - lo)).round() as i32;
+        let step = ((hi - lo) / 8.0).ceil().max(1.0);
+        let mut e = lo;
+        while e <= hi + 1e-9 {
+            let y = py(e);
+            for x in x0..=x1 {
+                put(g, x, y, grid);
+            }
+            text(g, x0 - 6, y - fh / 2 + 1, &format!("1e{}", e as i64), ssize, FontKind::Normal, fg, Align::Right);
+            e += step;
+        }
+        let lstep = ((lmax as f64) / 10.0).ceil().max(1.0) as usize;
+        let mut l = 1;
+        while l <= lmax {
+            text(g, px(l), y1 + 4, &format!("{l}"), ssize, FontKind::Normal, fg, Align::Center);
+            l += lstep;
+        }
+        text(g, (x0 + x1) / 2, y1 + fh + 8, "degree l", ssize, FontKind::Normal, fg, Align::Center);
+        for (series, col) in [(&raw, cw), (&sob, cs)] {
+            let mut last: Option<(i32, i32)> = None;
+            for l in 1..=lmax {
+                let (x, y) = (px(l), py(lg(series[l])));
+                if let Some((xa, ya)) = last {
+                    line(g, xa, ya, x, y, col, true);
+                }
+                for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (0, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    put(g, x + dx, y + dy, col);
+                }
+                last = Some((x, y));
+            }
+        }
+        text(g, rx + 14, ry + 8, &format!("projected gradient per degree l, member {}   |Gp| = {:.3e}", j + 1, gp), fsize, FontKind::Normal, fg, Align::Left);
+        text(g, rx + 14, ry + 8 + fh + 4, "blue: Sobolev (parts of |Gp|)  \u{b7}  orange: unweighted (grid / high-l content)", ssize, FontKind::Normal, fg, Align::Left);
+        text(g, rx + 14, ry + 8 + 2 * fh + 8, &format!("{}  \u{b7}  Ctrl+D off \u{b7} Ctrl+G grid", d.min_model().map(|m| m.info.split(", ").next().unwrap_or("").to_string()).unwrap_or_default()), ssize, FontKind::Normal, if dark { 0xB0B0B0 } else { 0x606060 }, Align::Left);
     }
 
     /// minimisation trace of the current shape: log10 |Gp| per step (points coloured by method)
@@ -2504,6 +2860,23 @@ impl View {
                     y += 8;
                 }
                 text(g, x + 3, y0 + 2, "restart", ssize, FontKind::Normal, if dark { 0x8090A0 } else { 0x7080A0 }, Align::Left);
+            }
+        }
+        // re-orientations of the parameter sphere (Ctrl+U): dashed green vertical line; consecutive ones labelled once
+        let green = if dark { 0x40C060u32 } else { 0x209040u32 };
+        for k in 1..n {
+            if tr[k].method == "Reorient" {
+                let x = px(k);
+                let mut y = y0;
+                while y < y1 {
+                    for yy in y..(y + 4).min(y1) {
+                        put(g, x, yy, green);
+                    }
+                    y += 8;
+                }
+                if k + 1 >= n || tr[k + 1].method != "Reorient" {
+                    text(g, x + 3, y0 + fh + 4, "reorient", ssize, FontKind::Normal, green, Align::Left);
+                }
             }
         }
         // spicule count: label at the first known value, orange tick and new count where it changes
@@ -2821,3 +3194,20 @@ pub fn write_gif(out: &std::path::Path, frames: &[Vec<u32>], w: usize, h: usize,
     drop(enc);
     Ok(std::fs::metadata(out)?.len())
 }
+
+/// info lines of the SEN reference shape (Ctrl+F)
+fn ref_lines(d: &Doc) -> Vec<String> {
+    let mut l = vec!["SEN reference shape (Ctrl+F: back to the members)".to_string()];
+    if let Ok(s) = &d.set {
+        let a = s.aref;
+        // semi-axes of the ellipsoid: lengths of the columns of the l = 1 coefficient block (Y_1m normalisation)
+        let ax: Vec<f64> = (0..3).map(|c| (0..3).map(|r| a[r][c] * a[r][c]).sum::<f64>().sqrt() * 0.488602511902919).collect();
+        l.push(format!("ellipsoid of the l = 1 rows of ARef, semi-axes {:.4} {:.4} {:.4} (x, y, z)", ax[0], ax[1], ax[2]));
+        if let Some(v) = d.reference_view() {
+            l.push(format!("A_ref = {:.4}   V_ref = {:.4}", v.energy.area, v.energy.volume));
+        }
+        l.push(if s.sen { format!("used for Ws: {}", d.min_model().map(|m| m.info.clone()).unwrap_or_default()) } else { "not used: the object has no $ref (Ws = 0); Shift+Ctrl+F inserts the standard one".into() });
+    }
+    l
+}
+

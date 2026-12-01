@@ -60,6 +60,11 @@ options
                      and then runs k string iterations (k required). On the current members (a string file), or
                      after --string N on the new string; writes <file>-hstring-nxk.qs2 and the profile .csv.
                      Key Ctrl+H in the window: one level, with the typed count as k (e.g. 50 Ctrl+H)
+  --other-grid       energies and minimisation on the other kind of grid (key Ctrl+G): a stored Fibonacci grid
+                     -> Gauss-Legendre Grid_for_L(L, RGrid), a Gauss-Legendre grid -> Fibonacci
+                     Grid_for_L(L, WGrid); the file keeps its grid
+  --string-perp on|off  on (default): string images descend perpendicular to the path; off: along the full
+                     projected gradient (simplified string method, as StringTrans(ortho_proj = FALSE)); key Alt+K
   --threads-per-image K  string iterations (--string, Ctrl+K): K threads per image and as many images side by
                      side as the threads allow (--threads, else all logical CPUs); default 6; with fewer images the
                      spare threads go to the images (one image: up to 16 threads)
@@ -106,6 +111,8 @@ window controls: left drag rotate | right drag / shift+drag pan | wheel zoom | d
   Ctrl+N: plot energies without the C0 terms -K_b C0 C + 1/2 K_b C0^2 A (column E_wo_C0 in the tables)
   Shift+X: x axis of the plot (C0 / arc length s / C)
   Ctrl+K: new string from the end members (--string-images M images, default 34) | Ctrl+Shift+K: continue
+  Ctrl+G: energies and minimisation on the other grid (Fibonacci <-> Gauss-Legendre)
+  Alt+K: string images perpendicular to the path (default) <-> full gradient
   k Ctrl+H: hierarchical string step: a new member (spline midpoint) between every two members, then k iterations
   Ctrl+B: baseline energy plot (C0 terms removed, right end brought to the left end, linear along the x axis)
   Ctrl+0 / Ctrl+1 / Ctrl+4: Sobolev weights power 0 / 1 / 2 | Ctrl+2 (Shift: per degree l): from the Hessian
@@ -153,10 +160,11 @@ pub struct Opts {
     pub string_tol: memrbcv_core::string::StringTol,
     pub weights: Option<memrbcv_core::minimize::Weights>,
     pub hsteps: Option<(usize, usize)>,
+    pub other_grid: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -217,6 +225,12 @@ fn parse_args() -> Result<Opts, String> {
             "--overall-command" => o.overall = Some(val(&mut i)?),
             "--keep" => o.keep = Some(val(&mut i)?),
             "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
+            "--other-grid" => o.other_grid = true,
+            "--string-perp" => match val(&mut i)?.as_str() {
+                "on" => memrbcv_core::string::set_string_perp(true),
+                "off" => memrbcv_core::string::set_string_perp(false),
+                _ => return Err("--string-perp on|off".into()),
+            },
             "--string-hsteps" => {
                 let v = val(&mut i)?;
                 let e = "--string-hsteps n,k (n levels of insertions, each followed by k string iterations; k is required)";
@@ -448,6 +462,15 @@ fn run() -> i32 {
                     eprintln!("error: --insert-after {k}: {e}");
                     return 1;
                 }
+            }
+        }
+    }
+    if o.other_grid {
+        match doc.toggle_grid() {
+            Ok(info) => println!("energy grid: {}", info.split(", ").next().unwrap_or("")),
+            Err(e) => {
+                eprintln!("error: --other-grid: {e}");
+                return 1;
             }
         }
     }
@@ -1123,7 +1146,7 @@ fn string_work(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n
     }
     let t0 = std::time::Instant::now();
     let (pi, pt) = memrbcv_core::string::parallel_layout(doc.n_shapes().saturating_sub(2));
-    println!("parallel: {pi} image(s) at a time with {pt} thread(s) each ({} threads available)", memrbcv_core::geom::total_threads());
+    println!("parallel: {pi} image(s) at a time with {pt} thread(s) each ({} threads available); images move {}", memrbcv_core::geom::total_threads(), if memrbcv_core::string::string_perp() { "perpendicular to the path" } else { "along the full gradient (--string-perp off)" });
     let progress = |_: &str| {};
     let after = |r: &memrbcv_core::string::StringResult| {
         live.publish(r, format!("string iteration {} (command line run; Esc stops)", r.iterations));

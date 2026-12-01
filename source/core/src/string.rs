@@ -37,6 +37,18 @@ pub fn set_string_images(n: usize) {
     STRING_IMAGES.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+static STRING_PERP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// the images descend perpendicular to the path (default) or along the full projected gradient (`--string-perp off`,
+/// Alt+K; simplified string method of E, Ren, Vanden-Eijnden 2007, as MemRBC.CUDA StringTrans(ortho_proj = FALSE))
+pub fn set_string_perp(on: bool) {
+    STRING_PERP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn string_perp() -> bool {
+    STRING_PERP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static THREADS_PER_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(6);
 
 /// threads per image of the string iterations (--threads-per-image; default 6)
@@ -248,6 +260,7 @@ pub const SMOOTH: f64 = 0.1;
 /// returns (new coefficients, step length, |g_perp| at the start (Euclidean, as |Gp|))
 #[allow(clippy::too_many_arguments)]
 fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb: bool, alpha0: f64, alpha_cap: f64, nbb: usize, step_cap: f64) -> (Vec<f64>, f64, f64) {
+    let perp = string_perp();
     let mut a = a0.to_vec();
     let mut alpha = alpha0;
     let (mut a_prev, mut d_prev): (Option<Vec<f64>>, Option<Vec<f64>>) = (None, None);
@@ -263,7 +276,9 @@ fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb
             g0 = dperp.iter().map(|x| x * x).sum::<f64>().sqrt();
         }
         // descent direction: the perpendicular part; climbing: the tangential part reversed (uphill along the path)
-        let dir: Vec<f64> = if climb { dperp.iter().zip(tau).map(|(x, y)| x - ct * y).collect() } else { dperp.clone() };
+        // with --string-perp off (Alt+K) the full projected gradient (simplified string method: the reparametrisation
+        // alone takes care of the motion along the path)
+        let dir: Vec<f64> = if climb { dperp.iter().zip(tau).map(|(x, y)| x - ct * y).collect() } else if perp { dperp.clone() } else { d.clone() };
         if let (Some(ap), Some(dp)) = (&a_prev, &d_prev) {
             let sv: Vec<f64> = a.iter().zip(ap).map(|(x, y)| x - y).collect();
             let yv: Vec<f64> = dir.iter().zip(dp).map(|(x, y)| x - y).collect();
@@ -286,7 +301,7 @@ fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb
             ehist.remove(0);
         }
         let eref = ehist.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let dd = mm.wdot(&dperp, &dperp);
+        let dd = mm.wdot(&dir, &dir);
         let mut accepted = None;
         for _ in 0..12 {
             let at: Vec<f64> = a.iter().zip(&dir).map(|(x, y)| x - alpha * y).collect();

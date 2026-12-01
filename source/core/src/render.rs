@@ -138,13 +138,17 @@ pub struct RenderOpts {
     /// polylines on the surface (spicule tracks), model coordinates, drawn where visible
     pub lines: Vec<Vec<[f32; 3]>>,
     pub line_color: [f32; 3],
-    /// a straight axis (pole to pole, extended): solid where visible, dashed where hidden by the surface
+    /// colour per polyline (empty or shorter: `line_color`)
+    pub line_colors: Vec<[f32; 3]>,
+    /// a straight axis (pole to pole, extended): solid where visible, dashed where hidden by the surface (magenta)
     pub axis: Option<[[f32; 3]; 2]>,
+    /// a second axis drawn the same way in green (symmetry axis of the SEN reference)
+    pub axis2: Option<[[f32; 3]; 2]>,
 }
 
 impl Default for RenderOpts {
     fn default() -> Self {
-        RenderOpts { r: view_matrix(0.0, -60.0), center: [0.0; 3], scale: 1.0, cx: 0.0, cy: 0.0, light: [-0.4, 0.5, 1.0], ambient: 0.36, specular: 0.25, clip: None, section_color: [0.80, 0.78, 0.74], contour_color: [0.05, 0.05, 0.05], markers: Vec::new(), lines: Vec::new(), line_color: [0.05, 0.75, 0.15], axis: None }
+        RenderOpts { r: view_matrix(0.0, -60.0), center: [0.0; 3], scale: 1.0, cx: 0.0, cy: 0.0, light: [-0.4, 0.5, 1.0], ambient: 0.36, specular: 0.25, clip: None, section_color: [0.80, 0.78, 0.74], contour_color: [0.05, 0.05, 0.05], markers: Vec::new(), lines: Vec::new(), line_color: [0.05, 0.75, 0.15], line_colors: Vec::new(), axis: None, axis2: None }
     }
 }
 
@@ -256,7 +260,7 @@ pub fn render(img: &mut Image, x: &[[f32; 3]], nrm: &[[f32; 3]], col: &[[f32; 3]
     if !o.lines.is_empty() {
         let zr = sz.iter().fold(0.0f64, |m, &z| m.max(z.abs()));
         let tol = 0.03 * zr.max(1e-9);
-        let lc = rgb(o.line_color);
+        let lc0 = rgb(o.line_color);
         let proj = |q: &[f32; 3]| {
             let p = [q[0] as f64 - o.center[0], q[1] as f64 - o.center[1], q[2] as f64 - o.center[2]];
             (
@@ -265,7 +269,8 @@ pub fn render(img: &mut Image, x: &[[f32; 3]], nrm: &[[f32; 3]], col: &[[f32; 3]
                 r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2],
             )
         };
-        for pl in &o.lines {
+        for (li, pl) in o.lines.iter().enumerate() {
+            let lc = o.line_colors.get(li).map_or(lc0, |c| rgb(*c));
             for s in pl.windows(2) {
                 let (a, b) = (proj(&s[0]), proj(&s[1]));
                 let m = ((b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil() as usize).clamp(1, 4096);
@@ -290,10 +295,11 @@ pub fn render(img: &mut Image, x: &[[f32; 3]], nrm: &[[f32; 3]], col: &[[f32; 3]
         }
     }
     // axis: 3 px solid where visible, 1 px dashed where behind / inside the surface
-    if let Some([p0, p1]) = o.axis {
+    for (ax, acol) in [(o.axis, [0.85f32, 0.10, 0.85]), (o.axis2, [0.05f32, 0.65, 0.15])] {
+        let Some([p0, p1]) = ax else { continue };
         let zr = sz.iter().fold(0.0f64, |m, &z| m.max(z.abs()));
         let tol = 0.01 * zr.max(1e-9);
-        let col = rgb([0.85, 0.10, 0.85]);
+        let col = rgb(acol);
         let proj = |q: &[f32; 3]| {
             let p = [q[0] as f64 - o.center[0], q[1] as f64 - o.center[1], q[2] as f64 - o.center[2]];
             (

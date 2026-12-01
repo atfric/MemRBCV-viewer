@@ -136,6 +136,9 @@ pub struct ShapeSet {
     pub c0_attr: Option<Vec<f64>>,
     pub par: Params,
     pub aref: [[f64; 3]; 3],
+    /// SEN energy on: false for a MemChain without $ref (MemRBC.CUDA then has Ws = 0; Shift+Ctrl+F inserts the
+    /// standard reference)
+    pub sen: bool,
     pub assumed: Vec<String>,
     pub info: Info,
     /// grid stored in the object with its triangulation ($grid of MemChain: U, V, faces), used for the
@@ -277,6 +280,7 @@ pub fn method_code(m: &str) -> f64 {
         "PRSD_BB" => 2.0,
         "Newton-FD" => 3.0,
         "Newton-HVP" => 4.0,
+        "Reorient" => 5.0,
         _ => 9.0,
     }
 }
@@ -288,6 +292,7 @@ pub fn method_name(c: f64) -> &'static str {
         2 => "PRSD_BB",
         3 => "Newton-FD",
         4 => "Newton-HVP",
+        5 => "Reorient",
         _ => "other",
     }
 }
@@ -460,6 +465,15 @@ fn stored_grid(obj: &RObj) -> Option<StoredGrid> {
 }
 
 impl ShapeSet {
+    /// parameters of the energy models: Ka = mu = 0 without SEN reference (Ws and its gradient vanish)
+    pub fn model_par(&self) -> Params {
+        let mut p = self.par.clone();
+        if !self.sen {
+            p.ka = 0.0;
+            p.mu = 0.0;
+        }
+        p
+    }
     pub fn coef(&self, j: usize) -> &[f64] {
         &self.phi[j * 3 * self.k..(j + 1) * 3 * self.k]
     }
@@ -759,7 +773,13 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     let min_hist = min_hist(obj, n);
     let string_trans = string_trans(obj, n);
     let l0 = lp.l0;
-    Ok(ShapeSet { string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    // MemRBC.CUDA: a chain without $ref has no shear-elastic network energy (Ws = 0)
+    let sen = !(obj.inherits(&["MemChain"]) && obj.get_exact("ref").map_or(true, |r| r.is_null()));
+    if !sen {
+        assumed.retain(|a| a != "standard ellipsoid SEN reference");
+        assumed.push("no SEN reference ($ref NULL): Ws = 0 as in MemRBC.CUDA \u{2013} Shift+Ctrl+F inserts the standard one".into());
+    }
+    Ok(ShapeSet { sen, string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

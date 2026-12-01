@@ -55,6 +55,18 @@ $$\boldsymbol\lambda = (J S J^\top)^{+}\, J S\,\nabla E,\qquad \mathbf d = S\,(\
 - **Pseudo-inverse:** (·)⁺ is a symmetric (Moore–Penrose [8]) pseudo-inverse (eigendecomposition, `pinv_sym`), so constraint gradients that are almost dependent are handled safely.
 - **|Gp|:** the reported |Gp| is the Euclidean length ‖d‖₂ of this vector, as R reports it. It is zero at a constrained stationary point. It is the quantity shown in the |Gp| plot and used by the stopping criterion `--gp-tol`, default 5e-10.
 
+**Gradient spectrum (Ctrl+D).** The projected gradient is split by spherical-harmonic degree l: G_l = (Σ_{m, xyz} d²)^½ over the rows of degree l.
+
+- **Sobolev part:** with d = S(∇E − Jᵀλ), Σ_l G_l² = |Gp|².
+- **Unweighted part:** the same with ∇E − Jᵀλ, without the l⁻⁴ damping of S.
+
+Example (L12 stomatocyte, member 1, converged on its stored Fibonacci grid to |Gp| = 3.7·10⁻¹⁴): on the Gauss–Legendre grid of the same size (Ctrl+G) the same shape has |Gp| = 2.1·10⁻³. Its unweighted gradient grows with l, up to 0.44 at l = 11, mostly in the odd degrees. The quadrature error of the Fibonacci grid moves the minimum mainly in high, odd modes.
+
+**Re-parametrisation by a rotation of the parameter sphere (Ctrl+U mode).** X′(p) = X(Rp) is again of degree L. Its coefficients come from projection onto the orthonormal real harmonics, ∫ X(Rp) Y_lm(p) dΩ. The quadrature is Gauss–Legendre in cos u (L + 4 points) and uniform in v (2L + 4 points), exact for the degree-2L integrand. This is the same result as rotating each degree-l block by its rotation matrix (Pinchon & Hoggan, as in MemRBC4 `RotateX.R`; `rotUV` fits it by least squares on the grid). The arrow keys apply R in 5° steps about the parameter axes.
+
+- **Invariants:** the surface is unchanged, so A, V, C and Wb are invariant. On the Gauss–Legendre grid they agree to 1e-9 … 1e-14, on a Fibonacci grid only to its quadrature error (~1e-5).
+- **Shear energy:** Ws changes, because the reference metric sits at fixed parameter points. Example (L12 stomatocyte): 8 × 5° about y raise Ws from 1.4997 to 30.25 aJ, and 8 × −5° restore the coefficients to 3e-13.
+
 ### 2.3 Constraint iteration (`consiter`)
 
 This brings a shape back onto the constraints. Each pass computes the residuals r_k = Q_k(**a**) − T_k and takes the shortest correction in the W-norm that removes them to first order (a minimum-norm Gauss–Newton step for an underdetermined system [7]; in manifold terms a retraction onto the constraint set [31]):
@@ -218,6 +230,7 @@ Implemented in `source/core/src/string.rs`. The path between two fixed end shape
 1. **Alignment.** Each image is rotated onto its predecessor, so that rigid rotations (exact symmetries of the energy) do not add path length.
 2. **Tangents.** τ_j uses the upwind / energy-weighted rule of Henkelman and Jónsson [30], normalised in the W norm.
 3. **Perpendicular relaxation.** Each inner image, in parallel with serial evaluations inside, runs one S block: 10 Barzilai–Borwein steps on the projected Sobolev gradient d with its component along the path removed, d⊥ = d − (⟨d, τ⟩_W / ⟨τ, τ⟩_W) τ. The non-monotone line search is the one of PRSD_BB (section 4). The image's total move per iteration is limited to half the mean image spacing, which keeps the path from zig-zagging.
+   With `--string-perp off` (Alt+K) the images take the BB steps along the full projected gradient d instead of d⊥. This is the simplified string method [28]: the reparametrisation (step 6) alone removes the motion along the path. The line search then uses ⟨d, d⟩_W; the convergence measure stays |g⊥|.
 4. **Climbing image** [33] (climbing string [36]; in auto mode once the path is stationary, or with `--string-climb on`):
    - The highest inner image relaxes perpendicular to the path like the others.
    - Along the path, it moves to the maximum of the parabola through its own energy and its two neighbours' energies (one step of successive parabolic interpolation [37]), over their W distances (at most half a spacing per iteration).

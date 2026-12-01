@@ -63,14 +63,25 @@ impl MinModel {
                 let n = d.u.len();
                 let grid = Grid { n: 0, nu: 0, nv: 0, u: d.u.clone(), v: d.v.clone(), w: d.w.clone(), faces: Vec::new() };
                 let wf = d.wf.clone().unwrap_or_else(|| basis.wf(1.0));
-                let model = match &d.refs {
-                    Some(r) => Model::with_refs(basis, grid, s.par.clone(), s.aref, r),
-                    None => Model::new(basis, grid, s.par.clone(), s.aref),
+                // the SEN reference is recomputed from ARef (ellipsoid of its l = 1 rows), as MemRBC.CUDA Chain_load()
+                // does by default (ref_init = TRUE); a stored $ref that differs from it is reported
+                let model = Model::new(basis, grid, s.model_par(), s.aref);
+                let refnote = match &d.refs {
+                    Some(r) if s.sen => {
+                        // deviations relative to the scale of the metric (gi12 is often round-off zero: scaled by gi11, gi22)
+                        let mx = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-300);
+                        let gsc = mx(&r[0]).max(mx(&r[2]));
+                        let dev1 = |stored: &[f64], f: &dyn Fn(&crate::geom::RefPt) -> f64, sc: f64| model.refs.iter().zip(stored).fold(0.0f64, |m, (p, x)| m.max((f(p) - x).abs())) / sc;
+                        let dev = [dev1(&r[0], &|p| p.gi11, gsc), dev1(&r[1], &|p| p.gi12, gsc), dev1(&r[2], &|p| p.gi22, gsc), dev1(&r[3], &|p| p.da, mx(&r[3]))].into_iter().fold(0.0f64, f64::max);
+                        if dev > 1e-8 { format!("recomputed from ARef (l = 1) as Chain_load(); the stored $ref differs by {dev:.1e} (rel.)") } else { "recomputed from ARef (l = 1), = stored".into() }
+                    }
+                    _ if !s.sen => "no (Ws = 0)".into(),
+                    _ => "ARef (l = 1)".into(),
                 };
                 let info = format!(
                     "stored {} grid ({n} points), {} SEN reference, {} Sobolev weights",
                     d.kind,
-                    if d.refs.is_some() { "stored" } else { "ARef" },
+                    refnote,
                     if d.wf.is_some() { "stored" } else { "power-1" }
                 );
                 Some(MinModel { model, wf, ai, info })
@@ -78,7 +89,7 @@ impl MinModel {
             None => {
                 let n = crate::geom::grid_n(s.l);
                 let wf = basis.wf(1.0);
-                let model = Model::new(basis, Grid::gls(n), s.par.clone(), s.aref);
+                let model = Model::new(basis, Grid::gls(n), s.model_par(), s.aref);
                 Some(MinModel { model, wf, ai, info: format!("GLS grid n = {n}, ARef SEN reference, power-1 Sobolev weights") })
             }
         }
@@ -108,6 +119,32 @@ impl MinModel {
     pub fn energy_only(&self, a: &[f64], c0: f64) -> crate::geom::Energy {
         self.model.evaluate(a, c0, false).energy
     }
+    /// gradient spectrum per spherical-harmonic degree l = 1 .. L (Ctrl+D): for the projected gradient on the Area /
+    /// Volume tangent space, sqrt(sum over m and x, y, z of the squares) per l, (1) of the Sobolev gradient
+    /// d = S (grad E - J^T lam) (the quantity of |Gp|: sum of squares over l = |Gp|^2) and (2) of the unweighted
+    /// g - J^T lam (shows high-l content, e.g. quadrature noise, that S damps). Returns (sobolev, unweighted, |Gp|).
+    pub fn gradient_spectrum(&self, a: &[f64], c0: f64) -> (Vec<f64>, Vec<f64>, f64) {
+        let ev = self.model.evaluate(a, c0, true);
+        let (d, _) = self.project(&ev.grad_e, &[&ev.grad_a, &ev.grad_v]);
+        let lmax = self.model.basis.l.iter().copied().max().unwrap_or(0);
+        let (mut sob, mut raw) = (vec![0.0; lmax + 1], vec![0.0; lmax + 1]);
+        for (i, x) in d.iter().enumerate() {
+            let r = i % self.ai;
+            let l = self.model.basis.l[r];
+            sob[l] += x * x;
+            let g = x / self.s(i);
+            raw[l] += g * g;
+        }
+        let gp = sob.iter().sum::<f64>().sqrt();
+        (sob.iter().map(|x| x.sqrt()).collect(), raw.iter().map(|x| x.sqrt()).collect(), gp)
+    }
+
+    /// the same model (parameters, reference ARef, Sobolev weights) on another integration grid
+    pub fn with_grid(&self, grid: Grid, info: String) -> MinModel {
+        let model = Model::new(self.model.basis.clone(), grid, self.model.par.clone(), self.model.aref);
+        MinModel { model, wf: self.wf.clone(), ai: self.ai, info }
+    }
+
     /// the same model with other Sobolev weights wf (one per coefficient row), described by `desc`
     pub fn with_weights(&self, wf: Vec<f64>, desc: &str) -> MinModel {
         let head = self.info.rsplit_once(", ").map_or(self.info.as_str(), |x| x.0);
@@ -404,6 +441,12 @@ impl Session {
         let cmax = c.iter().fold(0.0f64, |x, v| x.max(v.abs()));
         let Ev { e, ge, gq, .. } = ev;
         State { e, gpn: pg.iter().map(|x| x * x).sum::<f64>().sqrt(), cmax, lam, c, ge, j: gq.into_iter().take(m).collect() }
+    }
+
+    /// a marker row in the trace (e.g. "Reorient": the parameter sphere was rotated, Ctrl+U) with E, |Gp| and
+    /// max|c| at the present coefficients
+    pub fn mark(&mut self, mm: &MinModel, method: &'static str, info: String) -> TraceRow {
+        self.record(mm, method, info, std::time::Instant::now())
     }
 
     fn record(&mut self, mm: &MinModel, method: &'static str, info: String, t0: std::time::Instant) -> TraceRow {

@@ -109,6 +109,12 @@ pub struct Doc {
     st_span: Option<TopSpan>,
     /// shapes mirrored in z on loading because their volume was negative
     pub orient_note: Option<String>,
+    /// Shift+Ctrl+F inserted the standard SEN reference (written to $ref on saving)
+    pub ref_new: bool,
+    /// the reference shape as a surface (Ctrl+F)
+    ref_view: OnceLock<Arc<ShapeView>>,
+    /// Ctrl+G: energies and minimisation on the other kind of grid (Fibonacci <-> Gauss-Legendre)
+    grid_alt: std::sync::atomic::AtomicBool,
     /// the file's R serialization stream and container (to write the object back), and per shape the byte offset of
     /// its coefficient vector in it with the index of the first element
     source: Option<rser::Source>,
@@ -175,6 +181,9 @@ struct Entry {
     c0: Option<f64>,
 }
 
+/// shape index for [Doc::render_lines] that draws the SEN reference shape (Ctrl+F)
+pub const REF_SHAPE: usize = usize::MAX;
+
 /// `<stem>-viewer.<ext>` next to `p` (`-viewer2`, `-viewer3`, ... if it exists)
 pub fn modified_path(p: &std::path::Path, ext: &str) -> std::path::PathBuf {
     let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
@@ -225,8 +234,8 @@ impl Doc {
             Ok(s) => {
                 let basis = Basis::new(s.l, s.pointsym);
                 let n = geom::grid_n(s.l);
-                let m = Model::new(basis.clone(), Grid::gls(n), s.par.clone(), s.aref);
-                let d = if n < DISPLAY_MIN_N { Some(Model::new(basis, Grid::gls(DISPLAY_MIN_N), s.par.clone(), s.aref)) } else { None };
+                let m = Model::new(basis.clone(), Grid::gls(n), s.model_par(), s.aref);
+                let d = if n < DISPLAY_MIN_N { Some(Model::new(basis, Grid::gls(DISPLAY_MIN_N), s.model_par(), s.aref)) } else { None };
                 (Some(m), d)
             }
             Err(_) => (None, None),
@@ -298,7 +307,7 @@ impl Doc {
                 let n = g.u.len();
                 let grid = Grid { n: 0, nu: 0, nv: 0, u: g.u.clone(), v: g.v.clone(), w: vec![0.0; n], faces: g.faces.clone() };
                 let nb = spicules::neighbours(n, &g.faces);
-                (Model::new(Basis::new(s.l, s.pointsym), grid, s.par.clone(), s.aref), nb)
+                (Model::new(Basis::new(s.l, s.pointsym), grid, s.model_par(), s.aref), nb)
             }),
             Err(_) => None,
         };
@@ -343,6 +352,9 @@ impl Doc {
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             sp_settings: spicules::SpiculeSettings::default(),
             orient_note: None,
+            ref_new: false,
+            ref_view: OnceLock::new(),
+            grid_alt: std::sync::atomic::AtomicBool::new(false),
         };
         d.fix_orientation();
         Ok(d)
@@ -489,7 +501,7 @@ impl Doc {
         Some(e.view.get_or_init(|| {
             let mut v = self.compute_view(m, &a, self.c0(j));
             // energies on the stored grid of the object (as R computes them) when it has one
-            if let Some(mm) = self.min_model().filter(|mm| mm.is_stored()) {
+            if let Some(mm) = self.min_model().filter(|mm| mm.is_stored() || self.grid_alt()) {
                 if let Some(vm) = Arc::get_mut(&mut v) {
                     vm.energy = mm.energy_only(&a, self.c0(j));
                 }
@@ -548,7 +560,7 @@ impl Doc {
         let a = self.coef_in(&e, j)?;
         Some(
             e.grad
-                .get_or_init(|| match self.min_model().filter(|mm| mm.is_stored()) {
+                .get_or_init(|| match self.min_model().filter(|mm| mm.is_stored() || self.grid_alt()) {
                     Some(mm) => mm.evaluate_norms(&a, self.c0(j)).1,
                     None => m.evaluate(&a, self.c0(j), true).grad.unwrap_or_default(),
                 })
@@ -671,6 +683,7 @@ impl Doc {
         self.write_tracks(&mut payload, s, src.xdr, &mut splices)?;
         self.write_weights(&mut payload, src.xdr, &mut splices)?;
         self.upgrade_stringtrans(&mut payload, src.xdr, &mut splices)?;
+        self.write_ref(&mut payload, src.xdr, &mut splices)?;
         splices.sort_by(|a, b| b.0.cmp(&a.0));
         for (a, b, r) in splices {
             payload.splice(a..b, r);
@@ -894,6 +907,139 @@ impl Doc {
             splices.push((top.names.1, top.names.1, c));
         }
         Ok(())
+    }
+
+    /// whether the energies include the shear-elastic network (false: MemChain without $ref, Ws = 0 as in R)
+    pub fn has_sen(&self) -> bool {
+        self.set.as_ref().map_or(true, |s| s.sen)
+    }
+
+    /// Shift+Ctrl+F: a MemChain without SEN reference gets the standard one (ellipsoid of the l = 1 rows of
+    /// ARef_standard(), Lref = 1, as MemRBC.CUDA Chain_Ref()); energies are recomputed with Ws, and saving writes
+    /// $ref. Returns the new document.
+    pub fn with_standard_ref(&self) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if s.sen {
+            return Err("the object has a SEN reference already".into());
+        }
+        if self.top.is_none() {
+            return Err("the reference cannot be written into this file".into());
+        }
+        let mut ns = s.clone();
+        ns.sen = true;
+        ns.aref = geom::aref_standard();
+        ns.assumed.retain(|a| !a.starts_with("no SEN reference"));
+        ns.info.notes.push("standard SEN reference inserted (Shift+Ctrl+F): ellipsoid of ARef_standard(), Lref = 1".into());
+        let entries: Vec<std::sync::RwLock<Arc<Entry>>> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let o = e.read().unwrap().clone();
+                std::sync::RwLock::new(Arc::new(Entry { coef: o.coef.clone(), c0: o.c0, ..Default::default() }))
+            })
+            .collect();
+        let mut d = self.rebuilt(ns, entries, self.shape_off.clone(), self.main_src.clone(), std::collections::HashMap::new());
+        let s2 = d.set.as_ref().unwrap();
+        let basis = Basis::new(s2.l, s2.pointsym);
+        let n = geom::grid_n(s2.l);
+        d.model = Some(Model::new(basis.clone(), Grid::gls(n), s2.model_par(), s2.aref));
+        d.disp = if n < DISPLAY_MIN_N { Some(Model::new(basis, Grid::gls(DISPLAY_MIN_N), s2.model_par(), s2.aref)) } else { None };
+        *d.min_model.write().unwrap() = None;
+        d.ref_new = true;
+        Ok(d)
+    }
+
+    /// $ref of the standard reference (after Shift+Ctrl+F): gi11, gi12 (= -2F/D), gi22, dA on the stored grid,
+    /// ARef [3 x 3], Lref = 1, source, as MemRBC.CUDA Chain_Ref() stores it; replaces $ref = NULL or is appended
+    fn write_ref(&self, payload: &mut [u8], xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+        if !self.ref_new {
+            return Ok(());
+        }
+        let top = self.top.as_ref().ok_or("the reference cannot be written into this file")?;
+        // on the file's own grid (also when Ctrl+G computes on the other one)
+        let mm = self.set.as_ref().ok().and_then(minimize::MinModel::from_set).ok_or("no minimisation model")?;
+        if !mm.is_stored() {
+            return Err("the reference needs the stored grid of the chain".into());
+        }
+        let r = &mm.model.refs;
+        let aref = mm.model.aref;
+        let wi = move |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let wf = move |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let reals = move |v: &[f64], attr: Option<Vec<u8>>| {
+            let mut b = Vec::new();
+            wi(&mut b, 14 | if attr.is_some() { 1 << 9 } else { 0 });
+            wi(&mut b, v.len() as i32);
+            for &x in v {
+                wf(&mut b, x);
+            }
+            if let Some(a) = attr {
+                b.extend(a);
+            }
+            b
+        };
+        let refsym = move |b: &mut Vec<u8>, i: usize| {
+            if i < (1 << 23) {
+                wi(b, ((i << 8) | 255) as i32);
+            } else {
+                wi(b, 255);
+                wi(b, i as i32);
+            }
+        };
+        let names_ref = top.names_sym.map(|d| d.0);
+        let dim_ref = top.dim_sym.map(|d| d.0);
+        let at = top.elem_names.iter().position(|x| x == "ref").and_then(|i| top.list.elems.get(i).map(|e| e.0)).unwrap_or(top.list.end);
+        if top.dim_sym.map_or(true, |d| d.1 > at) || top.names_sym.map_or(true, |d| d.1 > at) {
+            return Err("the reference cannot be written into this file (R symbols dim / names not defined before $ref)".into());
+        }
+        let (dim_ref, names_ref) = (dim_ref.unwrap(), names_ref.unwrap());
+        let gi11: Vec<f64> = r.iter().map(|p| p.gi11).collect();
+        let gi12: Vec<f64> = r.iter().map(|p| p.gi12).collect();
+        let gi22: Vec<f64> = r.iter().map(|p| p.gi22).collect();
+        let da: Vec<f64> = r.iter().map(|p| p.da).collect();
+        // ARef column-major [3 x 3] (rows l = 1, m = -1, 0, 1; columns X, Y, Z) with dim
+        let av: Vec<f64> = (0..3).flat_map(|c| (0..3).map(move |row| aref[row][c])).collect();
+        let mut dim = Vec::new();
+        wi(&mut dim, 2 | (1 << 10));
+        refsym(&mut dim, dim_ref);
+        wi(&mut dim, 13);
+        wi(&mut dim, 2);
+        wi(&mut dim, 3);
+        wi(&mut dim, 3);
+        wi(&mut dim, 254);
+        let src = "ellipsoid (l = 1 of ARef)";
+        let mut sb = Vec::new();
+        wi(&mut sb, 16);
+        wi(&mut sb, 1);
+        wi(&mut sb, 9 | (1 << 18));
+        wi(&mut sb, src.len() as i32);
+        sb.extend_from_slice(src.as_bytes());
+        let items: Vec<(&str, Vec<u8>)> = vec![
+            ("gi11", reals(&gi11, None)),
+            ("gi12", reals(&gi12, None)),
+            ("gi22", reals(&gi22, None)),
+            ("dA", reals(&da, None)),
+            ("ARef", reals(&av, Some(dim))),
+            ("Lref", reals(&[1.0], None)),
+            ("source", sb),
+        ];
+        let mut b = Vec::new();
+        wi(&mut b, 19 | (1 << 9));
+        wi(&mut b, items.len() as i32);
+        for (_, v) in &items {
+            b.extend_from_slice(v);
+        }
+        wi(&mut b, 2 | (1 << 10));
+        refsym(&mut b, names_ref);
+        wi(&mut b, 16);
+        wi(&mut b, items.len() as i32);
+        for (nm, _) in &items {
+            wi(&mut b, 9 | (1 << 18));
+            wi(&mut b, nm.len() as i32);
+            b.extend_from_slice(nm.as_bytes());
+        }
+        wi(&mut b, 254);
+        let elems: Vec<(&str, Box<dyn Fn(NamesSym) -> Option<Vec<u8>> + '_>)> = vec![("ref", Box::new(move |_| Some(b.clone())))];
+        set_list_elems(payload, top, xdr, elems, splices)
     }
 
     /// a $StringTrans written by a viewer before 2026-11-23 (no $E_unit, E already in aJ) and not replaced in this
@@ -1427,7 +1573,7 @@ impl Doc {
                     ("C0", W::real(r.c0.clone())),
                     ("PLength", W::real1(r.length)),
                     ("c0_mode", W::str1("arc")),
-                    ("ortho_proj", W::lgl1(Some(true))),
+                    ("ortho_proj", W::lgl1(Some(string::string_perp()))),
                     ("iterations", W::real1(r.iterations as f64)),
                     ("climbing_image", W::real1(r.climb.map_or(rwrite::na_real(), |c| (c + 1) as f64))),
                     ("history_GN_perp_max", W::real(r.history.iter().map(|h| h[0]).collect())),
@@ -1674,6 +1820,9 @@ impl Doc {
             basis_span: self.basis_span.clone(),
             st_span: self.st_span.clone(),
             orient_note: self.orient_note.clone(),
+            ref_new: self.ref_new,
+            ref_view: OnceLock::new(),
+            grid_alt: std::sync::atomic::AtomicBool::new(false),
             source: self.source.clone(),
             shape_off,
             chain_off: self.chain_off.clone(),
@@ -1868,6 +2017,129 @@ impl Doc {
     /// whether recomputed Sobolev weights are written on saving (MemChain $basis, or a converted 0.7.0 object)
     pub fn weights_saveable(&self) -> bool {
         self.basis_span.is_some() || self.set.as_ref().map_or(false, |s| s.conv.is_some())
+    }
+
+    /// gradient spectrum of shape j per degree l (Ctrl+D), on the minimisation model in use: (Sobolev projected,
+    /// unweighted projected, |Gp|), index = l
+    pub fn gradient_spectrum(&self, j: usize) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+        let mm = self.min_model()?;
+        let a = self.coef(j)?;
+        Some(mm.gradient_spectrum(&a, self.c0(j)))
+    }
+
+    /// coefficients of shape j re-parametrised by the rotation R of the parameter sphere: X'(p) = X(R p), by exact
+    /// projection onto the (orthonormal) spherical harmonics (Gauss-Legendre in cos u, uniform in v: exact for the
+    /// band-limited integrand of degree 2L). The surface and A, V, C, Wb are unchanged; Ws changes (the reference
+    /// sits at fixed parameter points)
+    pub fn reparametrised(&self, j: usize, r: &[[f64; 3]; 3]) -> Option<Vec<f64>> {
+        let s = self.set.as_ref().ok()?;
+        let m = self.model.as_ref()?;
+        let a = self.coef(j)?;
+        let ai = m.basis.ai;
+        let mut w = m.basis.work();
+        let nx = s.l + 4;
+        let nv = 2 * s.l + 4;
+        let (xs, wx) = geom::gauss_legendre(nx, -1.0, 1.0);
+        let mut out = vec![0.0; 3 * ai];
+        let mut yp = vec![0.0; ai];
+        for (ix, &x) in xs.iter().enumerate() {
+            let u = x.clamp(-1.0, 1.0).acos();
+            for iv in 0..nv {
+                let v = 2.0 * std::f64::consts::PI * iv as f64 / nv as f64;
+                let p = [u.sin() * v.cos(), u.sin() * v.sin(), u.cos()];
+                let q = [0, 1, 2].map(|i| r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2]);
+                let (uq, vq) = (q[2].clamp(-1.0, 1.0).acos(), q[1].atan2(q[0]));
+                m.basis.eval(u, v, 0, &mut w);
+                yp.copy_from_slice(&w.y[..ai]);
+                m.basis.eval(uq, vq, 0, &mut w);
+                let wt = wx[ix] * 2.0 * std::f64::consts::PI / nv as f64;
+                for c in 0..3 {
+                    let xq: f64 = (0..ai).map(|k| a[c * ai + k] * w.y[k]).sum();
+                    for k in 0..ai {
+                        out[c * ai + k] += wt * xq * yp[k];
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Ctrl+U mode: re-parametrise the shapes `which` by the rotation R of the parameter sphere (X'(p) = X(R p)); the
+    /// SEN reference stays at its parameter points, so Ws changes while the surface (A, V, C, Wb) does not.
+    /// Minimisation sessions (undo cleared) and a running string follow; the shapes count as edited.
+    pub fn rotate_param(&self, which: &[usize], r: &[[f64; 3]; 3], label: &str) {
+        // every rotated member gets a session, so that the rotation is marked in its trace ("Reorient" row: dashed
+        // line in the |Gp| plot, saved in $min_trace)
+        for &j in which {
+            if j < self.n_shapes() {
+                let _ = self.session(j);
+            }
+        }
+        let mm = self.min_model();
+        let ses = self.sessions.lock().unwrap();
+        let mut run = self.string_run.lock().unwrap();
+        for &j in which {
+            let Some(b) = self.reparametrised(j, r) else { continue };
+            self.set_coef(j, Some(b.clone()));
+            if let Some(sess) = ses.get(&j) {
+                let mut g = sess.lock().unwrap();
+                g.a = b.clone();
+                g.undo.clear();
+                g.reset_metric();
+                if let Some(mm) = mm.as_deref() {
+                    g.mark(mm, "Reorient", label.to_string());
+                }
+            }
+            if let Some(rr) = run.as_mut() {
+                if let Some(im) = rr.images.get_mut(j) {
+                    *im = b;
+                }
+            }
+        }
+    }
+
+    /// whether Ctrl+G switched to the other grid
+    pub fn grid_alt(&self) -> bool {
+        self.grid_alt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Ctrl+G: energies, gradients and all minimisation steps on the other kind of grid: a stored Fibonacci grid
+    /// (WGrid) <-> the Gauss-Legendre grid of MemRBC.CUDA Grid_for_L(L, "RGrid"); a stored or default Gauss-Legendre
+    /// grid <-> the Fibonacci grid Grid_for_L(L, "WGrid") (same size rule, Grid_size(L)). Parameters, reference
+    /// and Sobolev weights stay; cached energies and gradient norms are recomputed, BB / trust-region state reset.
+    /// The file keeps its grid. Returns a description.
+    pub fn toggle_grid(&self) -> Result<String, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let cur = self.min_model().ok_or("no minimisation model")?;
+        let base = minimize::MinModel::from_set(s).ok_or("no minimisation model")?;
+        let alt = !self.grid_alt();
+        let n = geom::grid_n(s.l);
+        let stored_fib = s.min_data.as_ref().map_or(false, |d| d.kind == "WGrid");
+        let wdesc = self.weights_info();
+        let mut mm = if alt {
+            let nd = n * (n + 1);
+            if stored_fib {
+                base.with_grid(Grid::gls(n), format!("Gauss-Legendre grid n = {n} ({nd} points, as Grid_for_L(L, \"RGrid\"); Ctrl+G back to the stored Fibonacci grid), ARef (l = 1) SEN reference, x"))
+            } else {
+                base.with_grid(Grid::fibonacci(nd), format!("Fibonacci grid ({nd} points, as Grid_for_L(L, \"WGrid\"); Ctrl+G back), ARef (l = 1) SEN reference, x"))
+            }
+        } else {
+            base
+        };
+        // keep the Sobolev weights in use (also recomputed ones)
+        mm = mm.with_weights(cur.wf.clone(), wdesc.trim_end_matches(" Sobolev weights"));
+        let info = mm.info.clone();
+        *self.min_model.write().unwrap() = Some(Some(Arc::new(mm)));
+        self.grid_alt.store(alt, std::sync::atomic::Ordering::Relaxed);
+        for e in &self.entries {
+            let mut g = e.write().unwrap();
+            let o = g.clone();
+            *g = Arc::new(Entry { coef: o.coef.clone(), view: OnceLock::new(), grad: OnceLock::new(), spic: o.spic.clone(), reg: o.reg.clone(), reg_tips: o.reg_tips.clone(), c0: o.c0 });
+        }
+        for ses in self.sessions.lock().unwrap().values() {
+            ses.lock().unwrap().reset_metric();
+        }
+        Ok(info)
     }
 
     /// description of the Sobolev weights in use
@@ -2077,7 +2349,7 @@ impl Doc {
 
     /// as [Doc::render], optionally without the colour bar (thumbnails)
     pub fn render_ex(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]]) -> Option<(Image, Option<(f32, f32)>)> {
-        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[], None, None)
+        self.render_lines(j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, &[], &[], None, None, None)
     }
 
     /// surface points of shape j at the parameter points of each track (great-circle segments subdivided, so the
@@ -2135,9 +2407,72 @@ impl Doc {
         Some([[0, 1, 2].map(|k| (m[k] - h * d[k]) as f32), [0, 1, 2].map(|k| (m[k] + h * d[k]) as f32)])
     }
 
-    /// as [Doc::render_ex], with polylines (spicule tracks) drawn on the surface
-    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], axis: Option<[[f32; 3]; 2]>, vcols: Option<&[[f32; 3]]>) -> Option<(Image, Option<(f32, f32)>)> {
+    /// direction (unit) of the rotational symmetry axis of the SEN reference ellipsoid in space: the semi-axis of
+    /// the l = 1 rows of ARef whose length differs most from the other two (z for ARef_standard())
+    pub fn ref_axis_dir(&self) -> Option<[f64; 3]> {
+        let s = self.set.as_ref().ok()?;
+        let m = self.model.as_ref()?;
+        if m.basis.ai < 3 || m.basis.l.iter().take(3).any(|&l| l != 1) {
+            return None;
+        }
+        // X_ref(p) = G p with G = ARef^T T, T[col][i] = Y_col(e_i) (no assumption on the m ordering)
+        let mut w = m.basis.work();
+        let mut tm = [[0.0f64; 3]; 3];
+        for (i, (u, v)) in [(std::f64::consts::FRAC_PI_2, 0.0), (std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2), (0.0, 0.0)].iter().enumerate() {
+            m.basis.eval(*u, *v, 0, &mut w);
+            for col in 0..3 {
+                tm[col][i] = w.y[col];
+            }
+        }
+        let mut g = [[0.0f64; 3]; 3];
+        for r in 0..3 {
+            for i in 0..3 {
+                g[r][i] = (0..3).map(|col| s.aref[col][r] * tm[col][i]).sum();
+            }
+        }
+        let mut ggt = [[0.0f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                ggt[r][c] = (0..3).map(|i| g[r][i] * g[c][i]).sum();
+            }
+        }
+        Some(distinct_axis(&ggt))
+    }
+
+    /// the reference symmetry axis drawn through the centre of shape j, as long as its pole axis (green, with Alt+Z)
+    pub fn ref_axis(&self, j: usize, frac: f64) -> Option<[[f32; 3]; 2]> {
+        let e = self.ref_axis_dir()?;
         let v = self.view(j)?;
+        let (zlo, zhi) = v.x.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(x[2]), b.max(x[2])));
+        let h = 0.5 * frac * (zhi - zlo) as f64;
+        let c = v.center.map(|x| x as f64);
+        Some([[0, 1, 2].map(|k| (c[k] - h * e[k]) as f32), [0, 1, 2].map(|k| (c[k] + h * e[k]) as f32)])
+    }
+
+    /// as [Doc::render_ex], with polylines (spicule tracks) drawn on the surface
+    /// the SEN reference shape as a surface: the l = 1 rows of ARef (the ellipsoid MemRBC.CUDA Chain_Ref() uses),
+    /// computed once
+    pub fn reference_view(&self) -> Option<Arc<ShapeView>> {
+        let s = self.set.as_ref().ok()?;
+        let m = self.model.as_ref()?;
+        if let Some(v) = self.ref_view.get() {
+            return Some(v.clone());
+        }
+        let k = s.k;
+        if k < 3 || m.basis.l.iter().take(3).any(|&l| l != 1) {
+            return None;
+        }
+        let mut a = vec![0.0; 3 * k];
+        for c in 0..3 {
+            for r in 0..3 {
+                a[c * k + r] = s.aref[r][c];
+            }
+        }
+        Some(self.ref_view.get_or_init(|| self.compute_view(m, &a, 0.0)).clone())
+    }
+
+    pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], line_colors: &[[f32; 3]], axis: Option<[[f32; 3]; 2]>, axis2: Option<[[f32; 3]; 2]>, vcols: Option<&[[f32; 3]]>) -> Option<(Image, Option<(f32, f32)>)> {
+        let v = if j == REF_SHAPE { self.reference_view()? } else { self.view(j)? };
         let mut img = Image::new(w, h, [1.0; 3]);
         match bg {
             Some(c) => img.px.fill(render::rgb(c)),
@@ -2153,7 +2488,7 @@ impl Doc {
         let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
         let bar = with_bar && zl.is_some() && w > 200;
         let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
-        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), axis, ..Default::default() };
+        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), line_colors: line_colors.to_vec(), axis, axis2, ..Default::default() };
         render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
         if vcols.is_some() {
             return Some((img, None));
@@ -2192,7 +2527,7 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8
         ("C0", It::R(r.c0.clone())),
         ("PLength", It::R(vec![r.length])),
         ("c0_mode", It::S("arc")),
-        ("ortho_proj", It::L(true)),
+        ("ortho_proj", It::L(string::string_perp())),
         ("iterations", It::R(vec![r.iterations as f64])),
         ("climbing_image", It::R(vec![r.climb.map_or(na, |c| (c + 1) as f64)])),
         ("history_GN_perp_max", It::R(r.history.iter().map(|h| h[0]).collect())),
@@ -2348,5 +2683,64 @@ fn set_list_elems(payload: &mut [u8], span: &TopSpan, xdr: bool, elems: Vec<(&st
 /// number of R references defined inside element i of a list
 fn e_refs(span: &TopSpan, i: usize) -> usize {
     span.list.elems.get(i).map_or(0, |e| e.2)
+}
+
+/// rotation of the parameter sphere by `deg` degrees about its axis `axis` (0 = x, 1 = y, 2 = z)
+pub fn param_rotation(axis: usize, deg: f64) -> [[f64; 3]; 3] {
+    let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+    match axis {
+        0 => [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]],
+        1 => [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+        _ => [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+    }
+}
+
+/// unit eigenvector of a symmetric 3x3 matrix for the eigenvalue farthest from the mean of the other two (the
+/// symmetry axis of an oblate / prolate ellipsoid), by Jacobi rotations
+fn distinct_axis(m: &[[f64; 3]; 3]) -> [f64; 3] {
+    let mut a = *m;
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..60 {
+        let (mut p, mut q, mut big) = (0, 1, 0.0f64);
+        for i in 0..3 {
+            for j in i + 1..3 {
+                if a[i][j].abs() > big {
+                    big = a[i][j].abs();
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if big < 1e-15 * (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()).max(1e-300) {
+            break;
+        }
+        let th = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let (c, s) = (th.cos(), th.sin());
+        for k in 0..3 {
+            let (akp, akq) = (a[k][p], a[k][q]);
+            a[k][p] = c * akp - s * akq;
+            a[k][q] = s * akp + c * akq;
+        }
+        for k in 0..3 {
+            let (apk, aqk) = (a[p][k], a[q][k]);
+            a[p][k] = c * apk - s * aqk;
+            a[q][k] = s * apk + c * aqk;
+        }
+        for k in 0..3 {
+            let (vkp, vkq) = (v[k][p], v[k][q]);
+            v[k][p] = c * vkp - s * vkq;
+            v[k][q] = s * vkp + c * vkq;
+        }
+    }
+    let ev = [a[0][0], a[1][1], a[2][2]];
+    let i = (0..3)
+        .max_by(|&x, &y| {
+            let d = |k: usize| (ev[k] - 0.5 * (ev[(k + 1) % 3] + ev[(k + 2) % 3])).abs();
+            d(x).partial_cmp(&d(y)).unwrap()
+        })
+        .unwrap();
+    let e = [v[0][i], v[1][i], v[2][i]];
+    let n = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt().max(1e-300);
+    e.map(|x| x / n)
 }
 
