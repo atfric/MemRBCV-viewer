@@ -2244,6 +2244,69 @@ impl Doc {
         Ok(info)
     }
 
+    /// the surface of shape j as a Wavefront .obj mesh on a Fibonacci grid (`fib`, as Grid_for_L(L, "WGrid"),
+    /// triangulated as the spherical Delaunay triangulation of the grid points) or on the Gauss-Legendre grid
+    /// (Grid_for_L(L, "RGrid"), with its own triangulation). A stored grid of that kind is used as it is; otherwise
+    /// the standard size n = 5 (L + 1) + 2 (n (n + 1) points). Vertices in the units of the coefficients, normals per
+    /// vertex, faces counter-clockwise seen from outside. Returns the text and a short description.
+    pub fn obj_mesh(&self, j: usize, fib: bool) -> Result<(String, String), String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let a = self.coef(j).ok_or("no coefficients for this shape")?;
+        let mm = self.min_model().ok_or("no shape model")?;
+        let n = geom::grid_n(s.l);
+        let stored = s.min_data.as_ref().filter(|d| (d.kind == "WGrid") == fib && d.u.len() >= 4);
+        let (grid, gdesc) = match stored {
+            Some(d) => (Grid { n: 0, nu: 0, nv: 0, u: d.u.clone(), v: d.v.clone(), w: d.w.clone(), faces: Vec::new() }, format!("stored {} grid", d.kind)),
+            None if fib => (Grid::fibonacci(n * (n + 1)), "Fibonacci grid (as Grid_for_L(L, \"WGrid\"))".to_string()),
+            None => (Grid::gls(n), format!("Gauss-Legendre grid n = {n} (as Grid_for_L(L, \"RGrid\"))")),
+        };
+        let faces = if fib || grid.faces.is_empty() { geom::sphere_triangulation(&grid.u, &grid.v)? } else { grid.faces.clone() };
+        let model = geom::Model::new(mm.model.basis.clone(), grid, mm.model.par.clone(), mm.model.aref);
+        let ev = model.evaluate(&a, self.c0(j), false);
+        // only the vertices the faces use (the Gauss-Legendre grid repeats its seam column), renumbered from 1
+        let mut idx = vec![0u32; ev.x.len()];
+        let mut verts = Vec::new();
+        for f in &faces {
+            for &k in f {
+                if idx[k as usize] == 0 {
+                    verts.push(k as usize);
+                    idx[k as usize] = verts.len() as u32;
+                }
+            }
+        }
+        let x: Vec<[f32; 3]> = verts.iter().map(|&k| ev.x[k]).collect();
+        let mut tri: Vec<[u32; 3]> = faces.iter().map(|f| f.map(|k| idx[k as usize] - 1)).collect();
+        // outward: positive enclosed volume
+        let vol: f64 = tri.iter().map(|t| {
+            let (p, q, r) = (x[t[0] as usize].map(f64::from), x[t[1] as usize].map(f64::from), x[t[2] as usize].map(f64::from));
+            geom::dot(p, geom::cross(q, r)) / 6.0
+        }).sum();
+        if vol < 0.0 {
+            for t in tri.iter_mut() {
+                t.swap(1, 2);
+            }
+        }
+        let nrm = geom::vertex_normals(&x, &tri);
+        let desc = format!("{}, {} vertices, {} triangles, {gdesc}", self.shape_label(j), x.len(), tri.len());
+        let mut o = String::with_capacity(64 * x.len() + 32 * tri.len());
+        use std::fmt::Write;
+        let _ = writeln!(o, "# MemRBCV viewer: {} of {}", self.shape_label(j), self.name);
+        let _ = writeln!(o, "# L = {}, C0 = {}, {gdesc}", s.l, rser::fmt_g(self.c0(j)));
+        let _ = writeln!(o, "# {} vertices, {} triangles; enclosed volume of the mesh {:.6} (shape: {:.6})", x.len(), tri.len(), vol.abs(), ev.energy.volume);
+        let _ = writeln!(o, "o shape_{}", j + 1);
+        for p in &x {
+            let _ = writeln!(o, "v {} {} {}", p[0], p[1], p[2]);
+        }
+        for q in &nrm {
+            let _ = writeln!(o, "vn {} {} {}", q[0], q[1], q[2]);
+        }
+        for t in &tri {
+            let (a1, b1, c1) = (t[0] + 1, t[1] + 1, t[2] + 1);
+            let _ = writeln!(o, "f {a1}//{a1} {b1}//{b1} {c1}//{c1}");
+        }
+        Ok((o, desc))
+    }
+
     /// description of the Sobolev weights in use
     pub fn weights_info(&self) -> String {
         self.min_model().map(|mm| mm.info.rsplit_once(", ").map_or(String::new(), |x| x.1.to_string())).unwrap_or_default()

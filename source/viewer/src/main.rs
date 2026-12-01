@@ -20,6 +20,9 @@ options
   --no-grad          table without gradient norms (faster for long chains)
   --str [depth]      also print the R object structure (default depth 2)
   --png FILE         render to a PNG file (no window)
+  --obj fib|gls FILE  write shape --shape K as a Wavefront .obj mesh (vertices, normals, triangles) on a Fibonacci
+                     grid (Grid_for_L(L, WGrid), spherical Delaunay triangulation) or the Gauss-Legendre grid
+                     (Grid_for_L(L, RGrid)); keys Alt+O / Alt+Shift+O in the window
   --size WxH         PNG size (default 800x800)
   --shape K          shape (member) to show, 1-based (default 1)
   --field F          colouring: H (default), alpha, beta, none
@@ -142,6 +145,8 @@ pub struct Opts {
     pub grad: bool,
     pub str_depth: Option<usize>,
     pub png: Option<PathBuf>,
+    /// --obj fib|gls FILE
+    pub obj: Option<(bool, PathBuf)>,
     pub size: (usize, usize),
     pub shape: usize,
     pub field: Field,
@@ -170,7 +175,7 @@ pub struct Opts {
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, obj: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -194,6 +199,15 @@ fn parse_args() -> Result<Opts, String> {
                 o.str_depth = Some(d.unwrap_or(2));
             }
             "--png" => o.png = Some(PathBuf::from(val(&mut i)?)),
+            "--obj" => {
+                let e = "--obj fib|gls FILE";
+                let fib = match val(&mut i)?.as_str() {
+                    "fib" => true,
+                    "gls" => false,
+                    _ => return Err(e.into()),
+                };
+                o.obj = Some((fib, PathBuf::from(val(&mut i).map_err(|_| e)?)));
+            }
             "--size" => {
                 let s = val(&mut i)?;
                 let (w, h) = s.split_once(['x', 'X']).ok_or("--size WxH")?;
@@ -395,7 +409,7 @@ fn run() -> i32 {
         }
     };
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    let file = o.file.clone().or_else(|| if o.window && o.png.is_none() && o.steps.is_none() && o.overall.is_none() { gui::pick_file() } else { None });
+    let file = o.file.clone().or_else(|| if o.window && o.png.is_none() && o.obj.is_none() && o.steps.is_none() && o.overall.is_none() { gui::pick_file() } else { None });
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let file = o.file.clone();
     let Some(file) = file else {
@@ -661,6 +675,25 @@ fn run() -> i32 {
                 }
             },
             None => 1,
+        };
+    }
+    if let Some((fib, out)) = &o.obj {
+        let j = o.shape.clamp(1, doc.n_shapes().max(1)) - 1;
+        return match doc.obj_mesh(j, *fib) {
+            Ok((text, desc)) => match std::fs::write(out, text) {
+                Ok(_) => {
+                    println!("written {} ({desc})", out.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {}: {e}", out.display());
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("error: --obj: {e}");
+                1
+            }
         };
     }
     if let Some(png) = &o.png {

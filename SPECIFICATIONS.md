@@ -105,6 +105,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.33 | Change C0 of the active shape (input, or keys in units of 0.1); in a chain all C0 must stay monotonic. | Alt+Up / Alt+Down ± 0.1 (Shift ± 0.01, typed count multiplies); refused if a monotonic chain would become non-monotonic; marked "C0" in the trace; saved in `$C0` |
 | 6.34 | Optional mixed precision (float32 where helpful) for the minimisers; saved reals stay float64 for R. | `--precision double\|mixed[:G]`, Alt+P; float32 basis tables with float64 sums while \|Gp\| > G (1e-3); constraints, Newton, trace and saved values float64 |
 | 6.35 | Toggle of the C constraint. | Alt+C cycles auto → off → on; `--fix-c auto\|on\|off`; existing sessions switch at once, marked "C fix" in the \|Gp\| plot |
+| 6.36 | Save the shape as .obj on a Fibonacci grid and on the Gauss-Legendre grid. | Alt+O (Fibonacci, spherical Delaunay triangulation), Alt+Shift+O (Gauss-Legendre); `--obj fib\|gls FILE`; closed, outward-oriented mesh with vertex normals |
 
 ## 7. Saving
 

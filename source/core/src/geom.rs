@@ -1076,3 +1076,151 @@ pub fn vertex_normals(x: &[[f32; 3]], faces: &[[u32; 3]]) -> Vec<[f32; 3]> {
         })
         .collect()
 }
+
+/// triangulation of points on the unit sphere (parameters u = polar angle, v = azimuth, as in [Grid]): their convex
+/// hull, which for points on a sphere is the spherical Delaunay triangulation (QuickHull). Faces are oriented
+/// outward. Used for grids without a triangulation (Fibonacci). Errors if a point is not a hull vertex (duplicate
+/// points).
+pub fn sphere_triangulation(u: &[f64], v: &[f64]) -> Result<Vec<[u32; 3]>, String> {
+    use std::collections::HashMap;
+    let p: Vec<[f64; 3]> = u.iter().zip(v).map(|(&a, &b)| [a.sin() * b.cos(), a.sin() * b.sin(), a.cos()]).collect();
+    let n = p.len();
+    if n < 4 {
+        return Err("fewer than 4 points".into());
+    }
+    let d2 = |a: [f64; 3], b: [f64; 3]| dot(sub(a, b), sub(a, b));
+    // initial tetrahedron: 0, the farthest point, the farthest from that line, the farthest from that plane
+    let i0 = 0;
+    let i1 = (0..n).max_by(|&a, &b| d2(p[a], p[i0]).total_cmp(&d2(p[b], p[i0]))).unwrap();
+    let dl = |k: usize| {
+        let c = cross(sub(p[i1], p[i0]), sub(p[k], p[i0]));
+        dot(c, c)
+    };
+    let i2 = (0..n).max_by(|&a, &b| dl(a).total_cmp(&dl(b))).unwrap();
+    let nrm = cross(sub(p[i1], p[i0]), sub(p[i2], p[i0]));
+    let i3 = (0..n).max_by(|&a, &b| dot(nrm, sub(p[a], p[i0])).abs().total_cmp(&dot(nrm, sub(p[b], p[i0])).abs())).unwrap();
+    if dot(nrm, sub(p[i3], p[i0])).abs() < 1e-12 {
+        return Err("points are coplanar".into());
+    }
+    let inner = [0, 1, 2].map(|c| (p[i0][c] + p[i1][c] + p[i2][c] + p[i3][c]) / 4.0);
+    struct F {
+        v: [u32; 3],
+        n: [f64; 3],
+        d: f64,
+        alive: bool,
+        out: Vec<u32>,
+    }
+    let mut faces: Vec<F> = Vec::new();
+    let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+    const EPS: f64 = 1e-13;
+    let add = |faces: &mut Vec<F>, edges: &mut HashMap<(u32, u32), usize>, mut f: [u32; 3]| -> usize {
+        let (a, b, c) = (p[f[0] as usize], p[f[1] as usize], p[f[2] as usize]);
+        let mut nn = cross(sub(b, a), sub(c, a));
+        if dot(nn, sub(inner, a)) > 0.0 {
+            f.swap(1, 2);
+            nn = [-nn[0], -nn[1], -nn[2]];
+        }
+        let l = dot(nn, nn).sqrt().max(1e-300);
+        let nn = [nn[0] / l, nn[1] / l, nn[2] / l];
+        let id = faces.len();
+        for k in 0..3 {
+            edges.insert((f[k], f[(k + 1) % 3]), id);
+        }
+        faces.push(F { v: f, n: nn, d: dot(nn, p[f[0] as usize]), alive: true, out: Vec::new() });
+        id
+    };
+    let (a, b, c, d) = (i0 as u32, i1 as u32, i2 as u32, i3 as u32);
+    let first: Vec<usize> = [[a, b, c], [a, b, d], [a, c, d], [b, c, d]].into_iter().map(|f| add(&mut faces, &mut edges, f)).collect();
+    let dist = |f: &F, k: u32| dot(f.n, p[k as usize]) - f.d;
+    for k in 0..n as u32 {
+        if [a, b, c, d].contains(&k) {
+            continue;
+        }
+        if let Some(&fi) = first.iter().find(|&&fi| dist(&faces[fi], k) > EPS) {
+            faces[fi].out.push(k);
+        }
+    }
+    let mut stack: Vec<usize> = first.clone();
+    while let Some(fi) = stack.pop() {
+        if !faces[fi].alive || faces[fi].out.is_empty() {
+            continue;
+        }
+        let apex = *faces[fi].out.iter().max_by(|&&x, &&y| dist(&faces[fi], x).total_cmp(&dist(&faces[fi], y))).unwrap();
+        // visible faces (connected region around fi) and their horizon
+        let mut vis = vec![fi];
+        let mut seen = std::collections::HashSet::from([fi]);
+        let mut k = 0;
+        while k < vis.len() {
+            let f = vis[k];
+            k += 1;
+            let fv = faces[f].v;
+            for e in 0..3 {
+                if let Some(&g) = edges.get(&(fv[(e + 1) % 3], fv[e])) {
+                    if faces[g].alive && !seen.contains(&g) && dist(&faces[g], apex) > EPS {
+                        seen.insert(g);
+                        vis.push(g);
+                    }
+                }
+            }
+        }
+        let mut horizon = Vec::new();
+        let mut orphans = Vec::new();
+        for &f in &vis {
+            let fv = faces[f].v;
+            for e in 0..3 {
+                let (x, y) = (fv[e], fv[(e + 1) % 3]);
+                match edges.get(&(y, x)) {
+                    Some(g) if seen.contains(g) => {}
+                    _ => horizon.push((x, y)),
+                }
+            }
+            faces[f].alive = false;
+            orphans.extend(std::mem::take(&mut faces[f].out).into_iter().filter(|&q| q != apex));
+        }
+        for &f in &vis {
+            let fv = faces[f].v;
+            for e in 0..3 {
+                if edges.get(&(fv[e], fv[(e + 1) % 3])) == Some(&f) {
+                    edges.remove(&(fv[e], fv[(e + 1) % 3]));
+                }
+            }
+        }
+        let new: Vec<usize> = horizon
+            .iter()
+            .map(|&(x, y)| {
+                // keep the orientation of the removed face: (x, y) runs counter-clockwise seen from outside
+                let id = faces.len();
+                let (pa, pb, pc) = (p[x as usize], p[y as usize], p[apex as usize]);
+                let nn = cross(sub(pb, pa), sub(pc, pa));
+                let l = dot(nn, nn).sqrt().max(1e-300);
+                let nn = [nn[0] / l, nn[1] / l, nn[2] / l];
+                for (s, t) in [(x, y), (y, apex), (apex, x)] {
+                    edges.insert((s, t), id);
+                }
+                faces.push(F { v: [x, y, apex], n: nn, d: dot(nn, pa), alive: true, out: Vec::new() });
+                id
+            })
+            .collect();
+        for q in orphans {
+            if let Some(&g) = new.iter().find(|&&g| dist(&faces[g], q) > EPS) {
+                faces[g].out.push(q);
+            }
+        }
+        stack.extend(new.iter().copied().filter(|&g| !faces[g].out.is_empty()));
+    }
+    let tri: Vec<[u32; 3]> = faces.iter().filter(|f| f.alive).map(|f| f.v).collect();
+    let mut used = vec![false; n];
+    for t in &tri {
+        for &k in t {
+            used[k as usize] = true;
+        }
+    }
+    let missing = used.iter().filter(|&&x| !x).count();
+    if missing > 0 {
+        return Err(format!("{missing} of {n} grid points are not on the triangulated surface (duplicate points?)"));
+    }
+    if tri.len() != 2 * n - 4 {
+        return Err(format!("triangulation has {} faces instead of {}", tri.len(), 2 * n - 4));
+    }
+    Ok(tri)
+}

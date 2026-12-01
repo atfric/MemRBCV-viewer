@@ -675,3 +675,10 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - Test `core/tests/cconstraint.rs` (chain.qs2, C0 1.0 … 1.6, member 4): auto: no constraint; on: 5 S blocks keep C = 87.0745338583; off: session changed, trace row "Constraint", C → 87.2989; on again: C fixed at the new value; unchanged mode: no session changed.
 - Window (Linux, Xvfb): Alt+C three times prints off / on (sessions changed: 4) / auto (sessions changed: 4).
 
+### 86. Wavefront .obj export (Alt+O Fibonacci, Alt+Shift+O Gauss-Legendre, --obj)
+
+- `geom::sphere_triangulation(u, v)`: QuickHull of the grid points on the unit sphere (convex hull = spherical Delaunay triangulation), outward faces; checks that every point is a vertex and that there are 2N − 4 triangles. Fibonacci grids up to L = 22 (14042 points) in 0.08 s.
+- `Doc::obj_mesh(j, fib)`: grid = the stored grid if it is of the requested kind, else `Grid::fibonacci(n (n+1))` or `Grid::gls(n)`, n = grid_n(L); positions from `Model::evaluate` on that grid; only used vertices (the Gauss-Legendre seam column is dropped), orientation by the sign of the enclosed volume, vertex normals from the faces; header comments (source, L, C0, grid, mesh and shape volume).
+- Key Alt+O / Alt+Shift+O (`View::save_obj`): `<file>_shape<k>_fib.obj` / `_gls.obj` next to the file; option `--obj fib|gls FILE` with `--shape K`.
+- Checks: `core/tests/obj.rs` (triangulations for L = 2, 6, 12, 22: 2N − 4 faces, every edge once in each direction; chain.qs2 member 2: closed, outward, mesh volume 147.64 / 147.07 vs 148.23); L12-stomatoflip: 4692 / 4624 vertices, Euler characteristic 2, no open or non-manifold edges, vertex normals agree with the faces; keys tested in the Linux window (Xvfb) and in the Windows build under Wine.
+

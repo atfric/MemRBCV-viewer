@@ -1797,6 +1797,23 @@ impl View {
         Resp::redraw()
     }
 
+    /// write the current shape as a Wavefront .obj mesh: `<file>_shape<k>_fib.obj` (Fibonacci grid) or `_gls.obj`
+    fn save_obj(&mut self, fib: bool) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        let base = self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name));
+        let stem = base.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+        let out = base.with_file_name(format!("{stem}_shape{}_{}.obj", self.shape + 1, if fib { "fib" } else { "gls" }));
+        self.message = Some(match doc.obj_mesh(self.shape, fib) {
+            Ok((text, desc)) => match std::fs::write(&out, text) {
+                Ok(_) => format!("saved {} ({desc})", out.display()),
+                Err(e) => format!("cannot save {}: {e}", out.display()),
+            },
+            Err(e) => format!("no .obj: {e}"),
+        });
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp::redraw()
+    }
+
     fn save_png(&mut self) -> Resp {
         let (Some(doc), Some(p)) = (self.doc.clone(), self.path.clone()) else { return Resp::none() };
         let (w, h) = (self.last_size.0.max(64), self.last_size.1.max(64));
@@ -2212,6 +2229,8 @@ impl View {
                     Resp::redraw()
                 }
                 'C' => Resp { copy: Some(self.full_info()), ..Default::default() },
+                // Alt+O: surface as .obj on a Fibonacci grid, Alt+Shift+O on the Gauss-Legendre grid
+                'O' if m.alt => self.save_obj(!m.shift),
                 'O' if self.top_level => Resp { open_dialog: true, ..Default::default() },
                 _ => Resp::none(),
             },
