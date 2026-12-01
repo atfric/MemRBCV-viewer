@@ -2,8 +2,6 @@
 
 Author: Stephan Frickenhaus; created with Claude on the basis of MemRBCV, an R MemRBC shape object viewer.
 
-![](images/clipboard-1501685962.png)
-
 This project gives you two ways to view MemRBC shape files on Windows. R is not needed for either one:
 
 - **Explorer preview pane**: select a `.qs2`, `.qdata`, `.rds`, `.RData`, `.rda` or `.rdat` file and the preview pane shows the shape in 3D. You can rotate, zoom and step through chains with the mouse and keyboard. Explorer thumbnails (medium or large icons) show the shape too.
@@ -172,7 +170,7 @@ For chains (N \> 1), an energy plot sits next to the 3D view (below it in narrow
 The overlay shows these values for the current shape:
 
 | Group | Values |
-|------------------|------------------------------------------------------|
+|-------------------|-----------------------------------------------------|
 | Energy | E in aJ with 15 significant figures (no E/Es), Wb (W_H, W_ADE), Ws |
 | Geometry | Area, Volume, reduced volume v, C |
 | Gradients | \|G\|, \|Gp\| and \|Gp\|eucl, computed in the background |
