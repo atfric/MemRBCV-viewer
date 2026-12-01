@@ -67,7 +67,7 @@ options
                      projected gradient (simplified string method, as StringTrans(ortho_proj = FALSE)); key Alt+K
   --precision double|mixed[:G]  double (default): all evaluations in float64. mixed: the steps of s, S and the
                      string iterations use float32 basis tables (sums, energies, constraints in float64) while |Gp|
-                     (string images: |g_perp|) is above G (default 1e-2), then float64; Newton, recorded and saved
+                     (string images: |g_perp|) is above G (default 1e-3), then float64; Newton, recorded and saved
                      values always float64. Key Alt+P in the window
   --threads-per-image K  string iterations (--string, Ctrl+K): K threads per image and as many images side by
                      side as the threads allow (--threads, else all logical CPUs); default 6; with fewer images the
@@ -232,7 +232,7 @@ fn parse_args() -> Result<Opts, String> {
             "--other-grid" => o.other_grid = true,
             "--precision" => {
                 let v = val(&mut i)?;
-                let e = "--precision double|mixed[:G] (G: |Gp| below which float64 is used, default 1e-2)";
+                let e = "--precision double|mixed[:G] (G: |Gp| below which float64 is used, default 1e-3)";
                 let (k, g) = v.split_once(':').map_or((v.as_str(), None), |(a, b)| (a, Some(b)));
                 let g = match g {
                     Some(x) => Some(x.parse::<f64>().ok().filter(|x| *x >= 0.0).ok_or(e)?),

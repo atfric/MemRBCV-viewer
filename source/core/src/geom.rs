@@ -507,7 +507,7 @@ pub(crate) fn dot_mixed<T: TabVal>(y: &[T], a: &[f64]) -> f64 {
 
 static MIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// |Gp| below which mixed precision switches to float64 (bits of an f64)
-static MIXED_SWITCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3F84_7AE1_47AE_147B); // 1e-2
+static MIXED_SWITCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3F50_624D_D2F1_A9FC); // 1e-3
 
 /// mixed precision of the minimisers (`--precision mixed`, Ctrl+Shift+P): float32 basis tables with float64 sums
 /// while |Gp| > `switch` (None: keep the present value)

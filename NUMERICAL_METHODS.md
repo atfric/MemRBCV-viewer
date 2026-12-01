@@ -1,6 +1,6 @@
 # MemRBCV viewer – numerical methods of the minimisation
 
-This document describes the four minimisation steps of the viewer: **s** (PRSD), **S** (PRSD with Barzilai–Borwein steps), **n** (Newton with finite-difference Hessian products) and **N** (Newton with exact Hessian products). They are ports of the chain minimisers of MemRBC.CUDA (`.ch_consiter`, `.ch_projsteps`, `.ch_projsteps_bb` in `PRSD_Chain.R`, `Newton_Chain` in `Newton.R`), run on the CPU in double precision. The code is in `source/core/src/minimize.rs` and `hvp.rs`. [IMPLEMENTATION.md](IMPLEMENTATION.md) covers the surrounding software. Literature references are given in brackets, e.g. [7]; the list is in [section 8](#8-ai-suggested-references). General textbooks for the optimisation part are [32] (line search, SQP, CG) and [19] (trust regions).
+This document describes the four minimisation steps of the viewer: **s** (PRSD), **S** (PRSD with Barzilai–Borwein steps), **n** (Newton with finite-difference Hessian products) and **N** (Newton with exact Hessian products). They are ports of the chain minimisers of MemRBC.CUDA (`.ch_consiter`, `.ch_projsteps`, `.ch_projsteps_bb` in `PRSD_Chain.R`, `Newton_Chain` in `Newton.R`), run on the CPU in double precision (optionally mixed precision, section 8). The code is in `source/core/src/minimize.rs` and `hvp.rs`. [IMPLEMENTATION.md](IMPLEMENTATION.md) covers the surrounding software. Literature references are given in brackets, e.g. [7]; the list is in [section 9](#9-ai-suggested-references). General textbooks for the optimisation part are [32] (line search, SQP, CG) and [19] (trust regions).
 
 ## 1. The problem
 
@@ -292,7 +292,25 @@ The trace line of each step shows method, E/Es, |Gp|, max|c|, the time and the m
 
 The |Gp| plot shows the same per step, coloured by method: s blue, S green, n red, N violet.
 
-## 8. AI Suggested References
+## 8. Evaluation cost and mixed precision
+
+One evaluation of E and its gradient has three parts per grid point: the shape and its derivatives X, X_u, …, X_vv as sums over the basis (6 × 3 dot products of length Ai), the local geometry (normals, H, SEN invariants), and the gradient as sums of basis functions times local coefficients (about 39 vector updates of length Ai). Since 2026-12-01:
+
+- the basis values Y, Y_u, …, Y_vv at all grid points are kept in a table per model (built at the second evaluation; at most 1 GiB), instead of the Legendre recursion and sin/cos at every evaluation (that was about 45 % of the time);
+- the dot products use 8 partial sums in a fixed order, so the compiler can vectorise them; results do not depend on the machine;
+- on x86-64 CPUs with AVX2 the per-point pass runs in an AVX2 version (no FMA: bit-identical results);
+- the Hessian-vector products (N) split the dual numbers into value and derivative parts, so the same vectorised sums apply.
+
+Timings on one thread (L = 22, Ai = 528, 6963 grid points): E+grad 174 → 49 ms, H·v 242 → 85 ms.
+
+**Mixed precision** (`--precision mixed[:G]`, Alt+P, default G = 1e-3, off by default):
+
+- In the steps of s and S and in the BB steps of the string images, the basis table is float32. The products are formed in float64 (synthesis) or in float32 for blocks of 32 grid points (gradient), and all sums over the grid are float64. A single evaluation is then accurate to about 1e-10 in E, A and V and 1e-7 in the gradient (relative).
+- A state uses float32 only while its last |Gp| (string images: |g⊥| of the previous iteration) is above G. At a converged L = 12 shape the float32 table gives |Gp| ≈ 6e-8 where float64 gives 2e-11, so G = 1e-3 is far above the float32 noise; below G the Barzilai–Borwein line search needs energy differences that float32 tables could no longer resolve reliably.
+- Always float64: the constraint iteration (A, V to 1e-7 … 1e-10), the state recorded after each step (E/Es, |Gp|, max|c| in the trace), Newton n (finite differences) and N, the Sobolev weights, the string profile, the climbing image and its parabola step, and all saved values.
+- S minimisation of a perturbed L = 12 stomatocyte ends at the same energy (difference 3e-14 aJ) and |Gp| ≈ 1e-11 with or without mixed precision; the coefficients differ by 7e-6 (relative) along the rigid rotations, which leave E unchanged.
+
+## 9. AI Suggested References
 
 One representative or original reference per topic, suggested by the AI assistant; the DOIs were checked against Crossref. Numbers are cited in brackets in the text. Refs. 9 and 37 have no DOI.
 

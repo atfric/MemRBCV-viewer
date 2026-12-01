@@ -65,7 +65,7 @@ fn mixed_minimisation() {
     // a perturbed start (high-l noise), the same for both runs
     let a_start: Vec<f64> = a0.iter().enumerate().map(|(i, x)| x + 2e-3 * ((i * 37 % 17) as f64 - 8.0) / 8.0 * if i % mm.ai > 8 { 1.0 } else { 0.0 }).collect();
     let run = |mixed: bool| {
-        set_precision_mixed(mixed, Some(1e-2));
+        set_precision_mixed(mixed, Some(1e-3));
         let mut s = Session::new(&mm, a_start.clone(), c0, None, false);
         let t0 = std::time::Instant::now();
         let (mut n32, mut n) = (0, 0);
@@ -104,6 +104,6 @@ fn mixed_minimisation() {
     let floor = with_f32(true, || mm.evaluate_norms(&a64, c0).1.gp);
     set_precision_mixed(false, None);
     let exact = mm.evaluate_norms(&a64, c0).1.gp;
-    println!("|Gp| at the converged shape: float64 {exact:.2e}, with float32 tables {floor:.2e} (switch to float64 at 1e-2)");
-    assert!(floor < 1e-4, "float32 floor {floor} too close to the switch value");
+    println!("|Gp| at the converged shape: float64 {exact:.2e}, with float32 tables {floor:.2e} (switch to float64 at 1e-3)");
+    assert!(floor < 1e-5, "float32 floor {floor} too close to the switch value");
 }

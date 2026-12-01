@@ -652,3 +652,18 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - the viewer window: keys, mouse drag, Alt+F4 → clean exit;
   - a C test host for the preview / thumbnail handler with chain.qs2, L12-stomatoflip.qs2, bomb.rds and random bytes: previews in 54–94 ms, bomb refused after 1.6 s, thumbnails E_FAIL for the two bad files, all reference counts back to 0, `DllCanUnloadNow` S_OK.
 - `bin/SHA256SUMS` lists the checksums of the delivered binaries.
+
+### 84. Basis tables, vectorised sums, optional mixed precision (2026-12-01)
+
+- **Basis tables** (`geom.rs`): `Model.tables: Arc<Tables>` with `OnceLock` tables of Y, Yu, Yv, Yuu, Yuv, Yvv per grid point (point-major, 6 × ai), float64 and float32; built at the second evaluation (a single view, e.g. the Explorer preview, builds none), at most `TABLE_MAX_BYTES` = 1 GiB each, else the basis is evaluated on the fly as before.
+- **Kernels:** `Model::points<T: TabVal>` (pass 1 per chunk of grid points), `dot_mixed` (8 partial sums, float64), gradient pieces summed in `T` for `T::BLOCK` points (f32: 32, f64: all) and then added to float64. `points_any` / `grad_points_any` dispatch to `#[target_feature(enable = "avx2")]` versions when `is_x86_feature_detected!("avx2")` (switch off with `MEMRBCV_NO_AVX2=1`); no FMA, so the results are bit-identical.
+- **H·v** (`hvp.rs`): `Num::NP / part / from_parts` split dual numbers into float64 parts; the sums over the basis use `dot_mixed` and plain axpy loops on the parts.
+- **Mixed precision:** `geom::set_precision_mixed(on, switch)`, `precision_mixed`, `mixed_switch` (default 1e-3), `mixed_for(gpn)`, thread-local `with_f32` / `F32Guard`. `Session::use_f32` (last |Gp| > switch) for the gradient / line-search evaluations of `prsd_step` and the BB loop of `prsd_bb` (trace info "mixed precision"); `string::bb_block(…, f32)` per image by its |g⊥| of the previous iteration (`StringResult.mixed_images`, printed as "f32: n image(s)"). Constraint iterations, recorded states, Newton, weights, string profile and climbing image stay float64. Option `--precision double|mixed[:G]`, key Alt+P, info-panel line.
+- **R compatibility:** coefficients, energies and all saved reals remain float64 (`$phi` double, `$StringTrans$E` from float64 evaluations); nothing in the file format changes.
+- **Checks:**
+  - float64 results vs before: max relative difference 3.6e-15 (E, gradients, H·v; L = 12, 22, 9 point-symmetric); AVX2 and non-AVX2 bit-identical.
+  - timings, one thread: L = 12 E+grad 19.0 → 5.8 ms (mixed 3.5), H·v 27.3 → 10.1 ms; L = 22 E+grad 174 → 49 ms (mixed 36), H·v 242 → 85 ms.
+  - `--string 30` on L12-stomatoflip (34 images, 2 threads): 534 s (previous binary) → 137 s (float64), 132 s (mixed).
+  - `core/tests/precision.rs`: table vs on-the-fly to 1e-14; mixed vs float64 E 2e-10, gradient 2e-7; S + N minimisation mixed vs float64: same E (3e-14 aJ), |Gp| 1e-11; float32 |Gp| floor 6.5e-8 at the converged shape.
+  - Windows build under Wine and old-glibc Linux build: `--precision mixed --steps 20S` runs; saved `$phi` is double.
+

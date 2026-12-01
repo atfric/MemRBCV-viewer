@@ -73,6 +73,7 @@ The object is a `MemChain` list, written as qs2 (R: `Chain_save`, `qs2::qs_save`
    for (k in .viewer_fields) out[[k]] <- NULL
    ```
 5. **History.** R appends each call to `$history`; the viewer does not yet record its operations there.
+6. **Precision.** MemRBC.CUDA computes in `dtype` float32 or float64 throughout. The viewer computes in float64; with `--precision mixed` (Alt+P) only the basis table of the early s / S / string steps is float32, with float64 sums, and it returns to float64 below |Gp| = 1e-3. Files are float64 either way: `$phi`, `$C0`, `$target`, `$StringTrans` and the viewer fields are written as double vectors, as R writes them.
 
 ## 5. Recommended workflow for production runs
 
