@@ -398,8 +398,9 @@ unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             0
         }
-        // Alt + letter (e.g. Alt+Z); Alt+F4, Alt+Space etc. stay with the system
-        WM_SYSKEYDOWN if matches!(map_key(wp as u16), Some(Key::Char(c)) if c.is_ascii_alphabetic()) => {
+        // Alt + letter (e.g. Alt+Z) and Alt + arrow keys (Alt+Up / Alt+Down: C0); Windows delivers them as system
+        // keys. Alt+F4, Alt+Space, Alt+Tab etc. stay with the system
+        WM_SYSKEYDOWN if matches!(map_key(wp as u16), Some(Key::Char(c)) if c.is_ascii_alphabetic()) || matches!(map_key(wp as u16), Some(Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown)) => {
             if let Some(k) = map_key(wp as u16) {
                 let m = mods();
                 event(h, |s| s.key(k, m));

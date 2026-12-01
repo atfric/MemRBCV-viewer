@@ -682,3 +682,8 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - Key Alt+O / Alt+Shift+O (`View::save_obj`): `<file>_shape<k>_fib.obj` / `_gls.obj` next to the file; option `--obj fib|gls FILE` with `--shape K`.
 - Checks: `core/tests/obj.rs` (triangulations for L = 2, 6, 12, 22: 2N − 4 faces, every edge once in each direction; chain.qs2 member 2: closed, outward, mesh volume 147.64 / 147.07 vs 148.23); L12-stomatoflip: 4692 / 4624 vertices, Euler characteristic 2, no open or non-manifold edges, vertex normals agree with the faces; keys tested in the Linux window (Xvfb) and in the Windows build under Wine.
 
+
+### 87. Fix: Alt + arrow keys on Windows
+
+- Windows delivers Alt + key as WM_SYSKEYDOWN; the window procedure passed only Alt + letter to the viewer, so Alt+Up / Alt+Down (C0 ± 0.1, with Shift ± 0.01) did nothing on Windows (Linux and macOS were not affected). Alt + arrow keys and Alt+PageUp / PageDown are now handled too; Alt+F4, Alt+Space, Alt+Tab stay with the system.
+- Checked under Wine (chain.qs2, member 4): Alt+Up 1.3 → 1.4, Alt+Up refused (1.5 > neighbour 1.4), Alt+Shift+Down 1.4 → 1.39, Alt+Down 1.39 → 1.29.
