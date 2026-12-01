@@ -667,3 +667,11 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - `core/tests/precision.rs`: table vs on-the-fly to 1e-14; mixed vs float64 E 2e-10, gradient 2e-7; S + N minimisation mixed vs float64: same E (3e-14 aJ), |Gp| 1e-11; float32 |Gp| floor 6.5e-8 at the converged shape.
   - Windows build under Wine and old-glibc Linux build: `--precision mixed --steps 20S` runs; saved `$phi` is double.
 
+### 85. Toggle of the C constraint (Alt+C, --fix-c)
+
+- `CMode { Auto, On, Off }` with `set_c_mode` / `c_mode` (global, lib.rs). `Doc::fix_c(j)`: Off → never; On → every member; Auto → as before (inner members of a chain with equal C0, not strings).
+- `Doc::apply_c_mode()`: existing sessions take or drop the constraint via `Session::set_fix_c(mm, on)`: C fixed at its present value, BB history and trust region reset, Newton projects onto the constraints again, trace row "Constraint" (method code 7 in `$min_trace`), drawn as a violet dashed line "C fix" in the |Gp| plot.
+- Key Alt+C cycles auto → off → on → auto (message with the mode, the active member's constraints and the changed sessions); the info panel shows the constraints when not automatic. Option `--fix-c auto|on|off` for `--steps` and `--overall-process`. Strings never use it.
+- Test `core/tests/cconstraint.rs` (chain.qs2, C0 1.0 … 1.6, member 4): auto: no constraint; on: 5 S blocks keep C = 87.0745338583; off: session changed, trace row "Constraint", C → 87.2989; on again: C fixed at the new value; unchanged mode: no session changed.
+- Window (Linux, Xvfb): Alt+C three times prints off / on (sessions changed: 4) / auto (sessions changed: 4).
+

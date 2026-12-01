@@ -65,6 +65,8 @@ options
                      Grid_for_L(L, WGrid); the file keeps its grid
   --string-perp on|off  on (default): string images descend perpendicular to the path; off: along the full
                      projected gradient (simplified string method, as StringTrans(ortho_proj = FALSE)); key Alt+K
+  --fix-c auto|on|off  C constraint of the minimisation (s, S, n, N): auto (default) for the inner members of a
+                     chain with equal C0 (not strings), on for every member, off never; key Alt+C (cycles)
   --precision double|mixed[:G]  double (default): all evaluations in float64. mixed: the steps of s, S and the
                      string iterations use float32 basis tables (sums, energies, constraints in float64) while |Gp|
                      (string images: |g_perp|) is above G (default 1e-3), then float64; Newton, recorded and saved
@@ -230,6 +232,7 @@ fn parse_args() -> Result<Opts, String> {
             "--keep" => o.keep = Some(val(&mut i)?),
             "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
             "--other-grid" => o.other_grid = true,
+            "--fix-c" => memrbcv_core::set_c_mode(memrbcv_core::CMode::parse(&val(&mut i)?).ok_or("--fix-c auto|on|off")?),
             "--precision" => {
                 let v = val(&mut i)?;
                 let e = "--precision double|mixed[:G] (G: |Gp| below which float64 is used, default 1e-3)";
@@ -550,7 +553,7 @@ fn run() -> i32 {
             let ses = sa.lock().unwrap();
             println!("target Area {} Volume {} ({})", ses.target[0], ses.target[1], if ses.target_from_file { "$target" } else { "current values" });
             if let Some(c) = ses.target_c {
-                println!("third constraint: C = {c} (inner frame {} of a chain with equal C0)", j + 1);
+                println!("third constraint: C = {c} ({})", if memrbcv_core::c_mode() == memrbcv_core::CMode::On { "--fix-c on".to_string() } else { format!("inner frame {} of a chain with equal C0", j + 1) });
             }
             pr(ses.trace.last().unwrap());
             let mut ses = ses;

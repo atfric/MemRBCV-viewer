@@ -8,7 +8,7 @@ Status 2026-11-23. Checked against the R sources of MemRBC.CUDA 0.1.0 (`R/String
 |---|---|---|
 | Chain minimisation, steepest descent / BB | `PRSD_Chain(method = "sd" / "bb" / "prplus")`, all members in parallel | s, S (one member at a time; `--overall-process` for all) |
 | Newton | `Newton_Chain()` (trust region, projected CG, exact H·v by autograd) | n (FD), N (forward-mode AD) |
-| C constraint | `fixC = TRUE`, `Ctarget` (per call) | automatic for inner members of an equal-C0 chain; off for strings |
+| C constraint | `fixC = TRUE`, `Ctarget` (per call) | automatic for inner members of an equal-C0 chain, off for strings; Alt+C / `--fix-c auto\|on\|off` |
 | String method | `StringTrans()` (spline resampling to equidistant arc length, SD steps, optional tangent projection) | Ctrl+K, `--string` (BB steps perpendicular to the path, upwind tangents, climbing image) |
 | Refining a string | `StringTrans_resample(ch, N)` (spline, equidistant) | Ctrl+H, `--string-hsteps n,k` (spline midpoints, N → 2N − 1) |
 | Saddle | `Chain_saddle()` (P-RFO, dense Hessian), `StringTrans_newton()` (Newton on hyperplanes) | climbing image (parabola step) |
@@ -55,7 +55,7 @@ The object is a `MemChain` list, written as qs2 (R: `Chain_save`, `qs2::qs_save`
    - Viewer: sqrt(Σ Δφ² / wf), the metric of the Sobolev steps (W = S⁻¹). R's `StringTrans_newton()` also uses Δφ²/wf for its step distances.
    - Consequence: `$StringTrans$x` of the two programs differs for the same string, and R redistributes the viewer's images in its first step. That is harmless for continuing, but a C0-varying string gets its C0 per image re-assigned by R (linear in R's equidistant x0).
    - Options: an R option `weights_in_arc = "inverse"` (Δφ²/wf), or a viewer option for R's metric.
-2. **C constraint.** The viewer fixes C of the inner members of an equal-C0 chain automatically, while R does so only with `PRSD_Chain(fixC = TRUE)` / `Newton_Chain(fixC = TRUE)`. To reproduce a viewer chain minimisation in R, pass `fixC = TRUE` for such chains. Strings have no C constraint on either side.
+2. **C constraint.** The viewer fixes C of the inner members of an equal-C0 chain automatically, while R does so only with `PRSD_Chain(fixC = TRUE)` / `Newton_Chain(fixC = TRUE)`. To reproduce a viewer chain minimisation in R, pass `fixC = TRUE` for such chains; conversely `--fix-c off` (Alt+C) gives R's default, and `--fix-c on` corresponds to `fixC = TRUE` for every member. Strings have no C constraint on either side.
 3. **String algorithm.**
    - R: equidistant spline resampling every step and plain SD steps (`del`, `ngrad`), no climbing image; the saddle via `Chain_saddle` / `StringTrans_newton`.
    - Viewer: BB steps with non-monotone line search, upwind tangents, climbing image, convergence criterion in kT.

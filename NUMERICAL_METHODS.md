@@ -12,7 +12,7 @@ $$\min_{\mathbf a} E(\mathbf a) \quad\text{subject to}\quad c_k(\mathbf a) = Q_k
 |---|---|
 | E | total energy: bending (Helfrich [1]) + area difference elasticity (ADE [2]) + shear-elastic network (SEN [3]) |
 | Q₁ = Area, Q₂ = Volume | always constrained, with targets T from the file (`$target`, `$bas$Target`) or the start values |
-| Q₃ = C = ∫2H dA | also constrained for the inner members of a chain with equal C0, at its start value |
+| Q₃ = C = ∫2H dA | also constrained for the inner members of a chain with equal C0, at its start value (Alt+C / `--fix-c auto\|on\|off`: automatic, for every member, or never; switching it on fixes C at the value at that moment) |
 | m | number of constraints (2 or 3) |
 | ∇E, ∇Q_k | analytic gradients on the integration grid; J is the m × n matrix with rows ∇Q_k |
 

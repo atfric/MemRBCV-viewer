@@ -443,6 +443,24 @@ impl Session {
         State { e, gpn: pg.iter().map(|x| x * x).sum::<f64>().sqrt(), cmax, lam, c, ge, j: gq.into_iter().take(m).collect() }
     }
 
+    /// switch the C constraint on (C fixed at the present value) or off; the BB history and trust region start
+    /// anew, Newton projects onto the constraints again, and a "Constraint" row marks the change in the trace.
+    /// Returns false if nothing changed.
+    pub fn set_fix_c(&mut self, mm: &MinModel, on: bool) -> bool {
+        if on == self.target_c.is_some() {
+            return false;
+        }
+        self.target_c = if on { Some(mm.model.evaluate(&self.a, self.c0, false).energy.curv) } else { None };
+        self.reset_metric();
+        self.newton_started = false;
+        let info = match self.target_c {
+            Some(c) => format!("C constraint on: C = {}", crate::rser::fmt_g(c)),
+            None => "C constraint off".into(),
+        };
+        self.mark(mm, "Constraint", info);
+        true
+    }
+
     /// mixed precision for the next steps: on (`--precision mixed`) while the last |Gp| is above the switch value
     pub fn use_f32(&self) -> bool {
         crate::geom::mixed_for(self.trace.last().map_or(f64::NAN, |r| r.gpn))

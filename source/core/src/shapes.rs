@@ -282,6 +282,7 @@ pub fn method_code(m: &str) -> f64 {
         "Newton-HVP" => 4.0,
         "Reorient" => 5.0,
         "C0" => 6.0,
+        "Constraint" => 7.0,
         _ => 9.0,
     }
 }
@@ -295,12 +296,13 @@ pub fn method_name(c: f64) -> &'static str {
         4 => "Newton-HVP",
         5 => "Reorient",
         6 => "C0",
+        7 => "Constraint",
         _ => "other",
     }
 }
 
 /// $min_trace: per member NULL or a numeric matrix [r, 8]: session, step, method (0 start, 1 PRSD, 2 PRSD_BB,
-/// 3 Newton-FD, 4 Newton-HVP), E/Es, |Gp|, max|c|, spicule count (NA if not recorded), seconds ([r, 7] without
+/// 3 Newton-FD, 4 Newton-HVP, 5 Reorient, 6 C0, 7 Constraint), E/Es, |Gp|, max|c|, spicule count (NA if not recorded), seconds ([r, 7] without
 /// seconds in files written before 2026-11-12)
 fn min_hist(obj: &RObj, n: usize) -> Vec<Vec<HistRow>> {
     let mut out = vec![Vec::new(); n];

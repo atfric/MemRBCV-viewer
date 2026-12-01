@@ -83,6 +83,64 @@ impl ShapeView {
     }
 }
 
+/// C constraint mode of the minimisation (Alt+C, `--fix-c auto|on|off`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CMode {
+    /// inner members of a chain with equal C0 (not strings)
+    Auto,
+    /// every member being minimised
+    On,
+    /// never
+    Off,
+}
+
+static C_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_c_mode(m: CMode) {
+    C_MODE.store(
+        match m {
+            CMode::Auto => 0,
+            CMode::On => 1,
+            CMode::Off => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn c_mode() -> CMode {
+    match C_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => CMode::On,
+        2 => CMode::Off,
+        _ => CMode::Auto,
+    }
+}
+
+impl CMode {
+    pub fn parse(s: &str) -> Option<CMode> {
+        match s {
+            "auto" => Some(CMode::Auto),
+            "on" => Some(CMode::On),
+            "off" => Some(CMode::Off),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            CMode::Auto => "auto",
+            CMode::On => "on",
+            CMode::Off => "off",
+        }
+    }
+    /// Alt+C cycles auto -> off -> on -> auto
+    pub fn next(self) -> CMode {
+        match self {
+            CMode::Auto => CMode::Off,
+            CMode::Off => CMode::On,
+            CMode::On => CMode::Auto,
+        }
+    }
+}
+
 pub struct Doc {
     pub name: String,
     pub format: String,
@@ -2206,9 +2264,16 @@ impl Doc {
         Some(s)
     }
 
-    /// third constraint on the integrated curvature C for the inner frames 2 .. N-1 of a chain whose members all
-    /// have the same C0 (a path between two shapes at fixed C0, e.g. a string); C is fixed at its current value
+    /// third constraint on the integrated curvature C, fixed at its current value. Automatic (default, [CMode::Auto]):
+    /// for the inner frames 2 .. N-1 of a chain whose members all have the same C0 (a path between two shapes at
+    /// fixed C0), not for strings; [CMode::On]: for every member being minimised; [CMode::Off]: never (Alt+C,
+    /// `--fix-c`)
     pub fn fix_c(&self, j: usize) -> bool {
+        match c_mode() {
+            CMode::On => return self.coef(j).is_some(),
+            CMode::Off => return false,
+            CMode::Auto => {}
+        }
         if !self.c_constraint {
             return false;
         }
@@ -2219,6 +2284,23 @@ impl Doc {
         }
         let c: Vec<f64> = (0..n).map(|k| self.c0(k)).collect();
         c.iter().all(|&x| (x - c[0]).abs() <= 1e-12 * c[0].abs().max(1.0))
+    }
+
+    /// after a change of [c_mode]: the existing minimisation sessions take or drop the C constraint (C fixed at
+    /// the member's present value; "Constraint" row in the trace). Returns the members that changed.
+    pub fn apply_c_mode(&self) -> Vec<usize> {
+        let Some(mm) = self.min_model() else { return Vec::new() };
+        let ss: Vec<(usize, Arc<std::sync::Mutex<minimize::Session>>)> = self.sessions.lock().unwrap().iter().map(|(&k, v)| (k, v.clone())).collect();
+        let mut changed = Vec::new();
+        for (j, s) in ss {
+            let want = self.fix_c(j);
+            let mut g = s.lock().unwrap();
+            if g.set_fix_c(&mm, want) {
+                changed.push(j);
+            }
+        }
+        changed.sort_unstable();
+        changed
     }
 
     pub fn has_session(&self, j: usize) -> bool {

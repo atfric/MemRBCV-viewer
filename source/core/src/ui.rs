@@ -2075,6 +2075,28 @@ impl View {
                     self.show_info = !self.show_info;
                     Resp::redraw()
                 }
+                // Alt+C: C constraint of the minimisation: auto -> off -> on -> auto
+                'C' if m.alt => {
+                    let mode = crate::c_mode().next();
+                    crate::set_c_mode(mode);
+                    let changed = self.doc.as_ref().map(|d| d.apply_c_mode()).unwrap_or_default();
+                    let cur = self.doc.as_ref().map_or(false, |d| d.fix_c(self.shape));
+                    self.message = Some(format!(
+                        "C constraint {}: {}; member {}: {}{}",
+                        mode.name(),
+                        match mode {
+                            crate::CMode::Auto => "inner members of a chain with equal C0 (not strings)",
+                            crate::CMode::On => "every member being minimised keeps its present C",
+                            crate::CMode::Off => "Area and Volume only",
+                        },
+                        self.shape + 1,
+                        if cur { "Area, Volume, C" } else { "Area, Volume" },
+                        if changed.is_empty() { String::new() } else { format!(" (sessions changed: {})", changed.iter().map(|j| (j + 1).to_string()).collect::<Vec<_>>().join(", ")) }
+                    ));
+                    println!("{}", self.message.as_deref().unwrap_or(""));
+                    self.refresh_trace();
+                    Resp::redraw()
+                }
                 // Alt+P: mixed precision of the minimisers (float32 basis tables, float64 sums) on / off
                 'P' if m.alt => {
                     let on = !crate::geom::precision_mixed();
@@ -2383,8 +2405,11 @@ impl View {
                                 if set.n_la > 0 {
                                     lines.push(format!("Shift+\u{2190}\u{2192}: {} coefficient snapshots in $LA", set.n_la));
                                 }
-                                if d.fix_c(self.shape) {
-                                    lines.push("minimisation constraints: Area, Volume and C (inner frame, equal C0)".into());
+                                match (crate::c_mode(), d.fix_c(self.shape)) {
+                                    (crate::CMode::Auto, true) => lines.push("minimisation constraints: Area, Volume and C (inner frame, equal C0)   Alt+C".into()),
+                                    (crate::CMode::On, _) => lines.push("minimisation constraints: Area, Volume and C (Alt+C: on)".into()),
+                                    (crate::CMode::Off, _) => lines.push("minimisation constraints: Area and Volume (Alt+C: C constraint off)".into()),
+                                    _ => {}
                                 }
                                 if let Some((_, tr)) = self.trace_cache.as_ref().filter(|t| t.0 == self.shape) {
                                     if let Some(r) = tr.last() {
@@ -2897,9 +2922,9 @@ impl View {
                 text(g, x + 3, y0 + 2, "restart", ssize, FontKind::Normal, if dark { 0x8090A0 } else { 0x7080A0 }, Align::Left);
             }
         }
-        // re-orientations of the parameter sphere (Ctrl+U, green) and C0 changes (Alt+Up/Down, orange): dashed
-        // vertical lines; consecutive ones labelled once
-        for (mname, label, col) in [("Reorient", "reorient", if dark { 0x40C060u32 } else { 0x209040u32 }), ("C0", "C0", 0xD07010u32)] {
+        // re-orientations of the parameter sphere (Ctrl+U, green), C0 changes (Alt+Up/Down, orange) and switches
+        // of the C constraint (Alt+C, violet): dashed vertical lines; consecutive ones labelled once
+        for (mname, label, col) in [("Reorient", "reorient", if dark { 0x40C060u32 } else { 0x209040u32 }), ("C0", "C0", 0xD07010u32), ("Constraint", "C fix", if dark { 0xB080E0u32 } else { 0x8040C0u32 })] {
             for k in 1..n {
                 if tr[k].method == mname {
                     let x = px(k);
@@ -2911,7 +2936,12 @@ impl View {
                         y += 8;
                     }
                     if k + 1 >= n || tr[k + 1].method != mname {
-                        text(g, x + 3, y0 + if mname == "C0" { 2 * fh + 6 } else { fh + 4 }, label, ssize, FontKind::Normal, col, Align::Left);
+                        let row = match mname {
+                            "C0" => 2,
+                            "Constraint" => 3,
+                            _ => 1,
+                        };
+                        text(g, x + 3, y0 + row * (fh + 2) + 2, label, ssize, FontKind::Normal, col, Align::Left);
                     }
                 }
             }
