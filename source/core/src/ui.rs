@@ -207,6 +207,9 @@ pub struct View {
     zoom: f64,
     pan: (f64, f64),
     pub show_info: bool,
+    /// keyboard help overlay (Alt+H) and its scroll offset in pixels
+    show_help: bool,
+    help_scroll: i32,
     playing: bool,
     drag: Option<(i32, i32, bool)>,
     radius: f32,
@@ -347,6 +350,8 @@ impl View {
             zoom: 1.0,
             pan: (0.0, 0.0),
             show_info: true,
+            show_help: false,
+            help_scroll: 0,
             playing: false,
             drag: None,
             radius: 0.0,
@@ -1907,11 +1912,42 @@ impl View {
 
     /// wheel in notches (+1 = away from the user)
     pub fn wheel(&mut self, d: f64) -> Resp {
+        if self.show_help {
+            self.help_scroll = (self.help_scroll - (d * 60.0) as i32).max(0);
+            return Resp::redraw();
+        }
         self.zoom = (self.zoom * 1.12f64.powf(d)).clamp(0.05, 40.0);
         Resp::redraw()
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> Resp {
+        // keyboard help (Alt+H): Alt+H / Esc close it, arrows and PgUp / PgDn / Home scroll; other keys act as usual
+        if k == Key::Char('H') && m.alt && !m.ctrl {
+            self.show_help = !self.show_help;
+            self.help_scroll = 0;
+            return Resp::redraw();
+        }
+        if self.show_help {
+            let step = (self.last_size.1 as i32 / 2).max(60);
+            match k {
+                Key::Escape => {
+                    self.show_help = false;
+                    return Resp::redraw();
+                }
+                Key::Down => self.help_scroll += 40,
+                Key::Up => self.help_scroll -= 40,
+                Key::PageDown | Key::Space => self.help_scroll += step,
+                Key::PageUp => self.help_scroll -= step,
+                Key::Home => self.help_scroll = 0,
+                Key::End => self.help_scroll = i32::MAX / 2,
+                _ => {
+                    self.show_help = false;
+                    return self.key(k, m);
+                }
+            }
+            self.help_scroll = self.help_scroll.max(0);
+            return Resp::redraw();
+        }
         // repeat count: digits typed before s / S / n
         if let Key::Char(c) = k {
             if let Some(d) = c.to_digit(10).filter(|_| !m.ctrl) {
@@ -2493,17 +2529,20 @@ impl View {
         if rendered.is_some() && hi > 200 && self.show_info {
             let chain = n > 1;
             let long = if chain {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: |Gp| / energy plot \u{b7} Shift+Space: play \u{b7} Del: delete member \u{b7} Ctrl+\u{2190}\u{2192}: plot width \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} \u{2190}\u{2192}: member \u{b7} E: quantity \u{b7} P: plot \u{b7} Space: |Gp| / energy plot \u{b7} Shift+Space: play \u{b7} Del: delete member \u{b7} Ctrl+\u{2190}\u{2192}: plot width \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy \u{b7} Alt+H: all keys"
             } else {
-                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy"
+                "drag: rotate \u{b7} right-drag: pan \u{b7} wheel: zoom \u{b7} F: colour \u{b7} L+M drag / X: section \u{b7} T: tips \u{b7} [N]s/S/n/N: minimise \u{b7} V: save \u{b7} I: info \u{b7} C: copy \u{b7} Alt+H: all keys"
             };
             let short = if chain {
-                "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} I info"
+                "drag \u{b7} wheel \u{b7} \u{2190}\u{2192} member \u{b7} E quantity \u{b7} P plot \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} Alt+H keys"
             } else {
-                "drag \u{b7} wheel \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} I info"
+                "drag \u{b7} wheel \u{b7} F colour \u{b7} X section \u{b7} s/S/n minimise \u{b7} Alt+H keys"
             };
             let hint = if text_width(long, ssize, FontKind::Normal) + 20 > vw { short } else { long };
             text(&mut g, 10, vh - fh - 4, hint, ssize, FontKind::Normal, if dark { 0xA0A0A0 } else { 0x707070 }, Align::Left);
+        }
+        if self.show_help {
+            self.help_scroll = draw_help(&mut g, self.help_scroll, dark, small);
         }
         self.ensure_grad();
         g
@@ -3304,5 +3343,191 @@ pub fn precision_line() -> String {
     } else {
         "precision: float64 (Alt+P: mixed)".into()
     }
+}
+
+/// the keyboard help of Alt+H: sections of (keys, action)
+pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "View",
+        &[
+            ("left drag", "rotate"),
+            ("right drag, Shift+drag", "pan"),
+            ("wheel, + / \u{2212}", "zoom"),
+            ("double click, R", "reset the view"),
+            ("\u{2191} \u{2193}", "elevation"),
+            ("F", "colour: H \u{2192} \u{3b1} \u{2192} \u{3b2} \u{2192} none"),
+            ("I", "info overlay"),
+            ("X, left+middle drag", "cross-section"),
+            ("T", "spicule tip markers"),
+            ("Q / Alt+Q", "spicule tracks / steps \u{2194} frames"),
+            ("Ctrl+T", "tip traces (pink)"),
+            ("Alt+Z", "pole axis + reference axis"),
+            ("Ctrl+F", "SEN reference shape"),
+            ("Ctrl+S / Ctrl+R", "spiculated areas: mixture / tips"),
+            ("Ctrl+P", "(H, \u{3b1}, \u{3b2}) scatter plot"),
+            ("Alt+H", "this help"),
+        ],
+    ),
+    (
+        "Chain and plots",
+        &[
+            ("\u{2190} \u{2192}, PgUp PgDn", "previous / next member"),
+            ("Home / End", "first / last member"),
+            ("Shift+\u{2190} \u{2192}", "$LA snapshots"),
+            ("click / drag in the plot", "jump to a member"),
+            ("E", "quantity: E/Es, Wb, Ws, C, v, Nsp"),
+            ("P", "energy plot on / off"),
+            ("Space", "|Gp| plot \u{2194} energy plot"),
+            ("Shift+Space", "play the chain"),
+            ("Shift+X", "x axis: C0 \u{2192} s \u{2192} C"),
+            ("Ctrl+N", "energies without the C0 terms"),
+            ("Ctrl+B", "baseline plot"),
+            ("Ctrl+D", "gradient spectrum per degree l"),
+            ("Ctrl+\u{2190} \u{2192}", "plot width"),
+        ],
+    ),
+    (
+        "Minimisation",
+        &[
+            ("s", "PRSD step"),
+            ("S", "PRSD_BB (10 BB steps)"),
+            ("n / N", "Newton: FD Hessian / exact H\u{b7}v"),
+            ("digits, then s S n N", "repeat count, e.g. 9S"),
+            ("Esc", "stop after this step / clear count"),
+            ("Ctrl+Z", "undo the last step"),
+            ("Ctrl+0 / 1 / 4", "Sobolev weights: power 0 / 1 / 2"),
+            ("Ctrl+2 / Ctrl+Shift+2", "Hessian weights per (l, m) / per l"),
+            ("Ctrl+3", "physical weights"),
+            ("Ctrl+G", "grid: Fibonacci \u{2194} Gauss\u{2013}Legendre"),
+            ("Alt+C", "C constraint: auto \u{2192} off \u{2192} on"),
+            ("Alt+P", "mixed precision on / off"),
+            ("Alt+\u{2191} \u{2193} (+Shift)", "C0 \u{b1} 0.1 (\u{b1} 0.01)"),
+            ("Ctrl+U", "rotate parameter sphere (arrows)"),
+        ],
+    ),
+    (
+        "Members",
+        &[
+            ("Shift+I", "insert after the current member"),
+            ("A / a", "add after the last / before the first"),
+            ("Ctrl+Shift+A / Ctrl+A", "copy last / first with C0 \u{b1} 0.05"),
+            ("Del Del", "remove the current member"),
+            ("Shift+Ctrl+F", "insert the standard SEN reference"),
+        ],
+    ),
+    (
+        "String",
+        &[
+            ("Ctrl+K", "new string (count = iterations)"),
+            ("Ctrl+Shift+K", "continue the string"),
+            ("k Ctrl+H", "refine N \u{2192} 2N\u{2212}1, then k iterations"),
+            ("Alt+K", "perpendicular \u{2194} full gradient"),
+        ],
+    ),
+    (
+        "Files and export",
+        &[
+            ("O", "open a file (window)"),
+            ("V", "save the object (.qs2)"),
+            ("W", "save the current member"),
+            ("Ctrl+E", "coefficients as .rds"),
+            ("Ctrl+Shift+S", "PNG"),
+            ("Alt+O / Alt+Shift+O", ".obj: Fibonacci / Gauss\u{2013}Legendre"),
+            ("Ctrl+M / Ctrl+Shift+M", "GIF sweep: 3D / with plot"),
+            ("Ctrl+L / Ctrl+Shift+L", "GIF dry run"),
+            ("C", "copy the info to the clipboard"),
+            ("Ctrl+Q", "quit"),
+        ],
+    ),
+];
+
+/// draw the keyboard help over the whole image: sections in columns (as many as fit), scrolled by `scroll` pixels;
+/// returns the scroll offset clamped to the content
+fn draw_help(g: &mut Image, scroll: i32, dark: bool, small: bool) -> i32 {
+    let (w, h) = (g.w as i32, g.h as i32);
+    let (fg, dim, accent, bg) = if dark { (0xF0F0F0u32, 0xA0A0A8u32, 0x90C0FFu32, 0x18181Cu32) } else { (0x202020u32, 0x606068u32, 0x305090u32, 0xFFFFFFu32) };
+    blend_rect(g, 0, 0, w, h, bg, 1.0);
+    let fh = if small { 13 } else { 15 };
+    let (fs, hs) = (fh as f32, (fh + 2) as f32);
+    let lh = fh + 5;
+    let margin = 16;
+    let gap = 28;
+    let sec_lines: Vec<i32> = HELP_KEYS.iter().map(|(_, it)| it.len() as i32 + 2).collect();
+    // sections in order to k columns, balanced by lines
+    let split = |k: usize| -> Vec<Vec<usize>> {
+        let total: i32 = sec_lines.iter().sum();
+        let per = (total + k as i32 - 1) / k as i32;
+        let mut cols: Vec<Vec<usize>> = vec![Vec::new(); k];
+        let (mut c, mut used) = (0usize, 0i32);
+        for (i, &n) in sec_lines.iter().enumerate() {
+            if used > 0 && used + n / 2 > per && c + 1 < k {
+                c += 1;
+                used = 0;
+            }
+            cols[c].push(i);
+            used += n;
+        }
+        cols.retain(|c| !c.is_empty());
+        cols
+    };
+    // width of the keys and action columns of a set of sections
+    let widths = |secs: &[usize]| -> (i32, i32) {
+        let it = || secs.iter().flat_map(|&i| HELP_KEYS[i].1.iter());
+        (it().map(|(k, _)| text_width(k, fs, FontKind::Bold)).max().unwrap_or(0), it().map(|(_, a)| text_width(a, fs, FontKind::Normal)).max().unwrap_or(0).max(text_width(HELP_KEYS[secs[0]].0, hs, FontKind::Bold)))
+    };
+    // as many columns (up to 3) as fit the width
+    let (cols, cw) = (1..=3)
+        .rev()
+        .map(|k| {
+            let cols = split(k);
+            let cw: Vec<(i32, i32)> = cols.iter().map(|c| widths(c)).collect();
+            (cols, cw)
+        })
+        .find(|(_, cw)| cw.iter().map(|(a, b)| a + 14 + b).sum::<i32>() + gap * (cw.len() as i32 - 1) <= w - 2 * margin)
+        .unwrap_or_else(|| {
+            let cols = split(1);
+            let cw = vec![widths(&cols[0])];
+            (cols, cw)
+        });
+    let content_h = cols.iter().map(|cs| cs.iter().map(|&i| sec_lines[i]).sum::<i32>()).max().unwrap_or(0) * lh;
+    // title line; the hint goes to its right, or below it in narrow windows
+    let tw = text_width("Keyboard shortcuts", hs, FontKind::Bold);
+    let hint_of = |scrolls: bool| format!("Alt+H or Esc: close{}", if scrolls { "  \u{b7}  \u{2191} \u{2193} PgUp PgDn wheel: scroll  \u{b7}  other keys close it and act" } else { "  \u{b7}  other keys close it and act" });
+    let hsz = (fh - 2) as f32;
+    let wide = w - 2 * margin - tw - 20 >= text_width(&hint_of(true), hsz, FontKind::Normal);
+    let top = margin + lh + 10 + if wide { 0 } else { lh };
+    let view_h = h - top - margin;
+    let scroll = scroll.clamp(0, (content_h - view_h).max(0));
+    let total_w = cw.iter().map(|(a, b)| a + 14 + b).sum::<i32>() + gap * (cw.len() as i32 - 1);
+    let mut x = ((w - total_w) / 2).max(margin);
+    for (cs, &(kw, aw)) in cols.iter().zip(&cw) {
+        let mut y = top - scroll;
+        for &i in cs {
+            let (title, items) = HELP_KEYS[i];
+            if y >= top - 2 && y + lh <= h {
+                text(g, x, y, title, hs, FontKind::Bold, accent, Align::Left);
+            }
+            y += lh + 3;
+            for (k, a) in items.iter() {
+                if y >= top - 2 && y + lh <= h {
+                    text(g, x + kw, y, k, fs, FontKind::Bold, fg, Align::Right);
+                    text(g, x + kw + 14, y, a, fs, FontKind::Normal, fg, Align::Left);
+                }
+                y += lh;
+            }
+            y += lh - 3;
+        }
+        x += kw + 14 + aw + gap;
+    }
+    // title bar over the scrolled content
+    blend_rect(g, 0, 0, w, top - 4, bg, 1.0);
+    text(g, margin, margin - 4, "Keyboard shortcuts", hs, FontKind::Bold, fg, Align::Left);
+    let hint = hint_of(content_h > view_h);
+    if wide {
+        text(g, w - margin, margin - 2, &hint, hsz, FontKind::Normal, dim, Align::Right);
+    } else {
+        text(g, margin, margin - 4 + lh + 2, &hint, hsz, FontKind::Normal, dim, Align::Left);
+    }
+    scroll
 }
 

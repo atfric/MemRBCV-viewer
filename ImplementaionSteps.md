@@ -687,3 +687,10 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 
 - Windows delivers Alt + key as WM_SYSKEYDOWN; the window procedure passed only Alt + letter to the viewer, so Alt+Up / Alt+Down (C0 ± 0.1, with Shift ± 0.01) did nothing on Windows (Linux and macOS were not affected). Alt + arrow keys and Alt+PageUp / PageDown are now handled too; Alt+F4, Alt+Space, Alt+Tab stay with the system.
 - Checked under Wine (chain.qs2, member 4): Alt+Up 1.3 → 1.4, Alt+Up refused (1.5 > neighbour 1.4), Alt+Shift+Down 1.4 → 1.39, Alt+Down 1.39 → 1.29.
+
+### 88. Keyboard help (Alt+H)
+
+- `ui::HELP_KEYS`: sections (View, Chain and plots, Minimisation, Members, String, Files and export) of (keys, action); `draw_help`: opaque panel over the whole window, title line with the hint, sections in 1–3 columns (as many as fit, balanced by lines; per-column widths), keys bold and right-aligned, actions left-aligned; theme follows the background (dark / light).
+- `View.show_help`, `help_scroll`: Alt+H toggles; while open, ↑ ↓ PgUp PgDn Space Home End and the wheel scroll, Esc closes, any other key closes the help and is then handled as usual. The bottom hint line names Alt+H.
+- Checked in the Linux window (1000 × 800: two columns; 600 × 500: one column, scrolling) and in the Windows build under Wine.
+

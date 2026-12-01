@@ -106,6 +106,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.34 | Optional mixed precision (float32 where helpful) for the minimisers; saved reals stay float64 for R. | `--precision double\|mixed[:G]`, Alt+P; float32 basis tables with float64 sums while \|Gp\| > G (1e-3); constraints, Newton, trace and saved values float64 |
 | 6.35 | Toggle of the C constraint. | Alt+C cycles auto → off → on; `--fix-c auto\|on\|off`; existing sessions switch at once, marked "C fix" in the \|Gp\| plot |
 | 6.36 | Save the shape as .obj on a Fibonacci grid and on the Gauss-Legendre grid. | Alt+O (Fibonacci, spherical Delaunay triangulation), Alt+Shift+O (Gauss-Legendre); `--obj fib\|gls FILE`; closed, outward-oriented mesh with vertex normals |
+| 6.37 | A toggle showing all keyboard shortcuts in a separate text view. | Alt+H: help overlay over the window, grouped, 1–3 columns, scrollable; Esc / Alt+H close |
 
 ## 7. Saving
 

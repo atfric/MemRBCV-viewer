@@ -2,6 +2,8 @@
 
 Author: Stephan Frickenhaus; created with Claude on the basis of MemRBCV, an R MemRBC shape object viewer.
 
+![](images/clipboard-1501685962.png)
+
 This project gives you two ways to view MemRBC shape files on Windows. R is not needed for either one:
 
 - **Explorer preview pane**: select a `.qs2`, `.qdata`, `.rds`, `.RData`, `.rda` or `.rdat` file and the preview pane shows the shape in 3D. You can rotate, zoom and step through chains with the mouse and keyboard. Explorer thumbnails (medium or large icons) show the shape too.
@@ -133,6 +135,7 @@ These work in the preview pane and in the window:
 | Shift + ← → | coefficient snapshots stored in the list `$LA` (e.g. MMC / MALA runs). Shown after the main shapes; plain ← → returns to the main shapes. |
 | F | colouring: mean curvature H → SEN α → SEN β → none |
 | I | show or hide the info overlay |
+| Alt+H | keyboard help: all keys, grouped (view, chain and plots, minimisation, members, string, files and export), in as many columns as the window allows; ↑ ↓ PgUp PgDn and the wheel scroll, Alt+H or Esc close it, any other key closes it and acts |
 | C | copy the info (parameters, energies, structure) to the clipboard |
 | Ctrl+S | spiculated / transition / non-spiculated areas of the current shape on / off: the shape is coloured red / yellow / green, the info panel gives the area fractions; in the scatter plot (Ctrl+P) only the current shape's (H, α, β) points are shown in these colours, with a legend |
 | Ctrl+R | as Ctrl+S, with the tip-based estimate: spicules and the area between neighbouring spicules count as spiculated (see Spicules) |
@@ -169,7 +172,7 @@ For chains (N \> 1), an energy plot sits next to the 3D view (below it in narrow
 The overlay shows these values for the current shape:
 
 | Group | Values |
-|----------------|--------------------------------------------------------|
+|------------------|------------------------------------------------------|
 | Energy | E in aJ with 15 significant figures (no E/Es), Wb (W_H, W_ADE), Ws |
 | Geometry | Area, Volume, reduced volume v, C |
 | Gradients | \|G\|, \|Gp\| and \|Gp\|eucl, computed in the background |
