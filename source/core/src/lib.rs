@@ -2064,6 +2064,50 @@ impl Doc {
         Some(out)
     }
 
+    /// Alt+Up / Alt+Down: new C0 for main member j. In a chain whose C0 are monotonic (non-decreasing or
+    /// non-increasing) a value that would break this is refused. Cached results are recomputed; a minimisation
+    /// session of the member continues with the new C0 (marked "C0" in its trace), a running string uses it too.
+    /// Saving writes $C0. Returns a note (warning if the chain was not monotonic before).
+    pub fn set_c0(&self, j: usize, c0: f64) -> Result<String, String> {
+        let n = self.n_shapes();
+        if j >= n {
+            return Err("select a chain member (not a $LA snapshot)".into());
+        }
+        if !c0.is_finite() {
+            return Err("C0 must be a number".into());
+        }
+        let old: Vec<f64> = (0..n).map(|k| self.c0(k)).collect();
+        let mut new = old.clone();
+        new[j] = c0;
+        let eps = 1e-12;
+        let mono = |v: &[f64]| v.windows(2).all(|w| w[1] >= w[0] - eps) || v.windows(2).all(|w| w[1] <= w[0] + eps);
+        let mut note = String::new();
+        if mono(&old) && !mono(&new) {
+            let lo = if j > 0 { format!("member {}: {}", j, rser::fmt_g(old[j - 1])) } else { "-".into() };
+            let hi = if j + 1 < n { format!("member {}: {}", j + 2, rser::fmt_g(old[j + 1])) } else { "-".into() };
+            return Err(format!("C0 = {} would make the chain non-monotonic (neighbours {lo}, {hi})", rser::fmt_g(c0)));
+        }
+        if !mono(&old) {
+            note = " (note: the C0 of this chain were not monotonic before)".into();
+        }
+        if let Some(e) = self.entries.get(j) {
+            let o = e.read().unwrap().clone();
+            *e.write().unwrap() = Arc::new(Entry { coef: o.coef.clone(), c0: Some(c0), ..Default::default() });
+        }
+        if let (Some(sess), Some(mm)) = (self.sessions.lock().unwrap().get(&j).cloned(), self.min_model()) {
+            let mut g = sess.lock().unwrap();
+            g.c0 = c0;
+            g.reset_metric();
+            g.mark(&mm, "C0", format!("C0 {} -> {}", rser::fmt_g(old[j]), rser::fmt_g(c0)));
+        }
+        if let Some(r) = self.string_run.lock().unwrap().as_mut() {
+            if let Some(x) = r.c0.get_mut(j) {
+                *x = c0;
+            }
+        }
+        Ok(note)
+    }
+
     /// Ctrl+U mode: re-parametrise the shapes `which` by the rotation R of the parameter sphere (X'(p) = X(R p)); the
     /// SEN reference stays at its parameter points, so Ws changes while the surface (A, V, C, Wb) does not.
     /// Minimisation sessions (undo cleared) and a running string follow; the shapes count as edited.

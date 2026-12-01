@@ -443,6 +443,11 @@ impl Session {
         State { e, gpn: pg.iter().map(|x| x * x).sum::<f64>().sqrt(), cmax, lam, c, ge, j: gq.into_iter().take(m).collect() }
     }
 
+    /// mixed precision for the next steps: on (`--precision mixed`) while the last |Gp| is above the switch value
+    pub fn use_f32(&self) -> bool {
+        crate::geom::mixed_for(self.trace.last().map_or(f64::NAN, |r| r.gpn))
+    }
+
     /// a marker row in the trace (e.g. "Reorient": the parameter sphere was rotated, Ctrl+U) with E, |Gp| and
     /// max|c| at the present coefficients
     pub fn mark(&mut self, mm: &MinModel, method: &'static str, info: String) -> TraceRow {
@@ -492,17 +497,24 @@ impl Session {
         progress("PRSD: constraints");
         let mut a = mm.consiter(self.a.clone(), self.c0, &self.targets(), st.ncons, 1e-7);
         progress("PRSD: gradient step");
-        let ev = mm.eval(&a, self.c0);
-        let (d, _) = mm.project(&ev.ge, &ev.js(self.targets().len()));
-        let an: Vec<f64> = a.iter().zip(&d).map(|(x, y)| x - st.del * y).collect();
-        let e1 = mm.energy(&an, self.c0);
+        // mixed precision: gradient and trial energy with float32 basis tables; constraints and the recorded state
+        // in float64
+        let f32 = self.use_f32();
+        let (ev, an, e1) = crate::geom::with_f32(f32, || {
+            let ev = mm.eval(&a, self.c0);
+            let (d, _) = mm.project(&ev.ge, &ev.js(self.targets().len()));
+            let an: Vec<f64> = a.iter().zip(&d).map(|(x, y)| x - st.del * y).collect();
+            let e1 = mm.energy(&an, self.c0);
+            (ev, an, e1)
+        });
         let accepted = e1 <= ev.e;
         if accepted {
             a = an;
         }
         a = mm.consiter(a, self.c0, &self.targets(), st.ncons, 1e-7);
         self.a = a;
-        self.record(mm, "PRSD", if accepted { format!("del {}", st.del) } else { "energy rose: step rejected".into() }, t0)
+        let info = if accepted { format!("del {}", st.del) } else { "energy rose: step rejected".into() };
+        self.record(mm, "PRSD", if f32 { format!("{info}, mixed precision") } else { info }, t0)
     }
 
     /// `ngrad_bb` Barzilai-Borwein steps with non-monotone line search (PRSD "bb"), between constraint iterations;
@@ -514,6 +526,9 @@ impl Session {
         let mut a = mm.consiter(self.a.clone(), self.c0, &self.targets(), st.ncons, 1e-7);
         let mut alpha = self.bb.alpha.unwrap_or(st.del);
         let mut moved_total = 0;
+        // mixed precision: the BB steps with float32 basis tables, constraints and the recorded state in float64
+        let f32 = self.use_f32();
+        let _f32 = F32Guard::new(f32);
         for s in 0..st.ngrad_bb {
             progress(&format!("PRSD_BB: step {} / {}", s + 1, st.ngrad_bb));
             let ev = mm.eval(&a, self.c0);
@@ -563,9 +578,10 @@ impl Session {
                 None => break,
             }
         }
+        drop(_f32);
         a = mm.consiter(a, self.c0, &self.targets(), st.ncons, 1e-7);
         self.a = a;
-        self.record(mm, "PRSD_BB", format!("{moved_total} BB steps, alpha {:.3e}", alpha), t0)
+        self.record(mm, "PRSD_BB", format!("{moved_total} BB steps, alpha {:.3e}{}", alpha, if f32 { ", mixed precision" } else { "" }), t0)
     }
 
     /// one constrained Newton (SQP trust-region) iteration as Newton_Chain, Hessian-vector products by central
@@ -791,5 +807,18 @@ mod weights_tests {
             };
             println!("probes {np}: |log(wf / wf_exact)| median {:.3}, max {:.3}; exact wf {:.3e} .. 1", med_lr, lr.iter().copied().fold(0.0, f64::max), wex.iter().copied().fold(1.0, f64::min));
         }
+    }
+}
+
+/// float32 basis tables on this thread while the guard lives (if `on` and mixed precision is enabled)
+pub(crate) struct F32Guard(bool);
+impl F32Guard {
+    pub(crate) fn new(on: bool) -> F32Guard {
+        F32Guard(crate::geom::set_f32(on && crate::geom::precision_mixed()))
+    }
+}
+impl Drop for F32Guard {
+    fn drop(&mut self) {
+        crate::geom::set_f32(self.0);
     }
 }

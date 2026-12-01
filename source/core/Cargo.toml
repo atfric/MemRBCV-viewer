@@ -9,7 +9,7 @@ description = "Reader (rds/RData/qs2), spectral RBC geometry, energy and softwar
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzma-rs = "0.3"
 bzip2-rs = "0.1"
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 fontdue = "0.9"
 gif = "0.13"
 twox-hash = { version = "2", default-features = false, features = ["xxhash3_64", "std"] }

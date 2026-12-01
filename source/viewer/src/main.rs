@@ -65,6 +65,10 @@ options
                      Grid_for_L(L, WGrid); the file keeps its grid
   --string-perp on|off  on (default): string images descend perpendicular to the path; off: along the full
                      projected gradient (simplified string method, as StringTrans(ortho_proj = FALSE)); key Alt+K
+  --precision double|mixed[:G]  double (default): all evaluations in float64. mixed: the steps of s, S and the
+                     string iterations use float32 basis tables (sums, energies, constraints in float64) while |Gp|
+                     (string images: |g_perp|) is above G (default 1e-2), then float64; Newton, recorded and saved
+                     values always float64. Key Alt+P in the window
   --threads-per-image K  string iterations (--string, Ctrl+K): K threads per image and as many images side by
                      side as the threads allow (--threads, else all logical CPUs); default 6; with fewer images the
                      spare threads go to the images (one image: up to 16 threads)
@@ -226,6 +230,20 @@ fn parse_args() -> Result<Opts, String> {
             "--keep" => o.keep = Some(val(&mut i)?),
             "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
             "--other-grid" => o.other_grid = true,
+            "--precision" => {
+                let v = val(&mut i)?;
+                let e = "--precision double|mixed[:G] (G: |Gp| below which float64 is used, default 1e-2)";
+                let (k, g) = v.split_once(':').map_or((v.as_str(), None), |(a, b)| (a, Some(b)));
+                let g = match g {
+                    Some(x) => Some(x.parse::<f64>().ok().filter(|x| *x >= 0.0).ok_or(e)?),
+                    None => None,
+                };
+                match k {
+                    "double" | "float64" => memrbcv_core::geom::set_precision_mixed(false, g),
+                    "mixed" => memrbcv_core::geom::set_precision_mixed(true, g),
+                    _ => return Err(e.into()),
+                }
+            }
             "--string-perp" => match val(&mut i)?.as_str() {
                 "on" => memrbcv_core::string::set_string_perp(true),
                 "off" => memrbcv_core::string::set_string_perp(false),
@@ -1147,6 +1165,9 @@ fn string_work(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n
     let t0 = std::time::Instant::now();
     let (pi, pt) = memrbcv_core::string::parallel_layout(doc.n_shapes().saturating_sub(2));
     println!("parallel: {pi} image(s) at a time with {pt} thread(s) each ({} threads available); images move {}", memrbcv_core::geom::total_threads(), if memrbcv_core::string::string_perp() { "perpendicular to the path" } else { "along the full gradient (--string-perp off)" });
+    if memrbcv_core::geom::precision_mixed() {
+        println!("{}", memrbcv_core::ui::precision_line());
+    }
     let progress = |_: &str| {};
     let after = |r: &memrbcv_core::string::StringResult| {
         live.publish(r, format!("string iteration {} (command line run; Esc stops)", r.iterations));
@@ -1166,7 +1187,7 @@ fn string_work(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n
             r.dx_rel,
             gmax,
             r.length,
-            r.climb.map(|c| format!("  climbing image {} |Gp| {:.2e}", c + 1, r.g_climb)).unwrap_or_default(),
+            format!("{}{}", r.climb.map(|c| format!("  climbing image {} |Gp| {:.2e}", c + 1, r.g_climb)).unwrap_or_default(), if r.mixed_images > 0 { format!("  f32: {} image(s)", r.mixed_images) } else { String::new() }),
             if r.converged { "  CONVERGED" } else { "" },
             t0.elapsed().as_secs_f64()
         );

@@ -102,6 +102,7 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.30 | Remove the principal-axis transform and the axis swapping; a free rotation in 5° steps by the arrow keys, with a toggle key. | Ctrl+U rotation mode: ↑↓ / ←→ / PgUp PgDn = ±5° about the parameter y / z / x axis, Shift: all members; Esc / Ctrl+U off |
 | 6.31 | Show the rotational symmetry axis of the reference in green together with the pole axis of the shape; mark re-orientations (besides restarts) as vertical dashed lines; no automatic re-orientation. | Alt+Z: magenta pole axis + green reference axis (angle in the info panel); Ctrl+U steps recorded as "Reorient" rows: green dashed lines in the \|Gp\| plot, saved in `$min_trace` |
 | 6.32 | Option for the string: search along the full gradient instead of perpendicular to the path, to check the implications. | `--string-perp on\|off`, Alt+K; `$StringTrans$ortho_proj` |
+| 6.33 | Change C0 of the active shape (input, or keys in units of 0.1); in a chain all C0 must stay monotonic. | Alt+Up / Alt+Down ± 0.1 (Shift ± 0.01, typed count multiplies); refused if a monotonic chain would become non-monotonic; marked "C0" in the trace; saved in `$C0` |
 
 ## 7. Saving
 

@@ -623,3 +623,32 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
   - full gradient: profile change per iteration 1.7e4 kT (3.5e4 at it 5) vs 9.4e3 kT;
   - max |g⊥| 6.7 vs 9.1; path length 4.72 vs 4.41;
   - the images slide downhill and are pulled back by the reparametrisation each iteration.
+
+### 82. C0 of the active member by keys (Alt+Up / Alt+Down); monotonic check
+
+- `Doc::set_c0(j, c0)`: main members only. If the chain's C0 are monotonic (non-strict, either direction) and the new value would break this, it is refused with the neighbours' values. A chain that was not monotonic gets a note.
+- Effects: entry c0 override (cached results dropped); the session's C0 is updated (metric reset, trace row "C0", method code 6); a running string uses it too. Saving writes `$C0` (in place, or with the restructured chain).
+- Keys: Alt+Up / Alt+Down ± 0.1, with Shift ± 0.01; the repeat count multiplies the step; the value is rounded to 1e-6. The |Gp| plot draws "C0" rows as orange dashed lines, like the green "reorient" lines.
+- Test `core/tests/c0.rs` (chain.qs2, C0 1.0 … 1.6):
+  - 1.3 → 1.35: E 58.9116 → 59.9703 aJ;
+  - 1.55 refused (neighbours 1.2 / 1.4); equal to a neighbour allowed;
+  - ends: first member down to 0.5 allowed, up to 1.2 refused; last member to 2.0;
+  - saved and reloaded `$C0` = [0.5, 1.1, 1.2, 1.4, 1.4, 1.5, 2.0].
+- Window: Alt+Up 1.3 → 1.4; `5` Alt+Up → 1.9 refused; Alt+Shift+Down 1.4 → 1.39.
+- Tests: sample files from `MEMRBCV_SAMPLES` or `samples/`; a missing sample skips the test with a message (several samples were removed from `samples/`).
+
+### 83. Security hardening after the external review (2026-12-01)
+
+- **Decompression:** ruzstd 0.9.1 (RUSTSEC-2026-0344). `rser::set_max_decompressed` / `max_decompressed`: limit of the total decompressed size, default 2 GiB, for gzip / bzip2 / zstd (`read_limited`), xz (`LimitedWriter`) and all qs2 blocks together (`zstd_block(z, before)`).
+- **Preview handler** (`preview/src/lib.rs`):
+  - `ffi!` macro: `catch_unwind` around every COM method; `DllRegisterServer` / `DllUnregisterServer` likewise.
+  - `pv` / `th` return raw pointers; Release takes the window and site out of the `RefCell` before `DestroyWindow` and the site's `Release`; no borrow across Win32 / COM calls.
+  - File read capped at 512 MiB, shared as `Arc<Vec<u8>>` (no copies); parsing on a 32 MB-stack thread with a 1 GiB decompression limit and a 30 s timeout (`recv_timeout`; the worker keeps a `BusyGuard`, so the DLL is not unloaded under it).
+  - `dll_path` checks `GetModuleHandleExW` and truncation; `LockServer(FALSE)` saturates.
+- **Window layer** (`core/src/winview.rs`): `Slot { view: RefCell<View>, alive }`; `with_view` borrows briefly (`try_borrow_mut`); `wndproc` = `catch_unwind(handle)`; creation via a hand-over `Cell<Option<Box<Slot>>>` (no double free); class registration under a `Mutex`; `zeroed` is `unsafe`; `GlobalFree` / `DeleteObject` on error paths; the notifier posts only while `alive`.
+- **macOS:** message box via `osascript -e 'on run argv' …` with title and text as arguments; zenity `--no-markup`.
+- **Old-glibc build script:** pinned SHA-256 of the four Ubuntu 18.04 packages.
+- **Tests:** `core/tests/limits.rs` (bomb.rds: 300 MB of zeros in 9.6 kB, refused at 64 MiB in 0.11 s; 100 000 nested lists refused). Under Wine 6 (with a small `ProcessPrng` shim, as Wine 6 lacks `bcryptprimitives.dll`):
+  - the viewer window: keys, mouse drag, Alt+F4 → clean exit;
+  - a C test host for the preview / thumbnail handler with chain.qs2, L12-stomatoflip.qs2, bomb.rds and random bytes: previews in 54–94 ms, bomb refused after 1.6 s, thumbnails E_FAIL for the two bad files, all reference counts back to 0, `DllCanUnloadNow` S_OK.
+- `bin/SHA256SUMS` lists the checksums of the delivered binaries.

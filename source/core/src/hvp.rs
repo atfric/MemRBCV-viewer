@@ -4,7 +4,7 @@
 //! difference error). The gradient formulas are those of `Model::evaluate` (geom.rs), written for a generic
 //! number type.
 
-use crate::geom::Model;
+use crate::geom::{dot_mixed, Model, Tab};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 pub trait Num: Copy + Send + Sync + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> + AddAssign {
@@ -12,6 +12,10 @@ pub trait Num: Copy + Send + Sync + Add<Output = Self> + Sub<Output = Self> + Mu
     fn sqrt(self) -> Self;
     /// multiply by a plain number
     fn s(self, x: f64) -> Self;
+    /// number of float64 parts (1 for f64, 2 for a dual number), for the vectorised sums over the basis
+    const NP: usize;
+    fn part(self, i: usize) -> f64;
+    fn from_parts(p: &[f64]) -> Self;
 }
 
 impl Num for f64 {
@@ -23,6 +27,13 @@ impl Num for f64 {
     }
     fn s(self, x: f64) -> f64 {
         self * x
+    }
+    const NP: usize = 1;
+    fn part(self, _i: usize) -> f64 {
+        self
+    }
+    fn from_parts(p: &[f64]) -> f64 {
+        p[0]
     }
 }
 
@@ -81,6 +92,17 @@ impl Num for Dual {
     fn s(self, x: f64) -> Dual {
         Dual { v: self.v * x, d: self.d * x }
     }
+    const NP: usize = 2;
+    fn part(self, i: usize) -> f64 {
+        if i == 0 {
+            self.v
+        } else {
+            self.d
+        }
+    }
+    fn from_parts(p: &[f64]) -> Dual {
+        Dual { v: p[0], d: p[1] }
+    }
 }
 
 type V3<T> = [T; 3];
@@ -115,23 +137,84 @@ impl Model {
         let par = &self.par;
         let zero = T::c(0.0);
         // per thread: sums (area, curv) and 5 gradient pieces x [ai, 3]: A, V, C, H2, Ws
-        let parts: Vec<([T; 2], Vec<T>)> = crate::geom::par_chunks(nd, |lo, hi| {
+        let tab = self.table();
+        // the coefficients split into float64 parts (value, derivative), so the sums over the basis vectorise
+        let np = T::NP;
+        let ap: Vec<Vec<f64>> = (0..np).map(|i| a.iter().map(|x| x.part(i)).collect()).collect();
+        let n15 = 5 * 3 * ai;
+        let parts: Vec<([T; 2], Vec<f64>)> = crate::geom::par_chunks(nd, |lo, hi| self.grad_points_any::<T>(lo, hi, &tab, &ap, c0));
+        let mut sums = [zero; 2];
+        let mut gs = vec![0.0f64; np * n15];
+        for (s, gp) in parts {
+            sums[0] += s[0];
+            sums[1] += s[1];
+            for (x, y) in gs.iter_mut().zip(gp) {
+                *x += y;
+            }
+        }
+        let g: Vec<T> = (0..n15).map(|k| T::from_parts(&[gs[k], if np > 1 { gs[n15 + k] } else { 0.0 }][..np])).collect();
+        let (area, curv) = (sums[0], sums[1]);
+        let n3 = 3 * ai;
+        let ade1 = (curv / area).s(2.0 * par.k_ade);
+        let ade2 = (curv * curv / (area * area)).s(par.k_ade);
+        (0..n3)
+            .map(|i| {
+                let (ga, gv, gc, gh2, gws) = (g[i], g[n3 + i], g[2 * n3 + i], g[3 * n3 + i], g[4 * n3 + i]);
+                let ge = (gh2 - gc.s(2.0 * c0) + ga.s(c0 * c0)).s(par.k_b / 2.0) + ade1 * gc - ade2 * ga + gws;
+                let mut gl = ge - ga.s(lam[0]) - gv.s(lam[1]);
+                if lam.len() > 2 {
+                    gl = gl - gc.s(lam[2]);
+                }
+                gl
+            })
+            .collect()
+    }
+
+    /// pass over the grid points lo..hi of [Model::lagrangian_gradient] (with AVX2 where the CPU has it)
+    fn grad_points_any<T: Num>(&self, lo: usize, hi: usize, tab: &Tab, ap: &[Vec<f64>], c0: f64) -> ([T; 2], Vec<f64>) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::geom::has_avx2() {
+            // SAFETY: the CPU supports AVX2 (checked at run time)
+            return unsafe { grad_points_avx2::<T>(self, lo, hi, tab, ap, c0) };
+        }
+        self.grad_points::<T>(lo, hi, tab, ap, c0)
+    }
+
+    #[inline(always)]
+    fn grad_points<T: Num>(&self, lo: usize, hi: usize, tab: &Tab, ap: &[Vec<f64>], _c0: f64) -> ([T; 2], Vec<f64>) {
+        let ai = self.basis.ai;
+        let par = &self.par;
+        let zero = T::c(0.0);
+        let np = T::NP;
+        let n15 = 5 * 3 * ai;
                         let mut w = self.basis.work();
                         let mut sums = [zero; 2];
-                        let mut g = vec![zero; 5 * 3 * ai];
+                        // gradient pieces per part: [part][5 quantities x 3 x ai]
+                        let mut g = vec![0.0f64; np * n15];
                         for k in lo..hi {
-                            self.basis.eval(self.grid.u[k], self.grid.v[k], 2, &mut w);
-                            let y = &w.y;
+                            // basis values: float64 table, float32 table (mixed precision) converted, or evaluated
+                            let y: &[f64] = match &tab {
+                                Tab::D(t) => &t[k * 6 * ai..(k + 1) * 6 * ai],
+                                Tab::S(t) => {
+                                    for (d, s) in w.y.iter_mut().zip(&t[k * 6 * ai..(k + 1) * 6 * ai]) {
+                                        *d = *s as f64;
+                                    }
+                                    &w.y
+                                }
+                                Tab::None => {
+                                    self.basis.eval(self.grid.u[k], self.grid.v[k], 2, &mut w);
+                                    &w.y
+                                }
+                            };
                             let mut d = [[zero; 3]; 6];
                             for (q, dq) in d.iter_mut().enumerate() {
                                 let yq = &y[q * ai..(q + 1) * ai];
                                 for c in 0..3 {
-                                    let ac = &a[c * ai..(c + 1) * ai];
-                                    let mut s = zero;
-                                    for j in 0..ai {
-                                        s += ac[j].s(yq[j]);
+                                    let mut pp = [0.0f64; 2];
+                                    for (i, api) in ap.iter().enumerate() {
+                                        pp[i] = dot_mixed(yq, &api[c * ai..(c + 1) * ai]);
                                     }
-                                    dq[c] = s;
+                                    dq[c] = T::from_parts(&pp[..np]);
                                 }
                             }
                             let [x, xu, xv, xuu, xuv, xvv] = d;
@@ -190,40 +273,18 @@ impl Model {
                                     let yb = &y[bt * ai..(bt + 1) * ai];
                                     for c in 0..3 {
                                         let f = cv[c].s(wk);
-                                        let gq = &mut g[(qi * 3 + c) * ai..(qi * 3 + c + 1) * ai];
-                                        for j in 0..ai {
-                                            gq[j] += f.s(yb[j]);
+                                        for i in 0..np {
+                                            let fi = f.part(i);
+                                            let o = i * n15 + (qi * 3 + c) * ai;
+                                            for (gj, &yj) in g[o..o + ai].iter_mut().zip(yb) {
+                                                *gj += yj * fi;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                         (sums, g)
-        });
-        let mut sums = [zero; 2];
-        let mut g = vec![zero; 15 * ai];
-        for (s, gp) in parts {
-            sums[0] += s[0];
-            sums[1] += s[1];
-            for (x, y) in g.iter_mut().zip(gp) {
-                *x += y;
-            }
-        }
-        let (area, curv) = (sums[0], sums[1]);
-        let n3 = 3 * ai;
-        let ade1 = (curv / area).s(2.0 * par.k_ade);
-        let ade2 = (curv * curv / (area * area)).s(par.k_ade);
-        (0..n3)
-            .map(|i| {
-                let (ga, gv, gc, gh2, gws) = (g[i], g[n3 + i], g[2 * n3 + i], g[3 * n3 + i], g[4 * n3 + i]);
-                let ge = (gh2 - gc.s(2.0 * c0) + ga.s(c0 * c0)).s(par.k_b / 2.0) + ade1 * gc - ade2 * ga + gws;
-                let mut gl = ge - ga.s(lam[0]) - gv.s(lam[1]);
-                if lam.len() > 2 {
-                    gl = gl - gc.s(lam[2]);
-                }
-                gl
-            })
-            .collect()
     }
 
     /// exact Hessian-vector product H_L v of the Lagrangian at a (forward mode, one dual evaluation)
@@ -231,4 +292,10 @@ impl Model {
         let ad: Vec<Dual> = a.iter().zip(v).map(|(&x, &d)| Dual { v: x, d }).collect();
         self.lagrangian_gradient(&ad, c0, lam).iter().map(|x| x.d).collect()
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn grad_points_avx2<T: Num>(m: &Model, lo: usize, hi: usize, tab: &Tab, ap: &[Vec<f64>], c0: f64) -> ([T; 2], Vec<f64>) {
+    m.grad_points::<T>(lo, hi, tab, ap, c0)
 }

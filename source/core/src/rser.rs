@@ -822,27 +822,72 @@ impl Source {
     }
 }
 
-fn decompress(d: &[u8]) -> Res<(Vec<u8>, &'static str)> {
+/// upper limit of the decompressed size of one file (all blocks together), against decompression bombs; default
+/// 2 GiB, lower in the Explorer preview handler ([set_max_decompressed])
+static MAX_DECOMPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2 << 30);
+
+pub fn set_max_decompressed(bytes: u64) {
+    MAX_DECOMPRESSED.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn max_decompressed() -> u64 {
+    MAX_DECOMPRESSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// read a decompressor to the end, appending to `out`, but never beyond the total limit (bytes already in `out`
+/// count): error instead of exhausting memory
+fn read_limited(mut r: impl std::io::Read, out: &mut Vec<u8>, what: &str) -> Res<()> {
     use std::io::Read;
+    let limit = max_decompressed();
+    let room = limit.saturating_sub(out.len() as u64);
+    let n = (&mut r).take(room.saturating_add(1)).read_to_end(out).map_err(|e| format!("{what}: {e}"))?;
+    if n as u64 > room {
+        out.truncate(0);
+        return Err(format!("{what}: decompressed data larger than the limit of {} MiB (corrupt file or decompression bomb)", limit >> 20));
+    }
+    Ok(())
+}
+
+/// xz through a size-checking writer (lzma-rs writes into a Write)
+struct LimitedWriter<'a> {
+    out: &'a mut Vec<u8>,
+    limit: u64,
+}
+
+impl std::io::Write for LimitedWriter<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.out.len() as u64 + b.len() as u64 > self.limit {
+            return Err(std::io::Error::other("decompressed data larger than the limit"));
+        }
+        self.out.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn decompress(d: &[u8]) -> Res<(Vec<u8>, &'static str)> {
     if d.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
-        flate2::read::MultiGzDecoder::new(d).read_to_end(&mut out).map_err(|e| format!("gzip: {e}"))?;
+        read_limited(flate2::read::MultiGzDecoder::new(d), &mut out, "gzip")?;
         return Ok((out, "gzip"));
     }
     if d.starts_with(b"BZh") {
         let mut out = Vec::new();
-        bzip2_rs::DecoderReader::new(d).read_to_end(&mut out).map_err(|e| format!("bzip2: {e}"))?;
+        read_limited(bzip2_rs::DecoderReader::new(d), &mut out, "bzip2")?;
         return Ok((out, "bzip2"));
     }
     if d.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0]) {
         let mut out = Vec::new();
-        lzma_rs::xz_decompress(&mut std::io::BufReader::new(d), &mut out).map_err(|e| format!("xz: {e:?}"))?;
+        let limit = max_decompressed();
+        lzma_rs::xz_decompress(&mut std::io::BufReader::new(d), &mut LimitedWriter { out: &mut out, limit }).map_err(|e| format!("xz: {e:?} (limit {} MiB)", limit >> 20))?;
         return Ok((out, "xz"));
     }
     if d.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
         let mut out = Vec::new();
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(d).map_err(|e| format!("zstd: {e}"))?;
-        dec.read_to_end(&mut out).map_err(|e| format!("zstd: {e}"))?;
+        let dec = ruzstd::decoding::StreamingDecoder::new(d).map_err(|e| format!("zstd: {e}"))?;
+        read_limited(dec, &mut out, "zstd")?;
         return Ok((out, "zstd"));
     }
     Ok((d.to_vec(), "none"))
@@ -872,7 +917,7 @@ pub fn qs2_payload(d: &[u8]) -> Res<Vec<u8>> {
         if p + n > d.len() {
             return Err("qs2: truncated block".into());
         }
-        let block = zstd_block(&d[p..p + n])?;
+        let block = zstd_block(&d[p..p + n], out.len())?;
         p += n;
         if shuffled {
             out.extend_from_slice(&unshuffle(&block, 8));
@@ -883,11 +928,17 @@ pub fn qs2_payload(d: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-fn zstd_block(z: &[u8]) -> Res<Vec<u8>> {
+/// one zstd block of a qs2 / qdata file; `before`: bytes of the earlier blocks (they count against the total limit)
+pub(crate) fn zstd_block(z: &[u8], before: usize) -> Res<Vec<u8>> {
     use std::io::Read;
+    let limit = max_decompressed();
+    let room = limit.saturating_sub(before as u64);
+    let dec = ruzstd::decoding::StreamingDecoder::new(z).map_err(|e| format!("qs2 zstd: {e}"))?;
     let mut out = Vec::new();
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(z).map_err(|e| format!("qs2 zstd: {e}"))?;
-    dec.read_to_end(&mut out).map_err(|e| format!("qs2 zstd: {e}"))?;
+    let n = dec.take(room.saturating_add(1)).read_to_end(&mut out).map_err(|e| format!("qs2 zstd: {e}"))?;
+    if n as u64 > room {
+        return Err(format!("qs2 zstd: decompressed data larger than the limit of {} MiB (corrupt file or decompression bomb)", limit >> 20));
+    }
     Ok(out)
 }
 

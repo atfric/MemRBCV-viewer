@@ -3,7 +3,11 @@ use memrbcv_core::Doc;
 
 #[test]
 fn negative_volume_is_mirrored_on_loading() {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/chain.qs2");
+    let p = std::env::var("MEMRBCV_SAMPLES").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples")).join("chain.qs2");
+    if !p.exists() {
+        eprintln!("skipped: sample {} not found (set MEMRBCV_SAMPLES)", p.display());
+        return;
+    }
     let d = Doc::from_path(&p).unwrap();
     assert!(d.orient_note.is_none());
     let n = d.n_shapes();

@@ -4,8 +4,9 @@
 
 use crate::ui::{Button, Key, Mods, Notify, Resp, View};
 use crate::{Doc, Field};
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows_sys::core::{w, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -22,9 +23,18 @@ pub use crate::ui::{busy, BusyGuard, BUSY};
 /// the state of a view window (name kept for the preview handler)
 pub type ViewState = View;
 
+/// all-zero value of a plain Win32 struct (unsafe: only for types where all-zero is valid)
 #[inline]
-fn zeroed<T>() -> T {
-    unsafe { std::mem::zeroed() }
+unsafe fn zeroed<T>() -> T {
+    std::mem::zeroed()
+}
+
+/// what a view window owns (behind GWLP_USERDATA): the view, borrowed only briefly and never across calls that can
+/// re-enter the window procedure (dialogs, DestroyWindow, …), and the alive flag that background threads check
+/// before posting to the window
+struct Slot {
+    view: RefCell<View>,
+    alive: Arc<Mutex<bool>>,
 }
 
 const CLASS: PCWSTR = w!("MemRBCV_View3D");
@@ -47,19 +57,23 @@ fn module_instance() -> HINSTANCE {
     }
 }
 
-static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REGISTERED: Mutex<bool> = Mutex::new(false);
 
 /// unregister the window class (before the DLL is unloaded)
 pub fn unregister_class() {
-    if REGISTERED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    let mut r = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+    if *r {
         unsafe {
             UnregisterClassW(CLASS, module_instance());
         }
+        *r = false;
     }
 }
 
+/// register the window class once; under the lock, so a second thread waits until it is registered
 fn register_class() {
-    if REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    let mut r = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+    if *r {
         return;
     }
     unsafe {
@@ -73,23 +87,25 @@ fn register_class() {
         wc.hIcon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as PCWSTR);
         wc.hIconSm = wc.hIcon;
         wc.lpszClassName = CLASS;
-        RegisterClassExW(&wc);
+        if RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
+            *r = true;
+        }
     }
+}
+
+/// create a view window; the state is handed over through a cell that WM_NCCREATE empties, so it is owned either
+/// by the window (freed in WM_NCDESTROY) or, if the window was never created, still by the cell (freed here)
+unsafe fn create(ex: u32, title: PCWSTR, style: u32, rc: (i32, i32, i32, i32), parent: HWND, view: View) -> Option<HWND> {
+    register_class();
+    let hand: Cell<Option<Box<Slot>>> = Cell::new(Some(Box::new(Slot { view: RefCell::new(view), alive: Arc::new(Mutex::new(true)) })));
+    let h = CreateWindowExW(ex, CLASS, title, style, rc.0, rc.1, rc.2, rc.3, parent, std::ptr::null_mut(), module_instance(), &hand as *const _ as *const _);
+    drop(hand.take());
+    (!h.is_null()).then_some(h)
 }
 
 /// create the view as a child window (preview handler)
 pub fn create_child(parent: HWND, rc: RECT, state: View) -> Option<HWND> {
-    register_class();
-    let st = Box::into_raw(Box::new(state));
-    unsafe {
-        let h = CreateWindowExW(0, CLASS, w!(""), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, parent, std::ptr::null_mut(), module_instance(), st as *const _);
-        if h.is_null() {
-            drop(Box::from_raw(st));
-            None
-        } else {
-            Some(h)
-        }
-    }
+    unsafe { create(0, w!(""), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top), parent, state) }
 }
 
 pub fn message_box(title: &str, text: &str) {
@@ -126,17 +142,11 @@ pub fn pick_file() -> Option<PathBuf> {
 
 /// top-level viewer window with message loop (standalone exe)
 pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64, phi: f64, path: Option<PathBuf>, quantity: usize) {
-    register_class();
     let docr = doc.ok_or_else(|| "no file -- press O or drop a file here".to_string());
     let mut vs = View::new(docr, field, shape, theta, phi, path, true);
     vs.quantity = quantity.min(crate::ui::QUANTITIES.len() - 1);
-    let st = Box::into_raw(Box::new(vs));
     unsafe {
-        let h = CreateWindowExW(WS_EX_ACCEPTFILES, CLASS, w!("MemRBCV viewer"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 820, std::ptr::null_mut(), std::ptr::null_mut(), module_instance(), st as *const _);
-        if h.is_null() {
-            drop(Box::from_raw(st));
-            return;
-        }
+        let Some(h) = create(WS_EX_ACCEPTFILES, w!("MemRBCV viewer"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, (CW_USEDEFAULT, CW_USEDEFAULT, 1000, 820), std::ptr::null_mut(), vs) else { return };
         DragAcceptFiles(h, 1);
         set_title(h);
         SetFocus(h);
@@ -148,21 +158,28 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
     }
 }
 
-unsafe fn state<'a>(h: HWND) -> Option<&'a mut View> {
-    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut View;
-    p.as_mut()
+/// run `f` on the view of window `h` with a short borrow; None if `h` is no view window (of this module) or the view
+/// is borrowed already (a message that re-entered the window procedure)
+fn with_view<R>(h: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
+    unsafe {
+        if h.is_null() {
+            return None;
+        }
+        let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Slot;
+        let slot = p.as_ref()?;
+        let mut v = slot.view.try_borrow_mut().ok()?;
+        Some(f(&mut v))
+    }
 }
 
 /// access the state of a view window (preview handler: background colour)
 pub fn with_state<R>(h: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
-    unsafe { state(h).map(f) }
+    with_view(h, f)
 }
 
 unsafe fn set_title(h: HWND) {
-    let Some(s) = state(h) else { return };
-    if s.top_level {
-        SetWindowTextW(h, wide(&s.title()).as_ptr());
-    }
+    let Some(t) = with_view(h, |s| s.top_level.then(|| s.title())).flatten() else { return };
+    SetWindowTextW(h, wide(&t).as_ptr());
 }
 
 fn copy_to_clipboard(h: HWND, text: &str) {
@@ -175,10 +192,14 @@ fn copy_to_clipboard(h: HWND, text: &str) {
         let hg = GlobalAlloc(GMEM_MOVEABLE, wtext.len() * 2);
         if !hg.is_null() {
             let p = GlobalLock(hg) as *mut u16;
-            if !p.is_null() {
+            // the clipboard owns the memory only if SetClipboardData succeeds; otherwise it is ours to free
+            let owned = !p.is_null() && {
                 std::ptr::copy_nonoverlapping(wtext.as_ptr(), p, wtext.len());
                 GlobalUnlock(hg);
-                SetClipboardData(13 /* CF_UNICODETEXT */, hg);
+                !SetClipboardData(13 /* CF_UNICODETEXT */, hg).is_null()
+            };
+            if !owned {
+                GlobalFree(hg);
             }
         }
         CloseClipboard();
@@ -191,9 +212,9 @@ unsafe fn apply(h: HWND, r: Resp) {
         copy_to_clipboard(h, t);
     }
     if r.open_dialog {
+        // the dialog runs a message loop: no borrow of the view is held here
         if let Some(p) = open_file_dialog(Some(h)) {
-            if let Some(s) = state(h) {
-                let r2 = s.open_path(p);
+            if let Some(r2) = with_view(h, |s| s.open_path(p)) {
                 apply(h, r2);
             }
         }
@@ -201,12 +222,14 @@ unsafe fn apply(h: HWND, r: Resp) {
     if r.title {
         set_title(h);
     }
-    if let Some(s) = state(h) {
-        if s.playing() {
+    match with_view(h, |s| s.playing()) {
+        Some(true) => {
             SetTimer(h, TIMER_PLAY, crate::ui::PLAY_MS as u32, None);
-        } else {
+        }
+        Some(false) => {
             KillTimer(h, TIMER_PLAY);
         }
+        None => {}
     }
     if r.redraw {
         InvalidateRect(h, std::ptr::null(), 0);
@@ -241,11 +264,11 @@ fn map_key(k: u16) -> Option<Key> {
     })
 }
 
-unsafe fn paint(h: HWND, hdc: HDC, s: &mut View) {
+unsafe fn paint(h: HWND, hdc: HDC) {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let (w, hh) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
-    let img = s.paint(w as usize, hh as usize);
+    let Some(img) = with_view(h, |s| s.paint(w as usize, hh as usize)) else { return };
     let mut bi: BITMAPINFO = zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = img.w as i32;
@@ -256,127 +279,158 @@ unsafe fn paint(h: HWND, hdc: HDC, s: &mut View) {
     SetDIBitsToDevice(hdc, 0, 0, img.w as u32, img.h as u32, 0, 0, 0, img.h as u32, img.px.as_ptr() as *const _, &bi, DIB_RGB_COLORS);
 }
 
+/// window procedure: no panic may unwind into Windows (the process would abort); a panic in a handler is caught and
+/// the message is passed to DefWindowProcW
 extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if msg == WM_NCCREATE {
-            let cs = lp as *const CREATESTRUCTW;
-            SetWindowLongPtrW(h, GWLP_USERDATA, (*cs).lpCreateParams as isize);
-            return DefWindowProcW(h, msg, wp, lp);
-        }
-        if msg == WM_NCDESTROY {
-            let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut View;
-            if !p.is_null() {
-                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-                let top = (*p).top_level;
-                drop(Box::from_raw(p));
-                if top {
-                    PostQuitMessage(0);
-                }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { handle(h, msg, wp, lp) })) {
+        Ok(r) => r,
+        Err(_) => unsafe {
+            if msg == WM_PAINT {
+                ValidateRect(h, std::ptr::null());
+                0
+            } else {
+                DefWindowProcW(h, msg, wp, lp)
             }
-            return DefWindowProcW(h, msg, wp, lp);
+        },
+    }
+}
+
+/// a view event: run it with a short borrow, then carry out the response without a borrow
+unsafe fn event(h: HWND, f: impl FnOnce(&mut View) -> Resp) {
+    if let Some(r) = with_view(h, f) {
+        apply(h, r);
+    }
+}
+
+unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        // take the state out of the hand-over cell of create(); from here on the window owns it
+        let cs = lp as *const CREATESTRUCTW;
+        let hand = (*cs).lpCreateParams as *const Cell<Option<Box<Slot>>>;
+        if let Some(slot) = hand.as_ref().and_then(|c| c.take()) {
+            SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(slot) as isize);
         }
-        let Some(s) = state(h) else { return DefWindowProcW(h, msg, wp, lp) };
-        let xy = |lp: LPARAM| ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
-        match msg {
-            WM_CREATE => {
-                let hv = h as isize;
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    if msg == WM_NCDESTROY {
+        let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Slot;
+        if !p.is_null() {
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            let slot = Box::from_raw(p);
+            // background threads stop posting to this window (the handle may be reused afterwards)
+            *slot.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let top = slot.view.try_borrow().map(|v| v.top_level).unwrap_or(false);
+            drop(slot);
+            if top {
+                PostQuitMessage(0);
+            }
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Slot;
+    let Some(slot) = p.as_ref() else { return DefWindowProcW(h, msg, wp, lp) };
+    let xy = |lp: LPARAM| ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+    match msg {
+        WM_CREATE => {
+            let hv = h as isize;
+            let alive = slot.alive.clone();
+            with_view(h, |s| {
                 s.start(Arc::new(move |n: Notify| {
                     let (k, j) = n.encode();
-                    PostMessageW(hv as HWND, WM_APP_NOTIFY, k, j as isize);
-                }));
-                0
-            }
-            WM_ERASEBKGND => 1,
-            WM_PAINT => {
-                let mut ps: PAINTSTRUCT = zeroed();
-                let hdc = BeginPaint(h, &mut ps);
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(h, hdc, s)));
-                EndPaint(h, &ps);
-                0
-            }
-            WM_SIZE => {
-                InvalidateRect(h, std::ptr::null(), 0);
-                0
-            }
-            WM_GETDLGCODE => (DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS) as isize,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                SetFocus(h);
-                SetCapture(h);
-                let (x, y) = xy(lp);
-                let b = match msg {
-                    WM_LBUTTONDOWN => Button::Left,
-                    WM_MBUTTONDOWN => Button::Middle,
-                    _ => Button::Right,
-                };
-                let r = s.mouse_down(b, x, y, mods());
-                apply(h, r);
-                0
-            }
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                ReleaseCapture();
-                let r = s.mouse_up();
-                apply(h, r);
-                0
-            }
-            WM_LBUTTONDBLCLK => {
-                let r = s.double_click();
-                apply(h, r);
-                0
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = xy(lp);
-                let r = s.mouse_move(x, y, wp & 0x01 != 0, wp & 0x10 != 0);
-                apply(h, r);
-                0
-            }
-            WM_MOUSEWHEEL => {
-                let d = ((wp >> 16) & 0xffff) as i16 as f64 / 120.0;
-                let r = s.wheel(d);
-                apply(h, r);
-                0
-            }
-            WM_KEYDOWN => {
-                if let Some(k) = map_key(wp as u16) {
-                    let r = s.key(k, mods());
-                    apply(h, r);
-                }
-                0
-            }
-            // Alt + letter (e.g. Alt+Z); Alt+F4, Alt+Space etc. stay with the system
-            WM_SYSKEYDOWN if matches!(map_key(wp as u16), Some(Key::Char(c)) if c.is_ascii_alphabetic()) => {
-                if let Some(k) = map_key(wp as u16) {
-                    let r = s.key(k, mods());
-                    apply(h, r);
-                }
-                0
-            }
-            // no menu beep for the Alt + letter keys handled above
-            WM_SYSCHAR if (wp as u8 as char).is_ascii_alphabetic() => 0,
-            WM_TIMER => {
-                if wp == TIMER_PLAY {
-                    let r = s.tick();
-                    apply(h, r);
-                }
-                0
-            }
-            WM_APP_NOTIFY => {
-                let r = s.notify(Notify::decode(wp, lp as usize));
-                apply(h, r);
-                0
-            }
-            WM_DROPFILES => {
-                let hd = wp as HDROP;
-                let mut buf = vec![0u16; 4096];
-                let n = DragQueryFileW(hd, 0, buf.as_mut_ptr(), buf.len() as u32);
-                DragFinish(hd);
-                if n > 0 {
-                    let r = s.open_path(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])));
-                    apply(h, r);
-                }
-                0
-            }
-            _ => DefWindowProcW(h, msg, wp, lp),
+                    // the lock is held while posting, so WM_NCDESTROY cannot complete in between
+                    let a = alive.lock().unwrap_or_else(|e| e.into_inner());
+                    if *a {
+                        PostMessageW(hv as HWND, WM_APP_NOTIFY, k, j as isize);
+                    }
+                }))
+            });
+            0
         }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(h, &mut ps);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(h, hdc)));
+            EndPaint(h, &ps);
+            0
+        }
+        WM_SIZE => {
+            InvalidateRect(h, std::ptr::null(), 0);
+            0
+        }
+        WM_GETDLGCODE => (DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS) as isize,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            SetFocus(h);
+            SetCapture(h);
+            let (x, y) = xy(lp);
+            let b = match msg {
+                WM_LBUTTONDOWN => Button::Left,
+                WM_MBUTTONDOWN => Button::Middle,
+                _ => Button::Right,
+            };
+            let m = mods();
+            event(h, |s| s.mouse_down(b, x, y, m));
+            0
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            ReleaseCapture();
+            event(h, |s| s.mouse_up());
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            event(h, |s| s.double_click());
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = xy(lp);
+            event(h, |s| s.mouse_move(x, y, wp & 0x01 != 0, wp & 0x10 != 0));
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let d = ((wp >> 16) & 0xffff) as i16 as f64 / 120.0;
+            event(h, |s| s.wheel(d));
+            0
+        }
+        WM_KEYDOWN => {
+            if let Some(k) = map_key(wp as u16) {
+                let m = mods();
+                event(h, |s| s.key(k, m));
+            }
+            0
+        }
+        // Alt + letter (e.g. Alt+Z); Alt+F4, Alt+Space etc. stay with the system
+        WM_SYSKEYDOWN if matches!(map_key(wp as u16), Some(Key::Char(c)) if c.is_ascii_alphabetic()) => {
+            if let Some(k) = map_key(wp as u16) {
+                let m = mods();
+                event(h, |s| s.key(k, m));
+            }
+            0
+        }
+        // no menu beep for the Alt + letter keys handled above
+        WM_SYSCHAR if (wp as u8 as char).is_ascii_alphabetic() => 0,
+        WM_TIMER => {
+            if wp == TIMER_PLAY {
+                event(h, |s| s.tick());
+            }
+            0
+        }
+        WM_APP_NOTIFY => {
+            let n = Notify::decode(wp, lp as usize);
+            event(h, |s| s.notify(n));
+            0
+        }
+        WM_DROPFILES => {
+            let hd = wp as HDROP;
+            let mut buf = vec![0u16; 4096];
+            let n = (DragQueryFileW(hd, 0, buf.as_mut_ptr(), buf.len() as u32) as usize).min(buf.len());
+            DragFinish(hd);
+            if n > 0 {
+                let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+                event(h, |s| s.open_path(path));
+            }
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
 
@@ -393,7 +447,11 @@ pub fn thumbnail_bitmap(doc: &Doc, size: u32) -> Option<HBITMAP> {
         bi.bmiHeader.biCompression = BI_RGB;
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(std::ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if bmp.is_null() || bits.is_null() {
+        if bmp.is_null() {
+            return None;
+        }
+        if bits.is_null() {
+            DeleteObject(bmp);
             return None;
         }
         let dst = std::slice::from_raw_parts_mut(bits as *mut u32, img.w * img.h);

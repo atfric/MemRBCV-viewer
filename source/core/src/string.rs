@@ -116,6 +116,8 @@ pub struct StringResult {
     /// the convergence criterion holds (see [StringTol]); iterations in a row it has held
     pub converged: bool,
     pub stable: usize,
+    /// inner images relaxed with mixed precision in the last iteration (`--precision mixed`; not saved)
+    pub mixed_images: usize,
 }
 
 /// convergence criterion of a string: for `window` iterations in a row
@@ -259,8 +261,10 @@ pub const SMOOTH: f64 = 0.1;
 /// reversed) projected Sobolev gradient, the total move limited to `step_cap` (W norm), then Area / Volume restored;
 /// returns (new coefficients, step length, |g_perp| at the start (Euclidean, as |Gp|))
 #[allow(clippy::too_many_arguments)]
-fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb: bool, alpha0: f64, alpha_cap: f64, nbb: usize, step_cap: f64) -> (Vec<f64>, f64, f64) {
+fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb: bool, alpha0: f64, alpha_cap: f64, nbb: usize, step_cap: f64, f32: bool) -> (Vec<f64>, f64, f64) {
     let perp = string_perp();
+    // mixed precision: the BB steps with float32 basis tables; the constraints (below) in float64
+    let f32_guard = crate::minimize::F32Guard::new(f32);
     let mut a = a0.to_vec();
     let mut alpha = alpha0;
     let (mut a_prev, mut d_prev): (Option<Vec<f64>>, Option<Vec<f64>>) = (None, None);
@@ -318,6 +322,7 @@ fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb
             None => break,
         }
     }
+    drop(f32_guard);
     // limit the move of this iteration
     let dl: Vec<f64> = a.iter().zip(a0).map(|(x, y)| x - y).collect();
     let nd = mm.nw(&dl);
@@ -482,6 +487,9 @@ impl StringRun {
         let out: Vec<std::sync::Mutex<Option<(Vec<f64>, f64, f64)>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
         let (nt, tpi) = parallel_layout(n - 2);
         let (images, c0s, tg, alphas, nbb) = (&self.images, &self.c0, &self.targets, &self.alpha, self.nbb);
+        // mixed precision per image while its |g_perp| of the last iteration is above the switch value
+        let f32s: Vec<bool> = (0..n).map(|j| crate::geom::mixed_for(self.result.gperp.get(j).copied().unwrap_or(f64::NAN))).collect();
+        self.result.mixed_images = f32s.iter().filter(|&&x| x).count();
         let work = || {
             crate::geom::with_threads(tpi, || loop {
                 let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -489,7 +497,7 @@ impl StringRun {
                     break;
                 }
                 // the climbing image relaxes perpendicular like the others; its move along the path follows below
-                let r = bb_block(mm, &images[j], c0s[j], &tg[j], &taus[j - 1], false, alphas[j], cap, nbb, step_cap);
+                let r = bb_block(mm, &images[j], c0s[j], &tg[j], &taus[j - 1], false, alphas[j], cap, nbb, step_cap, f32s[j]);
                 *out[j].lock().unwrap() = Some(r);
             })
         };

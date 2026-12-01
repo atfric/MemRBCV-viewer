@@ -107,8 +107,26 @@ mod com {
         &**(p as *mut *const T)
     }
 
-    /// read a whole IStream (and its name, if available)
-    unsafe fn read_stream(stream: *mut c_void) -> Result<(Vec<u8>, String), HRESULT> {
+    /// run the body of a COM method so that no panic unwinds into the host (Explorer / prevhost): a panic becomes
+    /// the error value `$err` (since Rust 1.81 an escaping panic would abort the host process)
+    macro_rules! ffi {
+        ($err:expr, $body:block) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+                Ok(v) => v,
+                Err(_) => $err,
+            }
+        };
+    }
+
+    /// largest file the preview / thumbnail handlers read (bytes); larger files are not previewed
+    const MAX_STREAM: usize = 512 << 20;
+    /// largest decompressed size in the handlers (the viewer itself allows 2 GiB)
+    const MAX_DECOMPRESSED: u64 = 1 << 30;
+    /// longest time for reading a file in the handlers
+    const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// read a whole IStream (at most MAX_STREAM bytes) and its name, if available
+    unsafe fn read_stream(stream: *mut c_void) -> Result<(Arc<Vec<u8>>, String), HRESULT> {
         if stream.is_null() {
             return Err(E_POINTER);
         }
@@ -117,11 +135,14 @@ mod com {
         let mut st: STATSTG = std::mem::zeroed();
         if (vt.stat)(stream, &mut st, 0) == S_OK && !st.pwcs_name.is_null() {
             let mut n = 0;
-            while *st.pwcs_name.add(n) != 0 {
+            while *st.pwcs_name.add(n) != 0 && n < 32768 {
                 n += 1;
             }
             name = String::from_utf16_lossy(std::slice::from_raw_parts(st.pwcs_name, n));
             CoTaskMemFree(st.pwcs_name as *const c_void);
+        }
+        if st.cb_size > MAX_STREAM as u64 {
+            return Err(E_FAIL);
         }
         let mut out = Vec::new();
         let mut buf = vec![0u8; 1 << 20];
@@ -131,28 +152,37 @@ mod com {
             if hr < 0 {
                 return Err(hr);
             }
-            out.extend_from_slice(&buf[..got as usize]);
+            let got = (got as usize).min(buf.len());
+            out.extend_from_slice(&buf[..got]);
+            if out.len() > MAX_STREAM {
+                return Err(E_FAIL);
+            }
             if got == 0 || hr == S_FALSE {
                 break;
             }
-            if out.len() > (1usize << 31) {
-                return Err(E_FAIL);
-            }
         }
-        Ok((out, name))
+        Ok((Arc::new(out), name))
     }
 
-    /// parse on a worker thread with a large stack (the host thread's stack size is not ours to choose)
-    fn parse(bytes: &[u8], name: &str) -> Result<Arc<Doc>, String> {
-        let b = bytes.to_vec();
+    /// parse on a worker thread with a large stack (the host thread's stack size is not ours to choose), with the
+    /// handler's limits; after PARSE_TIMEOUT the host gets an error (the worker finishes in the background)
+    fn parse(bytes: Arc<Vec<u8>>, name: &str) -> Result<Arc<Doc>, String> {
+        memrbcv_core::rser::set_max_decompressed(MAX_DECOMPRESSED);
         let n = name.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = winview::BusyGuard::new();
         std::thread::Builder::new()
             .stack_size(32 << 20)
-            .spawn(move || Doc::from_bytes(&b, &n))
-            .map_err(|e| e.to_string())?
-            .join()
-            .unwrap_or_else(|_| Err("internal error while reading the file".into()))
-            .map(Arc::new)
+            .spawn(move || {
+                let _guard = guard;
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Doc::from_bytes(&bytes, &n))).unwrap_or_else(|_| Err("internal error while reading the file".into()));
+                let _ = tx.send(r);
+            })
+            .map_err(|e| e.to_string())?;
+        match rx.recv_timeout(PARSE_TIMEOUT) {
+            Ok(r) => r.map(Arc::new),
+            Err(_) => Err("reading the file took too long".into()),
+        }
     }
 
     // ---- preview handler ----------------------------------------------------------------------------------
@@ -194,7 +224,7 @@ mod com {
     }
 
     struct PreviewData {
-        bytes: Option<Vec<u8>>,
+        bytes: Option<Arc<Vec<u8>>>,
         name: String,
         parent: HWND,
         rect: RECT,
@@ -221,20 +251,22 @@ mod com {
     const OFF_OW: usize = 3;
     const OFF_VIS: usize = 4;
 
-    unsafe fn pv<'a>(this: *mut c_void, off: usize) -> &'a Preview {
-        &*((this as *mut *const c_void).sub(off) as *const Preview)
+    /// the object behind an interface pointer (raw: the object may be freed by Release, so no reference to it is
+    /// kept across that)
+    unsafe fn pv(this: *mut c_void, off: usize) -> *mut Preview {
+        (this as *mut *const c_void).sub(off) as *mut Preview
     }
 
     macro_rules! unknown_for {
         ($qi:ident, $ar:ident, $rl:ident, $off:expr) => {
             unsafe extern "system" fn $qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-                preview_qi(pv(this, $off), riid, ppv)
+                ffi!(E_FAIL, { preview_qi(pv(this, $off), riid, ppv) })
             }
             unsafe extern "system" fn $ar(this: *mut c_void) -> u32 {
-                pv(this, $off).refs.fetch_add(1, Ordering::SeqCst) + 1
+                (*pv(this, $off)).refs.fetch_add(1, Ordering::SeqCst) + 1
             }
             unsafe extern "system" fn $rl(this: *mut c_void) -> u32 {
-                preview_release(pv(this, $off))
+                ffi!(0, { preview_release(pv(this, $off)) })
             }
         };
     }
@@ -244,11 +276,11 @@ mod com {
     unknown_for!(ow_qi, ow_ar, ow_rl, OFF_OW);
     unknown_for!(vis_qi, vis_ar, vis_rl, OFF_VIS);
 
-    unsafe fn preview_qi(p: &Preview, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    unsafe fn preview_qi(p: *mut Preview, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
         if ppv.is_null() || riid.is_null() {
             return E_POINTER;
         }
-        let base = p as *const Preview as *mut *const c_void;
+        let base = p as *mut *const c_void;
         let r = &*riid;
         let off = if eq(r, &IID_IUNKNOWN) || eq(r, &IID_IPREVIEWHANDLER) {
             OFF_PH
@@ -264,180 +296,213 @@ mod com {
             *ppv = std::ptr::null_mut();
             return E_NOINTERFACE;
         };
-        p.refs.fetch_add(1, Ordering::SeqCst);
+        (*p).refs.fetch_add(1, Ordering::SeqCst);
         *ppv = base.add(off) as *mut c_void;
         S_OK
     }
 
-    unsafe fn preview_release(p: &Preview) -> u32 {
-        let n = p.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+    /// Release: the last reference destroys the window, releases the site and frees the object; the handles are
+    /// taken out of the RefCell first, so no borrow is held while Windows or the site run code
+    unsafe fn preview_release(ptr: *mut Preview) -> u32 {
+        let n = (*ptr).refs.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1);
         if n == 0 {
-            let ptr = p as *const Preview as *mut Preview;
-            {
+            let (hwnd, site) = {
                 let mut d = (*ptr).data.borrow_mut();
-                if !d.hwnd.is_null() {
-                    DestroyWindow(d.hwnd);
-                    d.hwnd = std::ptr::null_mut();
-                }
-                if !d.site.is_null() {
-                    (vtbl::<IUnknownVtbl>(d.site).release)(d.site);
-                    d.site = std::ptr::null_mut();
-                }
+                (std::mem::replace(&mut d.hwnd, std::ptr::null_mut()), std::mem::replace(&mut d.site, std::ptr::null_mut()))
+            };
+            if !hwnd.is_null() {
+                DestroyWindow(hwnd);
+            }
+            if !site.is_null() {
+                (vtbl::<IUnknownVtbl>(site).release)(site);
             }
             drop(Box::from_raw(ptr));
         }
         n
     }
 
+    unsafe fn place(hwnd: HWND, r: RECT) {
+        SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     unsafe extern "system" fn ph_set_window(this: *mut c_void, hwnd: HWND, prc: *const RECT) -> HRESULT {
-        let p = pv(this, OFF_PH);
-        let mut d = p.data.borrow_mut();
-        d.parent = hwnd;
-        if !prc.is_null() {
-            d.rect = *prc;
-        }
-        if !d.hwnd.is_null() {
-            SetParent(d.hwnd, hwnd);
-            let r = d.rect;
-            SetWindowPos(d.hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        S_OK
+        ffi!(E_FAIL, {
+            let p = pv(this, OFF_PH);
+            let (child, rect) = {
+                let mut d = (*p).data.borrow_mut();
+                d.parent = hwnd;
+                if !prc.is_null() {
+                    d.rect = *prc;
+                }
+                (d.hwnd, d.rect)
+            };
+            if !child.is_null() {
+                SetParent(child, hwnd);
+                place(child, rect);
+            }
+            S_OK
+        })
     }
     unsafe extern "system" fn ph_set_rect(this: *mut c_void, prc: *const RECT) -> HRESULT {
-        if prc.is_null() {
-            return E_POINTER;
-        }
-        let p = pv(this, OFF_PH);
-        let mut d = p.data.borrow_mut();
-        d.rect = *prc;
-        if !d.hwnd.is_null() {
-            let r = d.rect;
-            SetWindowPos(d.hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        S_OK
+        ffi!(E_FAIL, {
+            if prc.is_null() {
+                return E_POINTER;
+            }
+            let p = pv(this, OFF_PH);
+            let (child, rect) = {
+                let mut d = (*p).data.borrow_mut();
+                d.rect = *prc;
+                (d.hwnd, d.rect)
+            };
+            if !child.is_null() {
+                place(child, rect);
+            }
+            S_OK
+        })
     }
     unsafe extern "system" fn ph_do_preview(this: *mut c_void) -> HRESULT {
-        let p = pv(this, OFF_PH);
-        let (bytes, name, parent, rect, bg) = {
-            let d = p.data.borrow();
-            if !d.hwnd.is_null() {
-                return S_OK;
+        ffi!(E_FAIL, {
+            let p = pv(this, OFF_PH);
+            let (bytes, name, parent, rect, bg) = {
+                let d = (*p).data.borrow();
+                if !d.hwnd.is_null() {
+                    return S_OK;
+                }
+                match &d.bytes {
+                    Some(b) => (b.clone(), d.name.clone(), d.parent, d.rect, d.bg),
+                    None => return E_UNEXPECTED,
+                }
+            };
+            if parent.is_null() {
+                return E_UNEXPECTED;
             }
-            match &d.bytes {
-                Some(b) => (b.clone(), d.name.clone(), d.parent, d.rect, d.bg),
-                None => return E_UNEXPECTED,
+            let doc = parse(bytes, &name);
+            let mut st = ViewState::new(doc, Field::H, 0, 0.0, -60.0, None, false);
+            st.bg = bg;
+            match winview::create_child(parent, rect, st) {
+                Some(h) => {
+                    (*p).data.borrow_mut().hwnd = h;
+                    S_OK
+                }
+                None => E_FAIL,
             }
-        };
-        if parent.is_null() {
-            return E_UNEXPECTED;
-        }
-        let doc = parse(&bytes, &name);
-        let mut st = ViewState::new(doc, Field::H, 0, 0.0, -60.0, None, false);
-        st.bg = bg;
-        match winview::create_child(parent, rect, st) {
-            Some(h) => {
-                p.data.borrow_mut().hwnd = h;
-                S_OK
-            }
-            None => E_FAIL,
-        }
+        })
     }
     unsafe extern "system" fn ph_unload(this: *mut c_void) -> HRESULT {
-        let p = pv(this, OFF_PH);
-        let mut d = p.data.borrow_mut();
-        if !d.hwnd.is_null() {
-            DestroyWindow(d.hwnd);
-            d.hwnd = std::ptr::null_mut();
-        }
-        d.bytes = None;
-        S_OK
+        ffi!(E_FAIL, {
+            let p = pv(this, OFF_PH);
+            let child = {
+                let mut d = (*p).data.borrow_mut();
+                d.bytes = None;
+                std::mem::replace(&mut d.hwnd, std::ptr::null_mut())
+            };
+            if !child.is_null() {
+                DestroyWindow(child);
+            }
+            S_OK
+        })
     }
     unsafe extern "system" fn ph_set_focus(this: *mut c_void) -> HRESULT {
-        let d = pv(this, OFF_PH).data.borrow();
-        if !d.hwnd.is_null() {
-            SetFocus(d.hwnd);
-        }
-        S_OK
+        ffi!(E_FAIL, {
+            let child = (*pv(this, OFF_PH)).data.borrow().hwnd;
+            if !child.is_null() {
+                SetFocus(child);
+            }
+            S_OK
+        })
     }
     unsafe extern "system" fn ph_query_focus(_this: *mut c_void, phwnd: *mut HWND) -> HRESULT {
-        if phwnd.is_null() {
-            return E_POINTER;
-        }
-        *phwnd = GetFocus();
-        if (*phwnd).is_null() {
-            E_FAIL
-        } else {
-            S_OK
-        }
+        ffi!(E_FAIL, {
+            if phwnd.is_null() {
+                return E_POINTER;
+            }
+            *phwnd = GetFocus();
+            if (*phwnd).is_null() {
+                E_FAIL
+            } else {
+                S_OK
+            }
+        })
     }
     unsafe extern "system" fn ph_translate_accelerator(_this: *mut c_void, _msg: *const MSG) -> HRESULT {
         S_FALSE
     }
 
     unsafe extern "system" fn iws_initialize(this: *mut c_void, stream: *mut c_void, _mode: u32) -> HRESULT {
-        let p = pv(this, OFF_IWS);
-        match read_stream(stream) {
-            Ok((b, name)) => {
-                let mut d = p.data.borrow_mut();
-                d.bytes = Some(b);
-                d.name = name;
-                S_OK
+        ffi!(E_FAIL, {
+            let p = pv(this, OFF_IWS);
+            match read_stream(stream) {
+                Ok((b, name)) => {
+                    let mut d = (*p).data.borrow_mut();
+                    d.bytes = Some(b);
+                    d.name = name;
+                    S_OK
+                }
+                Err(hr) => hr,
             }
-            Err(hr) => hr,
-        }
+        })
     }
 
     unsafe extern "system" fn site_set_site(this: *mut c_void, punk: *mut c_void) -> HRESULT {
-        let p = pv(this, OFF_SITE);
-        let mut d = p.data.borrow_mut();
-        if !d.site.is_null() {
-            (vtbl::<IUnknownVtbl>(d.site).release)(d.site);
-        }
-        d.site = punk;
-        if !punk.is_null() {
-            (vtbl::<IUnknownVtbl>(punk).add_ref)(punk);
-        }
-        S_OK
+        ffi!(E_FAIL, {
+            let p = pv(this, OFF_SITE);
+            if !punk.is_null() {
+                (vtbl::<IUnknownVtbl>(punk).add_ref)(punk);
+            }
+            let old = std::mem::replace(&mut (*p).data.borrow_mut().site, punk);
+            if !old.is_null() {
+                (vtbl::<IUnknownVtbl>(old).release)(old);
+            }
+            S_OK
+        })
     }
     unsafe extern "system" fn site_get_site(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-        if ppv.is_null() {
-            return E_POINTER;
-        }
-        let p = pv(this, OFF_SITE);
-        let d = p.data.borrow();
-        if d.site.is_null() {
-            *ppv = std::ptr::null_mut();
-            return E_FAIL;
-        }
-        (vtbl::<IUnknownVtbl>(d.site).query_interface)(d.site, riid, ppv)
+        ffi!(E_FAIL, {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            let site = (*pv(this, OFF_SITE)).data.borrow().site;
+            if site.is_null() {
+                *ppv = std::ptr::null_mut();
+                return E_FAIL;
+            }
+            (vtbl::<IUnknownVtbl>(site).query_interface)(site, riid, ppv)
+        })
     }
 
     unsafe extern "system" fn ow_get_window(this: *mut c_void, phwnd: *mut HWND) -> HRESULT {
-        if phwnd.is_null() {
-            return E_POINTER;
-        }
-        let d = pv(this, OFF_OW).data.borrow();
-        *phwnd = d.hwnd;
-        if d.hwnd.is_null() {
-            E_FAIL
-        } else {
-            S_OK
-        }
+        ffi!(E_FAIL, {
+            if phwnd.is_null() {
+                return E_POINTER;
+            }
+            let child = (*pv(this, OFF_OW)).data.borrow().hwnd;
+            *phwnd = child;
+            if child.is_null() {
+                E_FAIL
+            } else {
+                S_OK
+            }
+        })
     }
     unsafe extern "system" fn ow_csh(_this: *mut c_void, _f: BOOL) -> HRESULT {
         E_NOTIMPL
     }
 
     unsafe extern "system" fn vis_set_bg(this: *mut c_void, c: COLORREF) -> HRESULT {
-        let p = pv(this, OFF_VIS);
-        let col = [(c & 0xff) as f32 / 255.0, ((c >> 8) & 0xff) as f32 / 255.0, ((c >> 16) & 0xff) as f32 / 255.0];
-        let mut d = p.data.borrow_mut();
-        d.bg = Some(col);
-        if !d.hwnd.is_null() {
-            winview::with_state(d.hwnd, |s| s.bg = Some(col));
-            InvalidateRect(d.hwnd, std::ptr::null(), 0);
-        }
-        S_OK
+        ffi!(E_FAIL, {
+            let p = pv(this, OFF_VIS);
+            let col = [(c & 0xff) as f32 / 255.0, ((c >> 8) & 0xff) as f32 / 255.0, ((c >> 16) & 0xff) as f32 / 255.0];
+            let child = {
+                let mut d = (*p).data.borrow_mut();
+                d.bg = Some(col);
+                d.hwnd
+            };
+            if !child.is_null() {
+                winview::with_state(child, |s| s.bg = Some(col));
+                InvalidateRect(child, std::ptr::null(), 0);
+            }
+            S_OK
+        })
     }
     unsafe extern "system" fn vis_set_font(_this: *mut c_void, _f: *const c_void) -> HRESULT {
         S_OK
@@ -494,18 +559,18 @@ mod com {
         v_tp: *const ThumbVtbl,
         v_iws: *const InitStreamVtbl,
         refs: AtomicU32,
-        data: RefCell<(Option<Vec<u8>>, String)>,
+        data: RefCell<(Option<Arc<Vec<u8>>>, String)>,
         _busy: winview::BusyGuard,
     }
 
-    unsafe fn th<'a>(this: *mut c_void, off: usize) -> &'a Thumb {
-        &*((this as *mut *const c_void).sub(off) as *const Thumb)
+    unsafe fn th(this: *mut c_void, off: usize) -> *mut Thumb {
+        (this as *mut *const c_void).sub(off) as *mut Thumb
     }
-    unsafe fn thumb_qi(t: &Thumb, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    unsafe fn thumb_qi(t: *mut Thumb, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
         if ppv.is_null() || riid.is_null() {
             return E_POINTER;
         }
-        let base = t as *const Thumb as *mut *const c_void;
+        let base = t as *mut *const c_void;
         let r = &*riid;
         let off = if eq(r, &IID_IUNKNOWN) || eq(r, &IID_ITHUMBNAILPROVIDER) {
             0
@@ -515,27 +580,27 @@ mod com {
             *ppv = std::ptr::null_mut();
             return E_NOINTERFACE;
         };
-        t.refs.fetch_add(1, Ordering::SeqCst);
+        (*t).refs.fetch_add(1, Ordering::SeqCst);
         *ppv = base.add(off) as *mut c_void;
         S_OK
     }
-    unsafe fn thumb_release(t: &Thumb) -> u32 {
-        let n = t.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+    unsafe fn thumb_release(t: *mut Thumb) -> u32 {
+        let n = (*t).refs.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1);
         if n == 0 {
-            drop(Box::from_raw(t as *const Thumb as *mut Thumb));
+            drop(Box::from_raw(t));
         }
         n
     }
     macro_rules! thumb_unknown {
         ($qi:ident, $ar:ident, $rl:ident, $off:expr) => {
             unsafe extern "system" fn $qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-                thumb_qi(th(this, $off), riid, ppv)
+                ffi!(E_FAIL, { thumb_qi(th(this, $off), riid, ppv) })
             }
             unsafe extern "system" fn $ar(this: *mut c_void) -> u32 {
-                th(this, $off).refs.fetch_add(1, Ordering::SeqCst) + 1
+                (*th(this, $off)).refs.fetch_add(1, Ordering::SeqCst) + 1
             }
             unsafe extern "system" fn $rl(this: *mut c_void) -> u32 {
-                thumb_release(th(this, $off))
+                ffi!(0, { thumb_release(th(this, $off)) })
             }
         };
     }
@@ -543,36 +608,42 @@ mod com {
     thumb_unknown!(tiws_qi, tiws_ar, tiws_rl, 1);
 
     unsafe extern "system" fn tp_get(this: *mut c_void, cx: u32, phbmp: *mut HBITMAP, palpha: *mut u32) -> HRESULT {
-        if phbmp.is_null() {
-            return E_POINTER;
-        }
-        let t = th(this, 0);
-        let d = t.data.borrow();
-        let Some(b) = &d.0 else { return E_UNEXPECTED };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let doc = parse(b, &d.1).ok()?;
-            winview::thumbnail_bitmap(&doc, cx)
-        }));
-        match r {
-            Ok(Some(bmp)) => {
-                *phbmp = bmp;
-                if !palpha.is_null() {
-                    *palpha = 2; // WTSAT_ARGB
-                }
-                S_OK
+        ffi!(E_FAIL, {
+            if phbmp.is_null() {
+                return E_POINTER;
             }
-            _ => E_FAIL,
-        }
+            let t = th(this, 0);
+            let (b, name) = {
+                let d = (*t).data.borrow();
+                match &d.0 {
+                    Some(b) => (b.clone(), d.1.clone()),
+                    None => return E_UNEXPECTED,
+                }
+            };
+            let Ok(doc) = parse(b, &name) else { return E_FAIL };
+            match winview::thumbnail_bitmap(&doc, cx) {
+                Some(bmp) => {
+                    *phbmp = bmp;
+                    if !palpha.is_null() {
+                        *palpha = 2; // WTSAT_ARGB
+                    }
+                    S_OK
+                }
+                None => E_FAIL,
+            }
+        })
     }
     unsafe extern "system" fn tiws_initialize(this: *mut c_void, stream: *mut c_void, _mode: u32) -> HRESULT {
-        let t = th(this, 1);
-        match read_stream(stream) {
-            Ok((b, n)) => {
-                *t.data.borrow_mut() = (Some(b), n);
-                S_OK
+        ffi!(E_FAIL, {
+            let t = th(this, 1);
+            match read_stream(stream) {
+                Ok((b, n)) => {
+                    *(*t).data.borrow_mut() = (Some(b), n);
+                    S_OK
+                }
+                Err(hr) => hr,
             }
-            Err(hr) => hr,
-        }
+        })
     }
     static THUMB_VTBL: ThumbVtbl = ThumbVtbl { base: IUnknownVtbl { query_interface: tp_qi, add_ref: tp_ar, release: tp_rl }, get_thumbnail: tp_get };
     static THUMB_IWS_VTBL: InitStreamVtbl = InitStreamVtbl { base: IUnknownVtbl { query_interface: tiws_qi, add_ref: tiws_ar, release: tiws_rl }, initialize: tiws_initialize };
@@ -615,31 +686,34 @@ mod com {
         1
     }
     unsafe extern "system" fn cf_create(this: *mut c_void, outer: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-        if ppv.is_null() {
-            return E_POINTER;
-        }
-        *ppv = std::ptr::null_mut();
-        if !outer.is_null() {
-            return CLASS_E_NOAGGREGATION;
-        }
-        let f = &*(this as *const Factory);
-        if f.thumb {
-            let t = new_thumb();
-            let hr = thumb_qi(&*t, riid, ppv);
-            thumb_release(&*t);
-            hr
-        } else {
-            let p = new_preview();
-            let hr = preview_qi(&*p, riid, ppv);
-            preview_release(&*p);
-            hr
-        }
+        ffi!(E_FAIL, {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            *ppv = std::ptr::null_mut();
+            if !outer.is_null() {
+                return CLASS_E_NOAGGREGATION;
+            }
+            let thumb = (*(this as *const Factory)).thumb;
+            if thumb {
+                let t = new_thumb();
+                let hr = thumb_qi(t, riid, ppv);
+                thumb_release(t);
+                hr
+            } else {
+                let p = new_preview();
+                let hr = preview_qi(p, riid, ppv);
+                preview_release(p);
+                hr
+            }
+        })
     }
     unsafe extern "system" fn cf_lock(_this: *mut c_void, l: BOOL) -> HRESULT {
         if l != 0 {
             winview::BUSY.fetch_add(1, Ordering::SeqCst);
         } else {
-            winview::BUSY.fetch_sub(1, Ordering::SeqCst);
+            // an unbalanced LockServer(FALSE) must not wrap the counter (the DLL would never unload)
+            let _ = winview::BUSY.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
         }
         S_OK
     }
@@ -676,17 +750,25 @@ mod com {
 
     // ---- registration (HKEY_CURRENT_USER, no admin needed) -----------------------------------------------
 
-    fn dll_path() -> String {
+    /// full path of this DLL (None if Windows cannot tell it, or it does not fit the buffer)
+    fn dll_path() -> Option<String> {
         unsafe {
             let mut h: HMODULE = std::ptr::null_mut();
-            windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(
+            if windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(
                 windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 dll_path as *const () as PCWSTR,
                 &mut h,
-            );
-            let mut buf = vec![0u16; 1024];
-            let n = windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32);
-            String::from_utf16_lossy(&buf[..n as usize])
+            ) == 0
+                || h.is_null()
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; 32768];
+            let n = windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if n == 0 || n >= buf.len() {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&buf[..n]))
         }
     }
 
@@ -735,7 +817,11 @@ mod com {
 
     #[no_mangle]
     pub extern "system" fn DllRegisterServer() -> HRESULT {
-        let dll = dll_path();
+        std::panic::catch_unwind(register).unwrap_or(SELFREG_E_CLASS)
+    }
+
+    fn register() -> HRESULT {
+        let Some(dll) = dll_path() else { return SELFREG_E_CLASS };
         let p = guid_str(&CLSID_PREVIEW);
         let t = guid_str(&CLSID_THUMB);
         let mut ok = true;
@@ -811,6 +897,10 @@ mod com {
 
     #[no_mangle]
     pub extern "system" fn DllUnregisterServer() -> HRESULT {
+        std::panic::catch_unwind(unregister).unwrap_or(SELFREG_E_CLASS)
+    }
+
+    fn unregister() -> HRESULT {
         let p = guid_str(&CLSID_PREVIEW);
         let t = guid_str(&CLSID_THUMB);
         delete_tree(&format!("Software\\Classes\\CLSID\\{p}"));

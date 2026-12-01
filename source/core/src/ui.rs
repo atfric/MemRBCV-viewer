@@ -1971,6 +1971,30 @@ impl View {
             Key::Right | Key::PageDown => self.set_shape(self.main as isize + if self.shape >= self.n() { 0 } else { 1 }),
             Key::Home => self.set_shape(0),
             Key::End => self.set_shape(self.n() as isize - 1),
+            // Alt+Up / Alt+Down: C0 of the active member +- 0.1 (Shift: 0.01); a typed count multiplies the step
+            Key::Up | Key::Down if m.alt => {
+                let Some(d) = self.doc.clone() else { return Resp::none() };
+                if self.min_busy {
+                    self.message = Some("a minimisation step is still running".into());
+                    return Resp::redraw();
+                }
+                let step = if m.shift { 0.01 } else { 0.1 } * count as f64 * if k == Key::Up { 1.0 } else { -1.0 };
+                let j = self.shape;
+                let old = d.c0(j);
+                // round to the step grid (avoids 0.30000000000000004)
+                let new = ((old + step) * 1e6).round() / 1e6;
+                self.message = Some(match d.set_c0(j, new) {
+                    Ok(note) => format!("{}: C0 {} \u{2192} {}{note} \u{2013} V saves it", d.shape_label(j), crate::rser::fmt_g(old), crate::rser::fmt_g(new)),
+                    Err(e) => format!("C0 not changed: {e}"),
+                });
+                println!("{}", self.message.as_deref().unwrap_or(""));
+                self.pending.clear();
+                self.scatter_cache = None;
+                self.start_prefetch();
+                self.ensure_grad();
+                self.refresh_trace();
+                Resp { redraw: true, title: true, ..Default::default() }
+            }
             Key::Up => {
                 self.rot = crate::render::rotate_screen(&self.rot, 0, 5.0);
                 Resp::redraw()
@@ -2049,6 +2073,14 @@ impl View {
                 'A' => self.extend_frame(m.shift, Some(0.05)),
                 'I' => {
                     self.show_info = !self.show_info;
+                    Resp::redraw()
+                }
+                // Alt+P: mixed precision of the minimisers (float32 basis tables, float64 sums) on / off
+                'P' if m.alt => {
+                    let on = !crate::geom::precision_mixed();
+                    crate::geom::set_precision_mixed(on, None);
+                    self.message = Some(precision_line());
+                    println!("{}", self.message.as_deref().unwrap_or(""));
                     Resp::redraw()
                 }
                 'P' if m.ctrl => {
@@ -2324,6 +2356,9 @@ impl View {
                                 }
                                 if self.show_tip_trace {
                                     lines.push(self.tiptrace_line());
+                                }
+                                if crate::geom::precision_mixed() {
+                                    lines.push(precision_line());
                                 }
                                 if let Some(rg) = self.cur_regions(d) {
                                     lines.push(regions_line(&rg, self.region_mode));
@@ -2862,20 +2897,22 @@ impl View {
                 text(g, x + 3, y0 + 2, "restart", ssize, FontKind::Normal, if dark { 0x8090A0 } else { 0x7080A0 }, Align::Left);
             }
         }
-        // re-orientations of the parameter sphere (Ctrl+U): dashed green vertical line; consecutive ones labelled once
-        let green = if dark { 0x40C060u32 } else { 0x209040u32 };
-        for k in 1..n {
-            if tr[k].method == "Reorient" {
-                let x = px(k);
-                let mut y = y0;
-                while y < y1 {
-                    for yy in y..(y + 4).min(y1) {
-                        put(g, x, yy, green);
+        // re-orientations of the parameter sphere (Ctrl+U, green) and C0 changes (Alt+Up/Down, orange): dashed
+        // vertical lines; consecutive ones labelled once
+        for (mname, label, col) in [("Reorient", "reorient", if dark { 0x40C060u32 } else { 0x209040u32 }), ("C0", "C0", 0xD07010u32)] {
+            for k in 1..n {
+                if tr[k].method == mname {
+                    let x = px(k);
+                    let mut y = y0;
+                    while y < y1 {
+                        for yy in y..(y + 4).min(y1) {
+                            put(g, x, yy, col);
+                        }
+                        y += 8;
                     }
-                    y += 8;
-                }
-                if k + 1 >= n || tr[k + 1].method != "Reorient" {
-                    text(g, x + 3, y0 + fh + 4, "reorient", ssize, FontKind::Normal, green, Align::Left);
+                    if k + 1 >= n || tr[k + 1].method != mname {
+                        text(g, x + 3, y0 + if mname == "C0" { 2 * fh + 6 } else { fh + 4 }, label, ssize, FontKind::Normal, col, Align::Left);
+                    }
                 }
             }
         }
@@ -3209,5 +3246,14 @@ fn ref_lines(d: &Doc) -> Vec<String> {
         l.push(if s.sen { format!("used for Ws: {}", d.min_model().map(|m| m.info.clone()).unwrap_or_default()) } else { "not used: the object has no $ref (Ws = 0); Shift+Ctrl+F inserts the standard one".into() });
     }
     l
+}
+
+/// state of the mixed-precision option, for the info panel and messages
+pub fn precision_line() -> String {
+    if crate::geom::precision_mixed() {
+        format!("precision: mixed \u{2013} s, S and string steps with float32 basis tables while |Gp| > {:.0e}, then float64; sums, constraints and saved values float64   Alt+P off", crate::geom::mixed_switch())
+    } else {
+        "precision: float64 (Alt+P: mixed)".into()
+    }
 }
 

@@ -76,12 +76,16 @@ pub fn message_box(title: &str, text: &str) {
     eprintln!("{title}: {text}");
     #[cfg(target_os = "macos")]
     {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = Command::new("osascript").args(["-e", &format!("display alert \"{}\" message \"{}\" as critical", esc(title), esc(text))]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        // title and text are passed as arguments of the script (argv), never pasted into its source
+        let _ = Command::new("osascript")
+            .args(["-e", "on run argv", "-e", "display alert (item 1 of argv) message (item 2 of argv) as critical", "-e", "end run", title, text])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         return;
     }
     #[allow(unreachable_code)]
-    let _ = Command::new("zenity").args(["--error", &format!("--title={title}"), &format!("--text={text}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("zenity").args(["--error", "--no-markup", &format!("--title={title}"), &format!("--text={text}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn map_key(k: K) -> Option<Key> {

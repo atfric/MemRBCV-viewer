@@ -3,6 +3,7 @@
 //! analytic gradients and projected gradient norms.
 
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 // ------------------------------------------------------------------------------------------------
 // basis
@@ -427,6 +428,158 @@ pub struct Model {
     pub par: Params,
     pub aref: [[f64; 3]; 3],
     pub(crate) refs: Vec<RefPt>,
+    /// basis values on the grid, computed once (shared by clones, which keep basis and grid)
+    pub(crate) tables: Arc<Tables>,
+}
+
+// ------------------------------------------------------------------------------------------------
+// basis tables and precision
+
+/// cached basis values Y, Yu, Yv, Yuu, Yuv, Yvv at every grid point (point-major: 6 x ai per point), in float64
+/// and, for mixed precision, in float32. Built at the second evaluation of a model (a single view, e.g. in the
+/// Explorer preview, needs none) and only up to [TABLE_MAX_BYTES] each; otherwise the basis is evaluated on the fly.
+#[derive(Default)]
+pub(crate) struct Tables {
+    calls: std::sync::atomic::AtomicUsize,
+    t64: std::sync::OnceLock<Option<Arc<Vec<f64>>>>,
+    t32: std::sync::OnceLock<Option<Arc<Vec<f32>>>>,
+}
+
+/// largest basis table kept per model and precision (bytes)
+pub const TABLE_MAX_BYTES: usize = 1 << 30;
+
+/// a basis table of one precision
+pub(crate) enum Tab {
+    None,
+    D(Arc<Vec<f64>>),
+    S(Arc<Vec<f32>>),
+}
+
+/// number type of a basis table
+pub(crate) trait TabVal: Copy + Send + Sync + Default + std::ops::Mul<Output = Self> + std::ops::AddAssign + 'static {
+    /// grid points summed in this type before they are added to the float64 sums
+    const BLOCK: usize;
+    fn f(self) -> f64;
+    fn of(x: f64) -> Self;
+}
+impl TabVal for f64 {
+    const BLOCK: usize = usize::MAX;
+    #[inline(always)]
+    fn f(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn of(x: f64) -> f64 {
+        x
+    }
+}
+impl TabVal for f32 {
+    const BLOCK: usize = 32;
+    #[inline(always)]
+    fn f(self) -> f64 {
+        self as f64
+    }
+    #[inline(always)]
+    fn of(x: f64) -> f32 {
+        x as f32
+    }
+}
+
+/// sum of y[j] * a[j] in float64 with 8 independent partial sums (lets the compiler use SIMD; the order of the
+/// additions is fixed, so results do not depend on the machine)
+#[inline(always)]
+pub(crate) fn dot_mixed<T: TabVal>(y: &[T], a: &[f64]) -> f64 {
+    let n = y.len().min(a.len());
+    let (y, a) = (&y[..n], &a[..n]);
+    let mut acc = [0.0f64; 8];
+    let n8 = n / 8 * 8;
+    for (yc, ac) in y[..n8].chunks_exact(8).zip(a[..n8].chunks_exact(8)) {
+        for u in 0..8 {
+            acc[u] += yc[u].f() * ac[u];
+        }
+    }
+    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for j in n8..n {
+        s += y[j].f() * a[j];
+    }
+    s
+}
+
+static MIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// |Gp| below which mixed precision switches to float64 (bits of an f64)
+static MIXED_SWITCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3F84_7AE1_47AE_147B); // 1e-2
+
+/// mixed precision of the minimisers (`--precision mixed`, Ctrl+Shift+P): float32 basis tables with float64 sums
+/// while |Gp| > `switch` (None: keep the present value)
+pub fn set_precision_mixed(on: bool, switch: Option<f64>) {
+    MIXED.store(on, std::sync::atomic::Ordering::Relaxed);
+    if let Some(x) = switch {
+        MIXED_SWITCH.store(x.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+pub fn precision_mixed() -> bool {
+    MIXED.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn mixed_switch() -> f64 {
+    f64::from_bits(MIXED_SWITCH.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// mixed precision is on and a state with projected gradient norm `gpn` is still far from convergence
+pub fn mixed_for(gpn: f64) -> bool {
+    // an unknown norm (NaN, e.g. before the first string iteration) counts as far from convergence
+    precision_mixed() && !(gpn <= mixed_switch())
+}
+
+thread_local! {
+    static USE_F32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// run `f` with float32 basis tables in the evaluations on this thread if `on` (and mixed precision is enabled);
+/// energies, areas, volumes and gradients are still summed and returned in float64
+pub fn with_f32<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let on = on && precision_mixed();
+    let old = USE_F32.with(|s| s.replace(on));
+    let r = f();
+    USE_F32.with(|s| s.set(old));
+    r
+}
+/// set the float32 flag of this thread; returns the previous value
+pub(crate) fn set_f32(on: bool) -> bool {
+    USE_F32.with(|s| s.replace(on))
+}
+/// float32 tables are used by the evaluations on this thread
+pub fn f32_active() -> bool {
+    USE_F32.with(|s| s.get())
+}
+
+/// the CPU has AVX2 (wider vectors for the sums over the basis; no FMA, so the results equal those without AVX2)
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn has_avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::env::var_os("MEMRBCV_NO_AVX2").is_none())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn points_avx2<T: TabVal>(m: &Model, lo: usize, hi: usize, tab: Option<&[T]>, a: &[f64], with_grad: bool) -> Part {
+    m.points::<T>(lo, hi, tab, a, with_grad)
+}
+
+/// results of pass 1 over a range of grid points
+struct Part {
+    x: Vec<[f32; 3]>,
+    h: Vec<f32>,
+    al: Vec<f32>,
+    be: Vec<f32>,
+    sums: [f64; 5], // area, volume, curv, h2bc, ws
+    g: Vec<f64>,    // 5 quantities x [ai, 3]: A, V, C, H2, Ws
+}
+
+/// a float64 slice as &[T] when T is f64 (checked: panics otherwise, which cannot happen, as the float32 path always
+/// has a table)
+fn unsafe_cast<T: TabVal>(y: &[f64]) -> &[T] {
+    assert!(std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>(), "float32 evaluation without a basis table");
+    // SAFETY: T is f64 (checked above), so layout and alignment are identical
+    unsafe { std::slice::from_raw_parts(y.as_ptr() as *const T, y.len()) }
 }
 
 /// coefficient matrix A [ai, 3] stored column-major as in R (A[k + c * ai])
@@ -534,7 +687,7 @@ impl Model {
                 RefPt { gi11: g / d, gi12: -2.0 * f / d, gi22: e / d, da: d.sqrt() }
             })
             .collect();
-        Model { basis, grid, par, aref, refs }
+        Model { basis, grid, par, aref, refs, tables: Arc::new(Tables::default()) }
     }
 
     /// as [Model::new] with a SEN reference given per grid point (gi11, gi12 = -2F/D, gi22, dA), e.g. stored in a
@@ -547,44 +700,110 @@ impl Model {
         m
     }
 
+    /// the basis table to use: float32 if requested on this thread ([with_f32]), else float64; built at the second
+    /// evaluation of this model (see [Tables])
+    pub(crate) fn table(&self) -> Tab {
+        let t = &self.tables;
+        let calls = t.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (ai, nd) = (self.basis.ai, self.grid.ndof());
+        let n = 6 * ai * nd;
+        if f32_active() {
+            if let Some(Some(x)) = t.t32.get().or_else(|| (n * 4 <= TABLE_MAX_BYTES).then(|| t.t32.get_or_init(|| Some(Arc::new(self.build_table::<f32>()))))) {
+                if x.len() == n {
+                    return Tab::S(x.clone());
+                }
+            }
+        }
+        if let Some(x) = t.t64.get() {
+            return match x {
+                Some(x) if x.len() == n => Tab::D(x.clone()),
+                _ => Tab::None,
+            };
+        }
+        if calls >= 1 && n * 8 <= TABLE_MAX_BYTES {
+            if let Some(x) = t.t64.get_or_init(|| Some(Arc::new(self.build_table::<f64>()))) {
+                return Tab::D(x.clone());
+            }
+        }
+        Tab::None
+    }
+
+    fn build_table<T: TabVal>(&self) -> Vec<T> {
+        let ai = self.basis.ai;
+        let parts = par_chunks(self.grid.ndof(), |lo, hi| {
+            let mut w = self.basis.work();
+            let mut out = Vec::with_capacity(6 * ai * (hi - lo));
+            for k in lo..hi {
+                self.basis.eval(self.grid.u[k], self.grid.v[k], 2, &mut w);
+                out.extend(w.y.iter().map(|&x| T::of(x)));
+            }
+            out
+        });
+        parts.concat()
+    }
+
     /// energy, fields and (optionally) analytic gradients / gradient norms of one shape
     pub fn evaluate(&self, a: Coef, c0: f64, with_grad: bool) -> ShapeEval {
         let ai = self.basis.ai;
         assert_eq!(a.len(), 3 * ai);
         let nd = self.grid.ndof();
-        let par = &self.par;
-        // pass 1: geometry, fields, integrals, gradient pieces
-        struct Part {
-            x: Vec<[f32; 3]>,
-            h: Vec<f32>,
-            al: Vec<f32>,
-            be: Vec<f32>,
-            sums: [f64; 5], // area, volume, curv, h2bc, ws
-            g: Vec<f64>,    // 5 quantities x [ai, 3]: A, V, C, H2, Ws
+        let tab = self.table();
+        let parts: Vec<Part> = par_chunks(nd, |lo, hi| match &tab {
+            Tab::D(t) => self.points_any::<f64>(lo, hi, Some(&t[..]), a, with_grad),
+            Tab::S(t) => self.points_any::<f32>(lo, hi, Some(&t[..]), a, with_grad),
+            Tab::None => self.points_any::<f64>(lo, hi, None, a, with_grad),
+        });
+        self.finish(parts, a, c0, with_grad)
+    }
+
+    /// [Model::points] with AVX2 where the CPU has it (same operations in the same order: identical results)
+    fn points_any<T: TabVal>(&self, lo: usize, hi: usize, tab: Option<&[T]>, a: &[f64], with_grad: bool) -> Part {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: the CPU supports AVX2 (checked at run time)
+            return unsafe { points_avx2::<T>(self, lo, hi, tab, a, with_grad) };
         }
-        let parts: Vec<Part> = crate::geom::par_chunks(nd, |lo, hi| {
-                        let mut w = self.basis.work();
-                        let mut p = Part {
-                            x: Vec::with_capacity(hi.saturating_sub(lo)),
-                            h: Vec::new(),
-                            al: Vec::new(),
-                            be: Vec::new(),
-                            sums: [0.0; 5],
-                            g: if with_grad { vec![0.0; 5 * 3 * ai] } else { Vec::new() },
-                        };
-                        for k in lo..hi {
-                            self.basis.eval(self.grid.u[k], self.grid.v[k], 2, &mut w);
-                            let y = &w.y;
+        self.points::<T>(lo, hi, tab, a, with_grad)
+    }
+
+    /// pass 1 over the grid points lo..hi: geometry, fields, integrals, gradient pieces; basis values from the
+    /// table `tab` (6 x ai per point) or evaluated here (float64 only)
+    #[inline(always)]
+    fn points<T: TabVal>(&self, lo: usize, hi: usize, tab: Option<&[T]>, a: &[f64], with_grad: bool) -> Part {
+        let ai = self.basis.ai;
+        let par = &self.par;
+        let mut w = self.basis.work();
+        let mut p = Part {
+            x: Vec::with_capacity(hi.saturating_sub(lo)),
+            h: Vec::with_capacity(hi.saturating_sub(lo)),
+            al: Vec::with_capacity(hi.saturating_sub(lo)),
+            be: Vec::with_capacity(hi.saturating_sub(lo)),
+            sums: [0.0; 5],
+            g: if with_grad { vec![0.0; 5 * 3 * ai] } else { Vec::new() },
+        };
+        // gradient pieces of up to T::BLOCK points in T, then added to the float64 sums
+        let mut gb: Vec<T> = if with_grad { vec![T::default(); 5 * 3 * ai] } else { Vec::new() };
+        let mut inblock = 0usize;
+        let flush = |gb: &mut Vec<T>, g: &mut Vec<f64>| {
+            for (x, b) in g.iter_mut().zip(gb.iter_mut()) {
+                *x += b.f();
+                *b = T::default();
+            }
+        };
+        for k in lo..hi {
+                            let y: &[T] = match tab {
+                                Some(t) => &t[k * 6 * ai..(k + 1) * 6 * ai],
+                                None => {
+                                    self.basis.eval(self.grid.u[k], self.grid.v[k], 2, &mut w);
+                                    // T is f64 here (no float32 path without a table)
+                                    unsafe_cast::<T>(&w.y)
+                                }
+                            };
                             let mut d = [[0.0f64; 3]; 6];
                             for (q, dq) in d.iter_mut().enumerate() {
                                 let yq = &y[q * ai..(q + 1) * ai];
                                 for c in 0..3 {
-                                    let ac = &a[c * ai..(c + 1) * ai];
-                                    let mut s = 0.0;
-                                    for j in 0..ai {
-                                        s += yq[j] * ac[j];
-                                    }
-                                    dq[c] = s;
+                                    dq[c] = dot_mixed(yq, &a[c * ai..(c + 1) * ai]);
                                 }
                             }
                             let [x, xu, xv, xuu, xuv, xvv] = d;
@@ -664,18 +883,32 @@ impl Model {
                                         }
                                         let yb = &y[bt * ai..(bt + 1) * ai];
                                         for c in 0..3 {
-                                            let f = wk * cv[c];
-                                            let gq = &mut p.g[(qi * 3 + c) * ai..(qi * 3 + c + 1) * ai];
-                                            for j in 0..ai {
-                                                gq[j] += yb[j] * f;
+                                            let f = T::of(wk * cv[c]);
+                                            let gq = &mut gb[(qi * 3 + c) * ai..(qi * 3 + c + 1) * ai];
+                                            for (gj, &yj) in gq.iter_mut().zip(yb) {
+                                                *gj += yj * f;
                                             }
                                         }
                                     }
                                 }
+                                inblock += 1;
+                                if inblock >= T::BLOCK {
+                                    flush(&mut gb, &mut p.g);
+                                    inblock = 0;
+                                }
                             }
-                        }
-                        p
-        });
+        }
+        if with_grad && inblock > 0 {
+            flush(&mut gb, &mut p.g);
+        }
+        p
+    }
+
+    /// sums of the parts, energies and gradient norms
+    fn finish(&self, parts: Vec<Part>, a: &[f64], c0: f64, with_grad: bool) -> ShapeEval {
+        let ai = self.basis.ai;
+        let par = &self.par;
+        let _ = a;
         let mut ev = ShapeEval::default();
         let mut s = [0.0; 5];
         let mut g = if with_grad { vec![0.0; 15 * ai] } else { Vec::new() };

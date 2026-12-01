@@ -4,7 +4,11 @@ use memrbcv_core::{param_rotation, Doc};
 
 #[test]
 fn reparametrisation_steps() {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/L12-stomatoflip.qs2");
+    let p = std::env::var("MEMRBCV_SAMPLES").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples")).join("L12-stomatoflip.qs2");
+    if !p.exists() {
+        eprintln!("skipped: sample {} not found (set MEMRBCV_SAMPLES)", p.display());
+        return;
+    }
     let d = Doc::from_path(&p).unwrap();
     let a0 = d.coef(0).unwrap();
     let e0 = d.view(0).unwrap().energy.clone();

@@ -281,6 +281,7 @@ pub fn method_code(m: &str) -> f64 {
         "Newton-FD" => 3.0,
         "Newton-HVP" => 4.0,
         "Reorient" => 5.0,
+        "C0" => 6.0,
         _ => 9.0,
     }
 }
@@ -293,6 +294,7 @@ pub fn method_name(c: f64) -> &'static str {
         3 => "Newton-FD",
         4 => "Newton-HVP",
         5 => "Reorient",
+        6 => "C0",
         _ => "other",
     }
 }
