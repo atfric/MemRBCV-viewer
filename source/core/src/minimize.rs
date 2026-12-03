@@ -461,6 +461,19 @@ impl Session {
         true
     }
 
+    /// new constraint targets (Area, Volume; `c`: Some(Some(C)) C fixed at that value, Some(None) C constraint on at
+    /// the present C, None: no C constraint); BB history and trust region start anew, Newton projects onto the new
+    /// targets, a "Targets" row marks the change in the trace
+    pub fn set_targets(&mut self, mm: &MinModel, av: [f64; 2], c: Option<Option<f64>>) {
+        self.target = av;
+        self.target_from_file = true;
+        self.target_c = c.map(|x| x.unwrap_or_else(|| mm.model.evaluate(&self.a, self.c0, false).energy.curv));
+        self.reset_metric();
+        self.newton_started = false;
+        let info = format!("targets A {} V {}{}", crate::rser::fmt_g(av[0]), crate::rser::fmt_g(av[1]), self.target_c.map(|c| format!(" C {}", crate::rser::fmt_g(c))).unwrap_or_default());
+        self.mark(mm, "Targets", info);
+    }
+
     /// mixed precision for the next steps: on (`--precision mixed`) while the last |Gp| is above the switch value
     pub fn use_f32(&self) -> bool {
         crate::geom::mixed_for(self.trace.last().map_or(f64::NAN, |r| r.gpn))

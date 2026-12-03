@@ -47,6 +47,19 @@ pub fn busy() -> usize {
 // events
 
 /// notifications from background threads to the window (delivered on the UI thread via [View::notify])
+/// history of a Langevin run for the plot: per block the step and every member's E
+#[derive(Clone, Debug, Default)]
+pub struct LangHist {
+    pub step: Vec<usize>,
+    pub e: Vec<Vec<f64>>,
+    pub acc: Vec<f64>,
+    pub dt: Vec<f64>,
+    pub steps: usize,
+    pub burnin: usize,
+    pub mala: bool,
+    pub done: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Notify {
     Grad(usize),
@@ -156,7 +169,10 @@ pub enum Key {
     Plus,
     Minus,
     Escape,
-    /// letter or digit (upper case)
+    Enter,
+    Backspace,
+    Tab,
+    /// letter or digit (upper case), '.' for the decimal point (also the decimal comma)
     Char(char),
 }
 
@@ -209,6 +225,8 @@ pub struct View {
     pub show_info: bool,
     /// keyboard help overlay (Alt+H) and its scroll offset in pixels
     show_help: bool,
+    /// parameter dialog (Alt+E)
+    param_edit: Option<ParamEdit>,
     help_scroll: i32,
     playing: bool,
     drag: Option<(i32, i32, bool)>,
@@ -246,6 +264,12 @@ pub struct View {
     /// string (Ctrl+K): last result shown in the plot panel, and the copy handed over by the running string
     string_cache: Option<crate::string::StringResult>,
     string_live: Arc<Mutex<Option<crate::string::StringResult>>>,
+    /// Langevin / MALA: settings (Alt+J: MALA <-> ULA), live history of the run (Ctrl+J), plot on / off (Shift+J)
+    lang_set: crate::langevin::Settings,
+    lang_hist: Arc<Mutex<Option<LangHist>>>,
+    show_langevin: bool,
+    /// Ctrl+L / Ctrl+M over a recorded trajectory: the member (the frames are its snapshots)
+    traj_member: Option<usize>,
     /// x axis of the plot panel (Shift+X): 0 C0 (member number when C0 is constant), 1 arc length s, 2 C
     pub xaxis: u8,
     /// Ctrl+N: energies in the plot panel without the C0 terms −K_b C0 C + 1/2 K_b C0² A of the Helfrich energy
@@ -334,6 +358,10 @@ fn quantity(e: &crate::geom::Energy, q: usize) -> f64 {
 
 impl View {
     pub fn new(doc: Result<Arc<Doc>, String>, field: Field, shape: usize, theta: f64, phi: f64, path: Option<PathBuf>, top_level: bool) -> View {
+        // snapshots after every few hours of computation go next to the file of the window
+        if top_level && path.is_some() {
+            crate::autosave::set_base(path.clone());
+        }
         let (doc, error) = match doc {
             Ok(d) => (Some(d), None),
             Err(e) => (None, Some(e)),
@@ -351,6 +379,7 @@ impl View {
             pan: (0.0, 0.0),
             show_info: true,
             show_help: false,
+            param_edit: None,
             help_scroll: 0,
             playing: false,
             drag: None,
@@ -386,6 +415,10 @@ impl View {
             gif_done: Arc::new(Mutex::new(None)),
             string_cache: None,
             string_live: Arc::new(Mutex::new(None)),
+            lang_set: Default::default(),
+            lang_hist: Arc::new(Mutex::new(None)),
+            show_langevin: false,
+            traj_member: None,
             region_mode: 0,
             scatter_cache: None,
             scatter_member: Arc::new(Vec::new()),
@@ -616,6 +649,29 @@ impl View {
                 }
                 self.min_busy = false;
                 self.min_job = None;
+                if j == usize::MAX - 2 {
+                    // end of a Langevin run: the members moved; its snapshots become trajectory shapes (Shift+Left /
+                    // Right, Ctrl+L / Ctrl+M); recompute views, keep the plot
+                    self.message = self.min_status.lock().unwrap().take();
+                    if let Some(d) = self.doc.clone() {
+                        let run = d.langevin.lock().unwrap().clone();
+                        if let Some(run) = run.filter(|r| !r.snapshots.is_empty()) {
+                            if let Ok(nd) = d.with_snapshots(&run.snapshots) {
+                                let (sh, mn) = (self.shape, self.main);
+                                self.swap_doc(Arc::new(nd));
+                                self.shape = sh;
+                                self.main = mn;
+                            }
+                        }
+                    }
+                    if let Some(c) = self.prefetch.take() {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    self.pending.clear();
+                    self.start_prefetch();
+                    self.ensure_grad();
+                    return Resp { redraw: true, title: true, ..Default::default() };
+                }
                 if j == usize::MAX - 1 {
                     // new Sobolev weights: gradient norms are recomputed
                     self.message = self.min_status.lock().unwrap().take();
@@ -752,6 +808,7 @@ impl View {
         let guard = BusyGuard::new();
         std::thread::spawn(move || {
             let _guard = guard;
+            let _work = crate::autosave::Work::new();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mm_arc = doc.min_model()?;
                 let mm = &*mm_arc;
@@ -801,6 +858,10 @@ impl View {
                     println!("{} {:<10} step {:>3}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:.1}s  {}{tag}", doc.shape_label(j), row.method, row.step, row.e_es, row.gpn, row.cmax, row.seconds, row.info);
                     if let Some(f) = &nf {
                         f(Notify::MinStep(j));
+                    }
+                    // snapshot after every few hours of computation (the session is not locked here)
+                    if let Some(m) = doc.autosave_if_due() {
+                        *status.lock().unwrap() = Some(m);
                     }
                 }
                 Some(())
@@ -1292,6 +1353,429 @@ impl View {
 
     /// Ctrl+K (new string from the first and the last member, 34 images) / Ctrl+Shift+K (continue): `iters` string
     /// iterations in the background; the energy profile over the arc length is shown and updated per iteration
+    /// Ctrl+J: Langevin / MALA run of `steps` steps on all main members in the background (Esc stops); the members
+    /// move live, the plot panel shows E over the steps of the current member
+    fn run_langevin(&mut self, steps: usize) -> Resp {
+        let Some(doc) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        if doc.n_shapes() == 0 || doc.min_model().is_none() {
+            return Resp::none();
+        }
+        if self.shape >= doc.n_shapes() {
+            self.shape = 0;
+            self.main = 0;
+        }
+        self.min_busy = true;
+        self.min_job = None;
+        self.min_cancel.store(false, Ordering::Relaxed);
+        self.show_langevin = true;
+        self.show_profile = true;
+        let mut set = self.lang_set.clone();
+        // about 100 snapshots per run: the trajectory for Ctrl+L / Ctrl+M and $LCh
+        set.snap_every = (steps / 100).max(1);
+        set.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+        let n = doc.n_shapes();
+        *self.lang_hist.lock().unwrap() = Some(LangHist { e: vec![Vec::new(); n], steps, mala: set.mala, ..Default::default() });
+        self.message = Some(format!("Langevin ({}): {steps} steps on {n} member(s) at kT = {:.6} aJ (Esc: stop; V saves $Langevin and the snapshots in $LCh)", if set.mala { "MALA" } else { "ULA" }, crate::string::kt_aj()));
+        *self.min_status.lock().unwrap() = Some("Langevin: starting ...".into());
+        let status = self.min_status.clone();
+        let cancel = self.min_cancel.clone();
+        let hist = self.lang_hist.clone();
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let t0 = std::time::Instant::now();
+            let after = |r: &crate::langevin::Run| {
+                if let Some(h) = hist.lock().unwrap().as_mut() {
+                    h.step.push(r.step);
+                    for (j, m) in r.members.iter().enumerate() {
+                        if let Some(v) = h.e.get_mut(j) {
+                            v.push(m.state.info[3]);
+                        }
+                    }
+                    h.acc = r.acc_rate();
+                    h.dt = r.members.iter().map(|m| m.dt).collect();
+                    h.burnin = r.burnin;
+                }
+                let acc = r.acc_rate();
+                let am = acc.iter().sum::<f64>() / acc.len().max(1) as f64;
+                *status.lock().unwrap() = Some(format!("Langevin step {} / {}{}  mean acceptance {:.2}  {:.0} s", r.step, r.steps, if r.step <= r.burnin { " (burn-in)" } else { "" }, am, t0.elapsed().as_secs_f64()));
+                if let Some(f) = &nf {
+                    f(Notify::Status);
+                }
+            };
+            let stop = || cancel.load(Ordering::Relaxed);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.run_langevin(steps, set, 20, &after, &stop)));
+            if let Some(h) = hist.lock().unwrap().as_mut() {
+                h.done = true;
+            }
+            *status.lock().unwrap() = Some(match res {
+                Ok(Ok(r)) => {
+                    let acc = r.acc_rate();
+                    let am = acc.iter().sum::<f64>() / acc.len().max(1) as f64;
+                    let msg = format!(
+                        "Langevin {} after {} of {} steps: mean acceptance {:.2}, {} snapshot(s) for $LCh \u{2013} V saves $Langevin and $LCh; Shift+J plot",
+                        if r.step < r.steps { "stopped" } else { "done" },
+                        r.step,
+                        r.steps,
+                        am,
+                        r.snapshots.len()
+                    );
+                    println!("{}: {msg}", doc.name);
+                    msg
+                }
+                Ok(Err(e)) => format!("Langevin: {e}"),
+                Err(_) => "Langevin: internal error".into(),
+            });
+            if let Some(f) = &nf {
+                f(Notify::MinDone(usize::MAX - 2));
+            }
+        });
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    /// plot panel of a Langevin run: E (aJ) of the current member over the steps (burn-in shaded), the mean and
+    /// mean +- sd after the burn-in, acceptance and step dt
+    fn draw_langevin(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
+        let Some(h) = self.lang_hist.lock().unwrap().clone() else { return };
+        // a trajectory snapshot: its member, and a marker at its step
+        let mark = if self.shape >= d.n_shapes() { d.trajectory(self.shape).into_iter().find(|x| x.0 == self.shape).map(|x| x.1) } else { None };
+        let j = d.member_of(self.shape).unwrap_or(self.shape).min(h.e.len().saturating_sub(1));
+        let Some(e) = h.e.get(j) else { return };
+        let (rx, ry, rw, rh) = r;
+        let (fg, grid, line_c, accent) = if dark { (0xF0F0F0u32, 0x404048u32, 0x90C0FFu32, 0xFF7050u32) } else { (0x202020u32, 0xD8D8DCu32, 0x305090u32, 0xD03020u32) };
+        let (fsize, ssize) = (fh as f32, (fh - 3).max(11) as f32);
+        if rx > 0 {
+            frame(g, rx, ry, rx, ry + rh - 1, grid, 1);
+        } else {
+            frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
+        }
+        let title = format!("Langevin ({}) member {}: E over the steps", if h.mala { "MALA" } else { "ULA" }, j + 1);
+        text(g, rx + 14, ry + 8, &title, fsize, FontKind::Normal, fg, Align::Left);
+        let info = format!(
+            "step {} / {}{}  \u{b7}  acceptance {}  \u{b7}  dt {}  \u{b7}  Shift+J off",
+            h.step.last().copied().unwrap_or(0),
+            h.steps,
+            if h.done { "" } else { " (running)" },
+            h.acc.get(j).map_or("?".into(), |a| format!("{a:.2}")),
+            h.dt.get(j).map_or("?".into(), |d| format!("{d:.2e}"))
+        );
+        text(g, rx + 14, ry + 8 + fh + 4, &info, ssize, FontKind::Normal, if dark { 0xB0B0B0 } else { 0x606060 }, Align::Left);
+        let x0 = rx + 78;
+        let x1 = rx + rw - 22;
+        let y0 = ry + 3 * fh + 36;
+        let y1 = ry + rh - (2 * fh + 16);
+        if x1 - x0 < 40 || y1 - y0 < 30 || e.len() < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = e.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        if !(hi > lo) {
+            lo -= 1e-6;
+            hi += 1e-6;
+        }
+        let pad = 0.05 * (hi - lo);
+        let (lo, hi) = (lo - pad, hi + pad);
+        let smax = h.steps.max(1) as f64;
+        let px = |s: usize| x0 + ((x1 - x0) as f64 * s as f64 / smax).round() as i32;
+        let py = |v: f64| y1 - ((y1 - y0) as f64 * (v - lo) / (hi - lo)).round() as i32;
+        if h.burnin > 0 {
+            blend_rect(g, x0, y0, px(h.burnin.min(h.steps)), y1, if dark { 0x303038 } else { 0xE8E8EE }, 1.0);
+        }
+        for k in 0..=4 {
+            let v = lo + (hi - lo) * k as f64 / 4.0;
+            let y = py(v);
+            for x in x0..=x1 {
+                put(g, x, y, grid);
+            }
+            text(g, x0 - 6, y - fh / 2 + 1, &crate::rser::fmt_sig(v, 6), ssize, FontKind::Normal, fg, Align::Right);
+        }
+        for k in 0..=4 {
+            let s = h.steps * k / 4;
+            text(g, px(s), y1 + 4, &format!("{s}"), ssize, FontKind::Normal, fg, Align::Center);
+        }
+        text(g, (x0 + x1) / 2, y1 + fh + 6, "step  (E in aJ; shaded: burn-in)", ssize, FontKind::Normal, fg, Align::Center);
+        let mut last: Option<(i32, i32)> = None;
+        for (k, &v) in e.iter().enumerate() {
+            let (x, y) = (px(h.step.get(k).copied().unwrap_or(0)), py(v));
+            if let Some((xa, ya)) = last {
+                line(g, xa, ya, x, y, line_c, true);
+            }
+            last = Some((x, y));
+        }
+        if let Some(st) = mark.filter(|s| *s >= 0.0 && *s <= h.steps as f64) {
+            let x = px(st.round() as usize);
+            for y in y0..=y1 {
+                put(g, x, y, accent);
+                put(g, x + 1, y, accent);
+            }
+            text(g, x + 4, y0 + 2, &format!("step {}", st), ssize, FontKind::Normal, accent, Align::Left);
+        }
+        let post: Vec<f64> = e.iter().zip(&h.step).filter(|(_, &s)| s > h.burnin).map(|(v, _)| *v).collect();
+        if post.len() >= 2 {
+            let mu = post.iter().sum::<f64>() / post.len() as f64;
+            let sd = (post.iter().map(|v| (v - mu).powi(2)).sum::<f64>() / (post.len() - 1) as f64).sqrt();
+            for (v, dash) in [(mu, false), (mu - sd, true), (mu + sd, true)] {
+                let y = py(v);
+                let mut x = px(h.burnin);
+                while x <= x1 {
+                    for xx in x..(x + if dash { 4 } else { 8 }).min(x1 + 1) {
+                        put(g, xx, y, accent);
+                    }
+                    x += 8;
+                }
+            }
+            text(g, x1, py(mu) - fh - 2, &format!("<E> = {} \u{b1} {} (after burn-in)", crate::rser::fmt_sig(mu, 8), crate::rser::fmt_sig(sd, 3)), ssize, FontKind::Normal, accent, Align::Right);
+        }
+    }
+
+    /// Alt+E: open the parameter dialog with the present moduli and reference coefficients
+    fn open_params(&mut self) -> Resp {
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        let Ok(s) = &d.set else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("a minimisation step is still running".into());
+            return Resp::redraw();
+        }
+        let p = &s.par;
+        let c = Doc::ref_coefs(&s.aref);
+        let j = if self.shape < d.n_shapes() { self.shape } else { d.member_of(self.shape).unwrap_or(0) };
+        let (av, cc) = Self::present_avc(&d, j);
+        let t = d.target(j).unwrap_or(av);
+        let [a, b, cz, dd, e, f, g2] = [p.k_b, p.k_ade, p.ka, p.mu, c[0], c[1], c[2]].map(|x| crate::rser::fmt_g(x));
+        let ct = d.c_target(j).map(|x| crate::rser::fmt_g(x)).unwrap_or_default();
+        let _ = cc;
+        self.param_edit = Some(ParamEdit { vals: [a, b, cz, dd, e, f, g2, crate::rser::fmt_g(t[0]), crate::rser::fmt_g(t[1]), ct], sel: 0, fresh: true, err: None, hits: Vec::new(), member: j });
+        Resp::redraw()
+    }
+
+    /// the standard value of field i < 7 (MemRBC defaults: Params::default(), ARef_standard())
+    pub(crate) fn param_standard(i: usize) -> f64 {
+        let p = crate::geom::Params::default();
+        let c = Doc::ref_coefs(&crate::geom::aref_standard());
+        [p.k_b, p.k_ade, p.ka, p.mu, c[0], c[1], c[2]][i.min(6)]
+    }
+
+    /// present Area, Volume and C of member j
+    fn present_avc(d: &Doc, j: usize) -> ([f64; 2], f64) {
+        match d.view(j) {
+            Some(v) => ([v.energy.area, v.energy.volume], v.energy.curv),
+            None => ([f64::NAN, f64::NAN], f64::NAN),
+        }
+    }
+
+    /// Alt+PageUp / Alt+PageDown: the C target of the current member changed by `step` (from the present C if none
+    /// is set); its C constraint is on at that value (a running session continues with it)
+    fn step_c_target(&mut self, step: f64) -> Resp {
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("stop the minimisation first (Esc), then change the C target".into());
+            return Resp::redraw();
+        }
+        let j = self.shape;
+        if j >= d.n_shapes() {
+            return Resp::none();
+        }
+        let (av, cc) = Self::present_avc(&d, j);
+        let old = d.c_target(j).unwrap_or(cc);
+        let new = ((old + step) * 1e6).round() / 1e6;
+        let t = d.target(j).unwrap_or(av);
+        match d.with_targets(j, t, Some(new)) {
+            Ok(nd) => {
+                let (sh, mn) = (self.shape, self.main);
+                self.swap_doc(Arc::new(nd));
+                self.shape = sh;
+                self.main = mn;
+                self.message = Some(format!(
+                    "{}: C target {} \u{2192} {} (present C {}){} \u{2013} minimise (s, S, N) to reach it; V saves $target",
+                    d.shape_label(j),
+                    crate::rser::fmt_g(old),
+                    crate::rser::fmt_g(new),
+                    crate::rser::fmt_g(cc),
+                    if crate::c_mode() == crate::CMode::Off { "; Alt+C is off: the C constraint is not used" } else { "" }
+                ));
+                self.refresh_trace();
+            }
+            Err(e) => self.message = Some(format!("C target not changed: {e}")),
+        }
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    /// keys while the parameter dialog is open (it takes all keys)
+    fn param_key(&mut self, k: Key) -> Resp {
+        let Some(pe) = self.param_edit.as_mut() else { return Resp::none() };
+        let nf = pe.vals.len();
+        match k {
+            Key::Escape => return self.param_action(PAct::Cancel),
+            Key::Enter => return self.param_action(PAct::Apply),
+            Key::Up => {
+                pe.sel = (pe.sel + nf - 1) % nf;
+                pe.fresh = true;
+            }
+            Key::Down | Key::Tab => {
+                pe.sel = (pe.sel + 1) % nf;
+                pe.fresh = true;
+            }
+            Key::Backspace => {
+                pe.vals[pe.sel].pop();
+                pe.fresh = false;
+            }
+            Key::Delete => {
+                pe.vals[pe.sel].clear();
+                pe.fresh = false;
+            }
+            // S: the selected field to its standard value
+            Key::Char('S') => {
+                let i = pe.sel;
+                return self.param_action(PAct::Std(i));
+            }
+            Key::Char(c) if c.is_ascii_digit() || c == '.' || c == 'E' => {
+                if pe.fresh {
+                    pe.vals[pe.sel].clear();
+                }
+                pe.vals[pe.sel].push(if c == 'E' { 'e' } else { c });
+                pe.fresh = false;
+            }
+            Key::Minus | Key::Plus => {
+                if pe.fresh {
+                    pe.vals[pe.sel].clear();
+                }
+                pe.vals[pe.sel].push(if k == Key::Minus { '-' } else { '+' });
+                pe.fresh = false;
+            }
+            _ => {}
+        }
+        Resp::redraw()
+    }
+
+    /// a click into the parameter dialog: fields, "standard" buttons, all standard, apply, cancel
+    fn param_click(&mut self, x: i32, y: i32) -> Resp {
+        let Some(pe) = self.param_edit.as_ref() else { return Resp::none() };
+        let hit = pe.hits.iter().find(|h| x >= h.0 && x < h.2 && y >= h.1 && y < h.3).map(|h| h.4);
+        match hit {
+            Some(a) => self.param_action(a),
+            None => Resp::none(),
+        }
+    }
+
+    fn param_action(&mut self, a: PAct) -> Resp {
+        let Some(pe) = self.param_edit.as_mut() else { return Resp::none() };
+        match a {
+            PAct::Field(i) => {
+                pe.sel = i;
+                pe.fresh = true;
+            }
+            PAct::Std(i) if i >= 7 => {
+                let Some(d) = self.doc.clone() else { return Resp::none() };
+                let (av, cc) = Self::present_avc(&d, pe.member);
+                pe.vals[i] = crate::rser::fmt_g([av[0], av[1], cc][i - 7]);
+                pe.sel = i;
+                pe.fresh = true;
+                pe.err = None;
+            }
+            PAct::Std(i) => {
+                pe.vals[i] = crate::rser::fmt_g(Self::param_standard(i));
+                pe.sel = i;
+                pe.fresh = true;
+                pe.err = None;
+            }
+            PAct::AllStd => {
+                for i in 0..7 {
+                    pe.vals[i] = crate::rser::fmt_g(Self::param_standard(i));
+                }
+                pe.fresh = true;
+                pe.err = None;
+            }
+            PAct::Cancel => {
+                self.param_edit = None;
+                self.message = Some("parameters unchanged".into());
+            }
+            PAct::Apply => {
+                let mut v = [0.0f64; 10];
+                for (i, t) in pe.vals.iter().enumerate() {
+                    if i == 9 && t.trim().is_empty() {
+                        v[i] = f64::NAN;
+                        continue;
+                    }
+                    match t.trim().parse::<f64>() {
+                        Ok(x) if x.is_finite() => v[i] = x,
+                        _ => {
+                            pe.err = Some(format!("{}: \"{}\" is not a number", PARAM_FIELDS[i].0, t));
+                            pe.sel = i;
+                            return Resp::redraw();
+                        }
+                    }
+                }
+                let Some(d) = self.doc.clone() else { return Resp::none() };
+                let j = pe.member;
+                // the targets first (they do not change the energies), then the parameters
+                let (av, _) = Self::present_avc(&d, j);
+                let tnew = [v[7], v[8]];
+                let cnew = if v[9].is_nan() { None } else { Some(v[9]) };
+                let tchanged = d.target(j).unwrap_or(av) != tnew || d.c_target(j) != cnew;
+                let (d, tmsg) = if tchanged && j < d.n_shapes() {
+                    match d.with_targets(j, tnew, cnew) {
+                        Ok(nd) => (Arc::new(nd), format!("targets of member {}: A {} V {}{}", j + 1, crate::rser::fmt_g(tnew[0]), crate::rser::fmt_g(tnew[1]), cnew.map(|c| format!(" C {}", crate::rser::fmt_g(c))).unwrap_or_else(|| ", no C target".into()))),
+                        Err(e) if e == "nothing changed" => (d, String::new()),
+                        Err(e) => {
+                            pe.err = Some(e);
+                            return Resp::redraw();
+                        }
+                    }
+                } else {
+                    (d, String::new())
+                };
+                let pres = d.with_params([v[0], v[1], v[2], v[3]], [v[4], v[5], v[6]]);
+                if let (Err(e), false) = (&pres, tmsg.is_empty()) {
+                    if e == "nothing changed" {
+                        let (sh, mn) = (self.shape, self.main);
+                        self.swap_doc(d);
+                        self.shape = sh;
+                        self.main = mn;
+                        self.param_edit = None;
+                        self.message = Some(format!("{tmsg} \u{2013} minimise to reach them; V saves $target"));
+                        println!("{}", self.message.as_deref().unwrap_or(""));
+                        self.refresh_trace();
+                        return Resp { redraw: true, title: true, ..Default::default() };
+                    }
+                }
+                match pres {
+                    Ok(nd) => {
+                        let refch = nd.ref_new && !d.ref_new || Doc::ref_coefs(&nd.set.as_ref().unwrap().aref) != d.set.as_ref().map(|s| Doc::ref_coefs(&s.aref)).unwrap_or_default();
+                        let (sh, mn) = (self.shape, self.main);
+                        self.swap_doc(Arc::new(nd));
+                        self.shape = sh;
+                        self.main = mn;
+                        self.param_edit = None;
+                        self.ref_cache_clear();
+                        let note = self.doc.as_ref().and_then(|d| d.set.as_ref().ok().and_then(|s| s.info.notes.last().cloned())).unwrap_or_default();
+                        self.message = Some(format!("{note}{} \u{2013} energies recomputed; V saves $par{}{}", if tmsg.is_empty() { String::new() } else { format!("; {tmsg}") }, if refch { " and $ref" } else { "" }, if tmsg.is_empty() { "" } else { " and $target" }));
+                        println!("{}", self.message.as_deref().unwrap_or(""));
+                        self.start_prefetch();
+                        self.ensure_grad();
+                        self.refresh_trace();
+                        return Resp { redraw: true, title: true, ..Default::default() };
+                    }
+                    Err(e) if e == "nothing changed" => {
+                        self.param_edit = None;
+                        self.message = Some("parameters unchanged".into());
+                    }
+                    Err(e) => pe.err = Some(e),
+                }
+            }
+        }
+        Resp::redraw()
+    }
+
+    fn ref_cache_clear(&mut self) {
+        self.scatter_cache = None;
+        self.spectrum_cache = None;
+    }
+
     fn run_string(&mut self, new: bool, iters: usize) -> Resp {
         self.run_string_mode(if new { 1 } else { 0 }, iters)
     }
@@ -1651,7 +2135,10 @@ impl View {
     fn gif_path(&self, d: &Doc, with_plot: bool) -> PathBuf {
         let base = d.tagged_path(&self.path.clone().unwrap_or_else(|| PathBuf::from(&d.name)));
         let stem = base.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "chain".into());
-        let suffix = if with_plot { "sweep-plot" } else { "sweep" };
+        let suffix = match self.traj_member {
+            Some(m) => format!("langevin-member{}{}", m + 1, if with_plot { "-plot" } else { "" }),
+            None => (if with_plot { "sweep-plot" } else { "sweep" }).to_string(),
+        };
         let mut out = base.with_file_name(format!("{stem}-{suffix}.gif"));
         let mut k = 2;
         while out.exists() {
@@ -1663,20 +2150,33 @@ impl View {
 
     /// Ctrl+L (3D only) / Ctrl+Shift+L (3D and plot): show the sweep of the GIF in the window, frame by frame at
     /// the GIF's speed, without writing anything; Esc stops
+    /// frames of Ctrl+L / Ctrl+M: the recorded trajectory of the current member (Langevin snapshots, $LCh) when
+    /// the Langevin plot is shown or a trajectory snapshot is selected; otherwise the sweep over the members
+    fn frame_seq(&self, d: &Doc) -> (Vec<usize>, Option<usize>) {
+        if self.show_langevin || self.shape >= d.n_shapes() {
+            let tr = d.trajectory(self.shape);
+            if tr.len() >= 2 {
+                return (tr.iter().map(|x| x.0).collect(), d.member_of(self.shape));
+            }
+        }
+        (Self::sweep(d.n_shapes()), None)
+    }
+
     fn start_dry(&mut self, with_plot: bool) -> Resp {
         let Some(d) = self.doc.clone() else { return Resp::none() };
-        let seq = Self::sweep(d.n_shapes());
+        let (seq, traj) = self.frame_seq(&d);
         if seq.is_empty() || self.min_busy {
-            self.message = Some(if self.min_busy { "a minimisation step is still running".into() } else { "a sweep needs a chain of at least 2 members".into() });
+            self.message = Some(if self.min_busy { "a minimisation step is still running".into() } else { "a sweep needs a chain of at least 2 members, or a recorded trajectory (Langevin)".into() });
             return Resp::redraw();
         }
+        self.traj_member = traj;
         let saved = (self.shape, self.main, self.show_profile);
         self.playing = false;
         self.message = None;
         if !with_plot {
             self.show_profile = false;
         }
-        println!("dry run of the GIF sweep: {} frames ({} ms each){} \u{2013} Ctrl+{}M writes {}", seq.len(), PLAY_MS, if with_plot { ", with the plot" } else { ", 3D only" }, if with_plot { "Shift+" } else { "" }, self.gif_path(&d, with_plot).display());
+        println!("dry run of the GIF {}: {} frames ({} ms each){} \u{2013} Ctrl+{}M writes {}", if traj.is_some() { "trajectory" } else { "sweep" }, seq.len(), PLAY_MS, if with_plot { ", with the plot" } else { ", 3D only" }, if with_plot { "Shift+" } else { "" }, self.gif_path(&d, with_plot).display());
         self.shape = seq[0];
         self.main = self.shape;
         self.sweeping = true;
@@ -1686,6 +2186,7 @@ impl View {
 
     fn end_dry(&mut self, saved: (usize, usize, bool), frames: usize) {
         self.sweeping = false;
+        self.traj_member = None;
         self.shape = saved.0;
         self.main = saved.1;
         self.show_profile = saved.2;
@@ -1698,14 +2199,18 @@ impl View {
     fn make_gif(&mut self, with_plot: bool) -> Resp {
         let Some(d) = self.doc.clone() else { return Resp::none() };
         let n = d.n_shapes();
-        let seq = Self::sweep(n);
+        let (seq, traj) = self.frame_seq(&d);
         if seq.is_empty() || self.min_busy {
-            self.message = Some(if self.min_busy { "a minimisation step is still running".into() } else { "a sweep needs a chain of at least 2 members".into() });
+            self.message = Some(if self.min_busy { "a minimisation step is still running".into() } else { "a sweep needs a chain of at least 2 members, or a recorded trajectory (Langevin)".into() });
             return Resp::redraw();
         }
+        self.traj_member = traj;
         let out = self.gif_path(&d, with_plot);
-        // all members computed first (the plot shows every member)
+        // all members (or frames) computed first (the plot shows every member)
         for j in 0..n {
+            d.view(j);
+        }
+        for &j in &seq {
             d.view(j);
         }
         let saved = (self.shape, self.main, self.show_profile, self.message.take(), self.playing);
@@ -1722,6 +2227,7 @@ impl View {
             frames.push(self.paint(w, h).px);
         }
         self.sweeping = false;
+        self.traj_member = None;
         self.shape = saved.0;
         self.main = saved.1;
         self.show_profile = saved.2;
@@ -1859,6 +2365,10 @@ impl View {
     // ---- input ----------------------------------------------------------------------------------------
 
     pub fn mouse_down(&mut self, b: Button, x: i32, y: i32, m: Mods) -> Resp {
+        // the parameter dialog (Alt+E) takes the clicks while open
+        if self.param_edit.is_some() {
+            return if b == Button::Left { self.param_click(x, y) } else { Resp::none() };
+        }
         if b == Button::Left {
             if let Some((px0, py0, px1, py1)) = self.profile {
                 if y >= py0 - 20 && y <= py1 + 20 && x >= px0 - 20 && x <= px1 + 20 {
@@ -1921,6 +2431,10 @@ impl View {
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> Resp {
+        // parameter dialog (Alt+E): takes all keys while open
+        if self.param_edit.is_some() {
+            return self.param_key(k);
+        }
         // keyboard help (Alt+H): Alt+H / Esc close it, arrows and PgUp / PgDn / Home scroll; other keys act as usual
         if k == Key::Char('H') && m.alt && !m.ctrl {
             self.show_help = !self.show_help;
@@ -2020,6 +2534,11 @@ impl View {
             }
             Key::Left if m.shift => self.step_la(-1),
             Key::Right if m.shift => self.step_la(1),
+            // Alt+PageUp / Alt+PageDown: C target of the member +- 0.1 (Shift +- 0.01); the C constraint is on for it
+            Key::PageUp | Key::PageDown if m.alt => {
+                let step = if m.shift { 0.01 } else { 0.1 } * count as f64 * if k == Key::PageUp { 1.0 } else { -1.0 };
+                self.step_c_target(step)
+            }
             Key::Left | Key::PageUp => self.set_shape(self.main as isize - if self.shape >= self.n() { 0 } else { 1 }),
             Key::Right | Key::PageDown => self.set_shape(self.main as isize + if self.shape >= self.n() { 0 } else { 1 }),
             Key::Home => self.set_shape(0),
@@ -2072,7 +2591,7 @@ impl View {
             Key::Plus => self.wheel(1.0),
             Key::Minus => self.wheel(-1.0),
             // Esc does not close the window (Ctrl+Q does)
-            Key::Escape => Resp::none(),
+            Key::Escape | Key::Enter | Key::Backspace | Key::Tab => Resp::none(),
             Key::Char(c) => match c {
                 // Shift+Ctrl+F: insert the standard SEN reference into a chain without one
                 'F' if m.ctrl && m.shift => self.insert_reference(),
@@ -2150,6 +2669,25 @@ impl View {
                     self.refresh_trace();
                     Resp::redraw()
                 }
+                // Langevin / MALA: Ctrl+J run (count = steps, default 1000), Alt+J MALA <-> ULA, Shift+J plot on / off
+                'J' if m.ctrl => self.run_langevin(if self.rep_given { count as usize } else { 1000 }),
+                'J' if m.alt => {
+                    self.lang_set.mala = !self.lang_set.mala;
+                    self.message = Some(if self.lang_set.mala {
+                        "Langevin: MALA (Metropolis test, exact sampling; default)   Ctrl+J runs, Alt+J: unadjusted".into()
+                    } else {
+                        "Langevin: unadjusted (ULA, every step taken; O(dt) bias)   Ctrl+J runs, Alt+J: MALA".into()
+                    });
+                    println!("{}", self.message.as_deref().unwrap_or(""));
+                    Resp::redraw()
+                }
+                'J' if m.shift => {
+                    self.show_langevin = !self.show_langevin && self.lang_hist.lock().unwrap().is_some();
+                    if self.show_langevin {
+                        self.show_profile = true;
+                    }
+                    Resp::redraw()
+                }
                 // Alt+P: mixed precision of the minimisers (float32 basis tables, float64 sums) on / off
                 'P' if m.alt => {
                     let on = !crate::geom::precision_mixed();
@@ -2191,6 +2729,7 @@ impl View {
                 }
                 'Z' if m.ctrl => self.min_undo(),
                 'E' if m.ctrl => self.export_coef(),
+                'E' if m.alt => self.open_params(),
                 'S' if m.ctrl && m.shift => self.save_png(),
                 'S' if m.ctrl => self.toggle_regions(1),
                 // Ctrl+K: new string from the end members; Ctrl+Shift+K: continue the string (count: iterations)
@@ -2294,7 +2833,7 @@ impl View {
         let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && (t.1.len() > 1 || self.min_busy)) && !(self.prefer_profile && n > 1);
         // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones);
         // the |Gp| monitor is always shown while a minimisation runs
-        let plot_rect: Option<(i32, i32, i32, i32)> = if self.show_spectrum || ((self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace)) {
+        let plot_rect: Option<(i32, i32, i32, i32)> = if self.show_spectrum || (self.show_langevin && self.show_profile) || ((self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace)) {
             if wi >= 520 && hi >= 220 {
                 let pw = ((wi as f32 * self.plot_frac) as i32).clamp(160.min(wi - 160), (wi - 160).max(160));
                 Some((wi - pw, 0, pw, hi))
@@ -2386,6 +2925,8 @@ impl View {
         if let (Some(r), Some(d)) = (plot_rect, &doc) {
             if self.show_spectrum {
                 self.draw_spectrum(&mut g, d, r, fh, dark);
+            } else if self.show_langevin && self.lang_hist.lock().unwrap().is_some() {
+                self.draw_langevin(&mut g, d, r, fh, dark);
             } else if has_trace {
                 self.draw_trace(&mut g, d, r, fh, dark);
             } else {
@@ -2458,13 +2999,17 @@ impl View {
                                     }
                                 }
                                 if set.n_la > 0 {
-                                    lines.push(format!("Shift+\u{2190}\u{2192}: {} coefficient snapshots in $LA", set.n_la));
+                                    lines.push(format!("Shift+\u{2190}\u{2192}: {} snapshots ($LA / $LCh / Langevin runs)", set.n_la));
                                 }
                                 match (crate::c_mode(), d.fix_c(self.shape)) {
                                     (crate::CMode::Auto, true) => lines.push("minimisation constraints: Area, Volume and C (inner frame, equal C0)   Alt+C".into()),
                                     (crate::CMode::On, _) => lines.push("minimisation constraints: Area, Volume and C (Alt+C: on)".into()),
                                     (crate::CMode::Off, _) => lines.push("minimisation constraints: Area and Volume (Alt+C: C constraint off)".into()),
                                     _ => {}
+                                }
+                                if let Some(ct) = d.c_target(self.shape) {
+                                    let t = d.target(self.shape).map(|t| format!("A {} V {} ", crate::rser::fmt_g(t[0]), crate::rser::fmt_g(t[1]))).unwrap_or_default();
+                                    lines.push(format!("targets: {t}C {}   (Alt+PageUp / PageDown: C \u{b1} 0.1, with Shift \u{b1} 0.01; Alt+E)", crate::rser::fmt_g(ct)));
                                 }
                                 if let Some((_, tr)) = self.trace_cache.as_ref().filter(|t| t.0 == self.shape) {
                                     if let Some(r) = tr.last() {
@@ -2540,6 +3085,23 @@ impl View {
             };
             let hint = if text_width(long, ssize, FontKind::Normal) + 20 > vw { short } else { long };
             text(&mut g, 10, vh - fh - 4, hint, ssize, FontKind::Normal, if dark { 0xA0A0A0 } else { 0x707070 }, Align::Left);
+        }
+        // countdown to the next snapshot while a computation runs (and the last snapshot)
+        if self.min_busy && self.top_level {
+            if let Some(m) = crate::autosave::minutes_left() {
+                let t = format!("next snapshot in {:.0} min of computation", m.ceil());
+                let col = if dark { 0xA0A0A0 } else { 0x707070 };
+                let x = if plot_rect.map_or(false, |r| r.0 > 0) { plot_rect.unwrap().0 - 10 } else { wi - 10 };
+                text(&mut g, x, hi - 2 * fh - 10, &t, ssize, FontKind::Normal, col, Align::Right);
+                if let Some(l) = crate::autosave::last() {
+                    let short = l.rsplit_once('(').map(|x| format!("last snapshot ({}", x.1)).unwrap_or(l);
+                    text(&mut g, x, hi - 3 * fh - 14, &short, ssize, FontKind::Normal, col, Align::Right);
+                }
+            }
+        }
+        if let Some(mut pe) = self.param_edit.take() {
+            draw_params(&mut g, &mut pe, self.doc.as_deref(), dark, small);
+            self.param_edit = Some(pe);
         }
         if self.show_help {
             self.help_scroll = draw_help(&mut g, self.help_scroll, dark, small);
@@ -3398,11 +3960,22 @@ pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+0 / 1 / 4", "Sobolev weights: power 0 / 1 / 2"),
             ("Ctrl+2 / Ctrl+Shift+2", "Hessian weights per (l, m) / per l"),
             ("Ctrl+3", "physical weights"),
+            ("Alt+E", "moduli, reference, A / V / C targets"),
+            ("Alt+PgUp / PgDn (+Shift)", "C target \u{b1} 0.1 (\u{b1} 0.01)"),
             ("Ctrl+G", "grid: Fibonacci \u{2194} Gauss\u{2013}Legendre"),
             ("Alt+C", "C constraint: auto \u{2192} off \u{2192} on"),
             ("Alt+P", "mixed precision on / off"),
             ("Alt+\u{2191} \u{2193} (+Shift)", "C0 \u{b1} 0.1 (\u{b1} 0.01)"),
             ("Ctrl+U", "rotate parameter sphere (arrows)"),
+        ],
+    ),
+    (
+        "Langevin / MALA",
+        &[
+            ("Ctrl+J", "run (count = steps, default 1000)"),
+            ("Alt+J", "MALA \u{2194} unadjusted Langevin"),
+            ("Shift+J", "E-over-steps plot on / off"),
+            ("Ctrl+L / Ctrl+M", "with the plot on: trajectory of the member"),
         ],
     ),
     (
@@ -3433,7 +4006,7 @@ pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+E", "coefficients as .rds"),
             ("Ctrl+Shift+S", "PNG"),
             ("Alt+O / Alt+Shift+O", ".obj: Fibonacci / Gauss\u{2013}Legendre"),
-            ("Ctrl+M / Ctrl+Shift+M", "GIF sweep: 3D / with plot"),
+            ("Ctrl+M / Ctrl+Shift+M", "GIF: 3D / with plot (members, or trajectory)"),
             ("Ctrl+L / Ctrl+Shift+L", "GIF dry run"),
             ("C", "copy the info to the clipboard"),
             ("Ctrl+Q", "quit"),
@@ -3531,3 +4104,118 @@ fn draw_help(g: &mut Image, scroll: i32, dark: bool, small: bool) -> i32 {
     scroll
 }
 
+/// fields of the parameter dialog (Alt+E): name, description
+const PARAM_FIELDS: [(&str, &str); 10] = [
+    ("K_b", "bending modulus (aJ)"),
+    ("K_ADE", "area-difference elasticity (aJ)"),
+    ("Ka", "area-stretch modulus of the SEN (aJ/\u{b5}m\u{b2})"),
+    ("mu", "shear modulus of the SEN (aJ/\u{b5}m\u{b2})"),
+    ("ref x", "x coefficient of ARef (l = 1)"),
+    ("ref y", "y coefficient of ARef (l = 1)"),
+    ("ref z", "z coefficient of ARef (l = 1)"),
+    ("A target", "Area constraint target"),
+    ("V target", "Volume constraint target"),
+    ("C target", "C constraint target (empty: none, C follows Alt+C)"),
+];
+
+/// actions of the parameter dialog (keys and mouse)
+#[derive(Clone, Copy, Debug)]
+enum PAct {
+    Field(usize),
+    Std(usize),
+    AllStd,
+    Apply,
+    Cancel,
+}
+
+/// state of the parameter dialog: the texts of the fields, the selected field, whether typing replaces the text,
+/// an error, and the clickable rectangles of the last drawing
+#[derive(Clone, Debug)]
+pub struct ParamEdit {
+    vals: [String; 10],
+    sel: usize,
+    fresh: bool,
+    err: Option<String>,
+    hits: Vec<(i32, i32, i32, i32, PAct)>,
+    /// the member whose targets are edited
+    member: usize,
+}
+
+/// a button: frame and centred label; returns its rectangle
+fn button(g: &mut Image, x: i32, y: i32, label: &str, size: f32, fg: u32, bg: u32, border: u32) -> (i32, i32, i32, i32) {
+    let w = text_width(label, size, FontKind::Normal) + 16;
+    let h = size as i32 + 10;
+    blend_rect(g, x, y, x + w, y + h, bg, 1.0);
+    frame(g, x, y, x + w - 1, y + h - 1, border, 1);
+    text(g, x + w / 2, y + 4, label, size, FontKind::Normal, fg, Align::Center);
+    (x, y, x + w, y + h)
+}
+
+/// the parameter dialog (Alt+E) over the window; records the clickable areas in `pe.hits`
+fn draw_params(g: &mut Image, pe: &mut ParamEdit, d: Option<&Doc>, dark: bool, small: bool) {
+    let (w, h) = (g.w as i32, g.h as i32);
+    let (fg, dim, accent, bg, field_bg, sel_bg, btn_bg) = if dark { (0xF0F0F0u32, 0xA0A0A8u32, 0x90C0FFu32, 0x202024u32, 0x303036u32, 0x2A4060u32, 0x34343C) } else { (0x202020u32, 0x606068u32, 0x305090u32, 0xFFFFFFu32, 0xF0F0F4u32, 0xDCE6F8u32, 0xEAEAF0) };
+    let fh = if small { 13 } else { 15 };
+    let (fs, hs, ss) = (fh as f32, (fh + 2) as f32, (fh - 2) as f32);
+    let lh = fh + 14;
+    let sen = d.and_then(|d| d.set.as_ref().ok()).map_or(false, |s| s.sen);
+    let nf = PARAM_FIELDS.len() as i32;
+    let bw = (w - 32).min(880).max(240);
+    let bh = (nf + 6) * lh + 12;
+    let (x0, y0) = ((w - bw) / 2, ((h - bh) / 2).max(8));
+    pe.hits.clear();
+    blend_rect(g, 0, 0, w, h, if dark { 0x000000 } else { 0x808080 }, 0.35);
+    blend_rect(g, x0, y0, x0 + bw, y0 + bh, bg, 1.0);
+    frame(g, x0, y0, x0 + bw - 1, y0 + bh - 1, accent, 1);
+    text(g, x0 + 16, y0 + 12, "Elastic parameters and SEN reference", hs, FontKind::Bold, fg, Align::Left);
+    let kw = 84;
+    let fw = 130;
+    for (i, (name, desc)) in PARAM_FIELDS.iter().enumerate() {
+        let y = y0 + 12 + lh + 8 + i as i32 * lh + if i >= 7 { 16 } else if i >= 4 { 8 } else { 0 };
+        text(g, x0 + 16 + kw, y + 4, name, fs, FontKind::Bold, fg, Align::Right);
+        let fx = x0 + 16 + kw + 12;
+        blend_rect(g, fx, y, fx + fw, y + lh - 6, if i == pe.sel { sel_bg } else { field_bg }, 1.0);
+        if i == pe.sel {
+            frame(g, fx, y, fx + fw - 1, y + lh - 7, accent, 1);
+        }
+        pe.hits.push((fx, y, fx + fw, y + lh - 6, PAct::Field(i)));
+        let t = &pe.vals[i];
+        text(g, fx + 6, y + 4, t, fs, FontKind::Mono, fg, Align::Left);
+        if i == pe.sel {
+            let cx = fx + 6 + text_width(t, fs, FontKind::Mono) + 1;
+            for yy in y + 3..y + lh - 9 {
+                put(g, cx, yy, fg);
+            }
+        }
+        let r = button(g, fx + fw + 8, y - 1, if i >= 7 { "present" } else { "standard" }, ss, fg, btn_bg, if dark { 0x606068 } else { 0xA0A0A8 });
+        pe.hits.push((r.0, r.1, r.2, r.3, PAct::Std(i)));
+        let mut dsc = if i >= 7 {
+            let (av, cc) = d.map(|d| View::present_avc(d, pe.member)).unwrap_or(([f64::NAN; 2], f64::NAN));
+            format!("{desc}, member {}  (present {})", pe.member + 1, crate::rser::fmt_g([av[0], av[1], cc][i - 7]))
+        } else {
+            format!("{desc}  (standard {})", crate::rser::fmt_g(View::param_standard(i)))
+        };
+        if (4..7).contains(&i) {
+            dsc = match t.trim().parse::<f64>() {
+                Ok(v) if sen => format!("{desc}: semi-axis {:.4} \u{b5}m  (standard {})", v * 0.488602511902919, crate::rser::fmt_g(View::param_standard(i))),
+                _ if !sen => "no SEN reference (Shift+Ctrl+F inserts one)".into(),
+                _ => desc.to_string(),
+            };
+        }
+        text(g, r.2 + 10, y + 4, &dsc, ss, FontKind::Normal, dim, Align::Left);
+    }
+    let yb = y0 + 12 + lh + 8 + nf * lh + 22;
+    if let Some(e) = &pe.err {
+        text(g, x0 + 16, yb, e, fs, FontKind::Normal, 0xD03020, Align::Left);
+    }
+    let by = yb + lh;
+    let border = if dark { 0x606068 } else { 0xA0A0A8 };
+    let r = button(g, x0 + 16, by, "all standard", ss, fg, btn_bg, border);
+    pe.hits.push((r.0, r.1, r.2, r.3, PAct::AllStd));
+    let r2 = button(g, x0 + bw - 16 - 120, by, "Cancel (Esc)", ss, fg, btn_bg, border);
+    pe.hits.push((r2.0, r2.1, r2.2, r2.3, PAct::Cancel));
+    let r3 = button(g, r2.0 - 12 - 120, by, "Apply (Enter)", ss, fg, sel_bg, accent);
+    pe.hits.push((r3.0, r3.1, r3.2, r3.3, PAct::Apply));
+    text(g, x0 + 16, by + lh + 4, "\u{2191} \u{2193} Tab: field \u{b7} digits . - E: number \u{b7} Backspace, Del \u{b7} S: standard value of the selected field", ss, FontKind::Normal, dim, Align::Left);
+    text(g, x0 + 16, by + 2 * lh - 2, "Enter / Apply: energies and the SEN reference (from the new ARef) recomputed \u{b7} Esc / Cancel: unchanged", ss, FontKind::Normal, dim, Align::Left);
+}

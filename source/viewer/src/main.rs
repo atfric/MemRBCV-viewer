@@ -70,6 +70,24 @@ options
                      projected gradient (simplified string method, as StringTrans(ortho_proj = FALSE)); key Alt+K
   --fix-c auto|on|off  C constraint of the minimisation (s, S, n, N): auto (default) for the inner members of a
                      chain with equal C0 (not strings), on for every member, off never; key Alt+C (cycles)
+  --snapshot-hours H  after every H hours of computation (minimisation steps, string iterations, Langevin runs;
+                     default 3, 0: off) the whole object is written to <file>-snapshot.qs2 (overwritten each time);
+                     the window shows a countdown in minutes while it computes
+  --langevin N[,dt]  Langevin dynamics / MALA (default) on all members, each an independent chain at its C0 and
+                     kT (--temperature), N steps: y = x - dt S grad W + sqrt(2 kT dt) S^(1/2) xi with the Sobolev
+                     weights S and the penalty energy W = E + rho ((A - A_t)^2 + (V - V_t)^2) of MMC() (rho =
+                     $par$rho); dt default 0.0065^2 / (96 kT), the MMC-equivalent step (power-1 weights). Writes
+                     <file>-langevin.qs2 (or --save-object FILE) with $Langevin (as $MMC) and the snapshots in $LCh.
+                     A file STOP_LANGEVIN.txt in the working directory stops the run. Key Ctrl+J in the window
+  --mala on|off      Metropolis test of the Langevin steps (default on; off: unadjusted Langevin, O(dt) bias)
+  --seed S           random seed (default 1; each member has its own stream)
+  --langevin-burnin B  steps without samples (default N / 10); MALA adapts dt in them towards 57.4 % acceptance
+                     (--langevin-adapt off: fixed dt)
+  --langevin-snap K  snapshot of all members every K steps into $LCh (default N / 100, i.e. 100 snapshots; 0: none)
+  --langevin-sample K  record A, V, C, E, W every K steps (default 1)
+  --langevin-precond auto|plain  auto (default): mobility along the Area / Volume penalty normals reduced to the
+                     stiffness of the shape modes (allows ~1000x larger steps); plain: Sobolev weights only
+  --rho X            penalty factor instead of $par$rho
   --precision double|mixed[:G]  double (default): all evaluations in float64. mixed: the steps of s, S and the
                      string iterations use float32 basis tables (sums, energies, constraints in float64) while |Gp|
                      (string images: |g_perp|) is above G (default 1e-3), then float64; Newton, recorded and saved
@@ -145,6 +163,11 @@ pub struct Opts {
     pub grad: bool,
     pub str_depth: Option<usize>,
     pub png: Option<PathBuf>,
+    /// --langevin N[,dt] and its settings
+    pub langevin: Option<usize>,
+    pub lset: memrbcv_core::langevin::Settings,
+    /// --langevin-snap given (else every N / 100 steps)
+    pub lsnap: bool,
     /// --obj fib|gls FILE
     pub obj: Option<(bool, PathBuf)>,
     pub size: (usize, usize),
@@ -175,7 +198,7 @@ pub struct Opts {
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, obj: None, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, obj: None, langevin: None, lset: Default::default(), lsnap: false, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -246,6 +269,45 @@ fn parse_args() -> Result<Opts, String> {
             "--keep" => o.keep = Some(val(&mut i)?),
             "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
             "--other-grid" => o.other_grid = true,
+            "--langevin" => {
+                let v = val(&mut i)?;
+                let e = "--langevin N[,dt] (N steps; dt the start step, default the MMC-equivalent 0.0065^2 / (96 kT))";
+                let (a, b) = v.split_once(',').map_or((v.as_str(), None), |(a, b)| (a, Some(b)));
+                o.langevin = Some(a.parse().ok().filter(|n: &usize| *n > 0).ok_or(e)?);
+                if let Some(b) = b {
+                    o.lset.dt = b.parse().ok().filter(|x: &f64| *x > 0.0).ok_or(e)?;
+                }
+            }
+            "--mala" => {
+                o.lset.mala = match val(&mut i)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--mala on|off".into()),
+                }
+            }
+            "--seed" => o.lset.seed = val(&mut i)?.parse().map_err(|_| "--seed S (integer)")?,
+            "--langevin-burnin" => o.lset.burnin = Some(val(&mut i)?.parse().map_err(|_| "--langevin-burnin B (steps)")?),
+            "--langevin-snap" => {
+                o.lset.snap_every = val(&mut i)?.parse().map_err(|_| "--langevin-snap K (steps between $LCh snapshots; 0: none)")?;
+                o.lsnap = true;
+            }
+            "--langevin-sample" => o.lset.sample_every = val(&mut i)?.parse::<usize>().ok().filter(|k| *k > 0).ok_or("--langevin-sample K (steps between samples)")?,
+            "--langevin-adapt" => {
+                o.lset.adapt = match val(&mut i)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--langevin-adapt on|off".into()),
+                }
+            }
+            "--langevin-precond" => {
+                o.lset.mobility_c = match val(&mut i)?.as_str() {
+                    "auto" => None,
+                    "plain" => Some(1.0),
+                    _ => return Err("--langevin-precond auto|plain".into()),
+                }
+            }
+            "--rho" => o.lset.rho = Some(val(&mut i)?.parse::<f64>().ok().filter(|x| *x >= 0.0).ok_or("--rho X (penalty factor of the Area / Volume constraints)")?),
+            "--snapshot-hours" => memrbcv_core::autosave::set_interval_hours(val(&mut i)?.parse::<f64>().ok().filter(|x| *x >= 0.0).ok_or("--snapshot-hours H (hours of computation between snapshots; 0: none)")?),
             "--fix-c" => memrbcv_core::set_c_mode(memrbcv_core::CMode::parse(&val(&mut i)?).ok_or("--fix-c auto|on|off")?),
             "--precision" => {
                 let v = val(&mut i)?;
@@ -436,6 +498,8 @@ fn run() -> i32 {
         }
     };
     let mut doc = doc;
+    // snapshots after every few hours of computation, next to the input file
+    memrbcv_core::autosave::set_base(Some(file.clone()));
     // several files: one chain, the members of each further file appended in order
     for f in &o.more_files {
         let other = match Doc::from_path(f) {
@@ -535,6 +599,9 @@ fn run() -> i32 {
             }
         }
     }
+    if let Some(n) = o.langevin {
+        return langevin_process(&doc, &file, n, &o);
+    }
     if let Some((iters, new)) = o.string {
         return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol, o.hsteps, &o);
     }
@@ -624,6 +691,7 @@ fn run() -> i32 {
                 }
                 Op::Step(count, k) => {
                     let quiet = |_: &str| {};
+                    let _work = memrbcv_core::autosave::Work::new();
                     let mut ses = ses_arc.lock().unwrap();
                     for _ in 0..count {
                         if ses.converged() {
@@ -638,6 +706,13 @@ fn run() -> i32 {
                         };
                         record_tips(&doc, j, &mut ses);
                         pr(&r);
+                        // snapshot after every few hours of computation (with the session unlocked)
+                        if memrbcv_core::autosave::due() {
+                            doc.set_coef(j, Some(ses.a.clone()));
+                            drop(ses);
+                            doc.autosave_if_due();
+                            ses = ses_arc.lock().unwrap();
+                        }
                     }
                 }
             }
@@ -942,6 +1017,7 @@ fn overall_process(doc0: &Arc<Doc>, file: &std::path::Path, cmd: &str) -> i32 {
 /// one stage of the overall process: the step groups on every member, a checkpoint save after each
 fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u64, char)], out: &std::path::Path) -> Result<(), i32> {
     let n = doc.n_shapes();
+    let _work = memrbcv_core::autosave::Work::new();
     let mut summary: Vec<String> = Vec::new();
     for j in 0..n {
         let Some(ses_arc) = doc.session(j) else { continue };
@@ -976,7 +1052,14 @@ fn run_stage(doc: &Arc<Doc>, mm: &memrbcv_core::minimize::MinModel, stage: &[(u6
                     record_tips(doc, j, &mut ses);
                 }
                 if i % every == 0 || i == count {
-                    println!("  {k} {i:>6}/{count}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:>7.1}s  {}", r.e_es, r.gpn, r.cmax, t0.elapsed().as_secs_f64(), r.info);
+                    let cd = memrbcv_core::autosave::countdown();
+                    println!("  {k} {i:>6}/{count}  E/Es {:.10}  |Gp| {:.4e}  max|c| {:.2e}  {:>7.1}s  {}{}", r.e_es, r.gpn, r.cmax, t0.elapsed().as_secs_f64(), r.info, if cd.is_empty() { String::new() } else { format!("  ({cd})") });
+                }
+                if memrbcv_core::autosave::due() {
+                    doc.set_coef(j, Some(ses.a.clone()));
+                    drop(ses);
+                    doc.autosave_if_due();
+                    ses = ses_arc.lock().unwrap();
                 }
                 if !r.e_es.is_finite() || !r.gpn.is_finite() {
                     eprintln!("  non-finite energy or gradient: stopping this member");
@@ -1227,6 +1310,10 @@ fn string_work(doc: Arc<Doc>, file: &std::path::Path, iters: usize, new: bool, n
             if r.converged { "  CONVERGED" } else { "" },
             t0.elapsed().as_secs_f64()
         );
+        let cd = memrbcv_core::autosave::countdown();
+        if !cd.is_empty() && r.iterations % 10 == 0 {
+            println!("  ({cd})");
+        }
     };
     let mut doc = doc;
     let mut r = None;
@@ -1418,5 +1505,94 @@ mod term_key {
     pub fn pause() {}
     pub fn resume() {}
     pub fn stop() {}
+}
+
+/// --langevin N: Langevin / MALA run on all members; progress, a summary per member, the result saved
+fn langevin_process(doc: &Arc<Doc>, file: &std::path::Path, steps: usize, o: &Opts) -> i32 {
+    let kt = memrbcv_core::string::kt_aj();
+    let mut set = o.lset.clone();
+    if !o.lsnap {
+        set.snap_every = (steps / 100).max(1);
+    }
+    let n = doc.n_shapes();
+    println!(
+        "Langevin ({}): {steps} steps on {n} member(s), kT = {kt:.6} aJ (T = {} K), seed {}, {}{}",
+        if set.mala { "MALA" } else { "unadjusted, ULA" },
+        memrbcv_core::string::temperature(),
+        set.seed,
+        doc.weights_info(),
+        if memrbcv_core::geom::precision_mixed() { ", mixed precision" } else { "" }
+    );
+    let (pi, pt) = memrbcv_core::string::parallel_layout(n);
+    println!("parallel: {pi} member(s) at a time with {pt} thread(s) each");
+    let t0 = std::time::Instant::now();
+    let every = (steps / 20).max(1);
+    let last = std::sync::atomic::AtomicUsize::new(0);
+    let after = |r: &memrbcv_core::langevin::Run| {
+        if r.step / every > last.load(std::sync::atomic::Ordering::Relaxed) / every || r.step == r.steps {
+            last.store(r.step, std::sync::atomic::Ordering::Relaxed);
+            let acc = r.acc_rate();
+            let w: Vec<f64> = r.members.iter().map(|m| m.state.w).collect();
+            println!(
+                "  step {:>8} / {}{}  acceptance {}  dt {}  W {}  {:.0} s",
+                r.step,
+                r.steps,
+                if r.step <= r.burnin { " (burn-in)" } else { "" },
+                acc.iter().map(|a| format!("{a:.2}")).collect::<Vec<_>>().join(" "),
+                r.members.iter().map(|m| format!("{:.2e}", m.dt)).collect::<Vec<_>>().join(" "),
+                w.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(" "),
+                t0.elapsed().as_secs_f64()
+            );
+            let cd = memrbcv_core::autosave::countdown();
+            if !cd.is_empty() {
+                println!("    ({cd})");
+            }
+        }
+    };
+    let stop = || std::path::Path::new("STOP_LANGEVIN.txt").exists();
+    let r = match doc.run_langevin(steps, set, 50, &after, &stop) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: --langevin: {e}");
+            return 1;
+        }
+    };
+    if r.step < r.steps {
+        println!("stopped after {} steps (STOP_LANGEVIN.txt)", r.step);
+    }
+    let (sa, sv, sc, se) = (r.stats(0), r.stats(1), r.stats(2), r.stats(3));
+    let acc = r.acc_rate();
+    println!("\nsamples after the burn-in of {} steps (mean \u{b1} sd):", r.burnin);
+    println!("member  C0        acceptance  dt          samples   E_aJ                      Area                    Volume                  C");
+    for j in 0..r.members.len() {
+        let m = &r.members[j];
+        println!(
+            "{:>6}  {:<8} {:<11.3} {:<11.3e} {:<9} {:<25} {:<23} {:<23} {}",
+            j + 1,
+            memrbcv_core::rser::fmt_g(m.c0),
+            acc[j],
+            m.dt,
+            m.samples.len(),
+            format!("{:.6} \u{b1} {:.6}", se[j].0, se[j].1),
+            format!("{:.4} \u{b1} {:.4}", sa[j].0, sa[j].1),
+            format!("{:.4} \u{b1} {:.4}", sv[j].0, sv[j].1),
+            format!("{:.4} \u{b1} {:.4}", sc[j].0, sc[j].1)
+        );
+    }
+    if acc.iter().any(|&a| a < 0.1) && r.settings.mala {
+        println!("note: acceptance below 0.1 for some members: the burn-in was too short for the start (e.g. a shape far from equilibrium); run again (dt adapts anew from the present value) or give a longer --langevin-burnin");
+    }
+    let stem = file.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "chain".into());
+    let out = o.save_object.clone().unwrap_or_else(|| file.with_file_name(format!("{stem}-langevin.qs2")));
+    match doc.save_object(&out) {
+        Ok(_) => {
+            println!("saved {} ($Langevin, {} snapshot(s) appended to $LCh)", out.display(), r.snapshots.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}: {e}", out.display());
+            1
+        }
+    }
 }
 

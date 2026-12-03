@@ -12,6 +12,8 @@ pub mod hvp;
 pub mod rwrite;
 pub mod regions;
 pub mod string;
+pub mod langevin;
+pub mod autosave;
 #[cfg(windows)]
 pub mod winview;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -169,6 +171,12 @@ pub struct Doc {
     pub orient_note: Option<String>,
     /// Shift+Ctrl+F inserted the standard SEN reference (written to $ref on saving)
     pub ref_new: bool,
+    /// elastic moduli changed in the parameter dialog (Alt+E): written into $par on saving
+    pub par_new: bool,
+    /// constraint targets edited in the viewer: written into $target on saving
+    pub targets_new: bool,
+    /// payload offsets of the $par elements (name, offset of the double)
+    par_off: Vec<(String, usize)>,
     /// the reference shape as a surface (Ctrl+F)
     ref_view: OnceLock<Arc<ShapeView>>,
     /// Ctrl+G: energies and minimisation on the other kind of grid (Fibonacci <-> Gauss-Legendre)
@@ -191,6 +199,10 @@ pub struct Doc {
     pub string_run: std::sync::Mutex<Option<string::StringRun>>,
     /// the $StringTrans of the file is outdated (a new string was set up): replaced on saving (NULL without result)
     pub replace_stringtrans: bool,
+    /// last Langevin / MALA run of this session (saved as $Langevin)
+    pub langevin: std::sync::Mutex<Option<Arc<langevin::Run>>>,
+    /// snapshots of this session's Langevin runs (appended to $LCh on saving)
+    pub lch_new: std::sync::Mutex<Vec<langevin::Snapshot>>,
     /// where the object's top-level list sits in the payload (to add / replace $spicule_tracks)
     top: Option<TopSpan>,
     /// interactive minimisation per shape (state, undo, trace)
@@ -222,6 +234,7 @@ struct ChainOff {
     target: Option<usize>,
     target_dim: Option<usize>,
     target_rows: (usize, usize, usize),
+    target_curv: Option<usize>,
     /// C0 / target present but not as plain vectors in the file (e.g. compact ALTREP), or with names
     blocked: Option<String>,
 }
@@ -300,6 +313,11 @@ impl Doc {
         };
         let nsh = set.as_ref().map(|s| s.n + s.n_la).unwrap_or(0);
         let mut source = loaded.source;
+        // payload offsets of the $par moduli (MemChain), for writing changed values back
+        let par_off: Vec<(String, usize)> = match (&set, &source) {
+            (Ok(s), Some(src)) => s.par_nodes.iter().filter_map(|(nm, node)| src.reals.get(node).map(|o| (nm.clone(), *o))).collect(),
+            _ => Vec::new(),
+        };
         let shape_off: Vec<Option<(usize, usize)>> = match (&set, &source) {
             (Ok(s), Some(src)) => s.src_nodes.iter().map(|x| x.and_then(|(node, base)| src.reals.get(&node).map(|off| (*off, base)))).collect(),
             _ => vec![None; nsh],
@@ -321,7 +339,7 @@ impl Doc {
                 if off(cn.phi_dim).is_none() {
                     blocked = Some("$phi has no plain dim attribute".into());
                 }
-                Some(ChainOff { n_file: s.n, phi, phi_dim: off(cn.phi_dim), c0: off(cn.c0), target: off(cn.target), target_dim: off(cn.target_dim), target_rows: cn.target_rows, blocked })
+                Some(ChainOff { n_file: s.n, phi, phi_dim: off(cn.phi_dim), c0: off(cn.c0), target: off(cn.target), target_dim: off(cn.target_dim), target_rows: cn.target_rows, target_curv: cn.target_curv, blocked })
             }),
             _ => None,
         };
@@ -406,11 +424,16 @@ impl Doc {
             c_constraint: no_string,
             string_run: std::sync::Mutex::new(None),
             replace_stringtrans: false,
+            langevin: std::sync::Mutex::new(None),
+            lch_new: std::sync::Mutex::new(Vec::new()),
             top,
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             sp_settings: spicules::SpiculeSettings::default(),
             orient_note: None,
             ref_new: false,
+            par_new: false,
+            targets_new: false,
+            par_off,
             ref_view: OnceLock::new(),
             grid_alt: std::sync::atomic::AtomicBool::new(false),
         };
@@ -478,7 +501,7 @@ impl Doc {
     pub fn shape_label(&self, j: usize) -> String {
         let n = self.n_shapes();
         match &self.set {
-            Ok(s) if j >= n && j - n < s.n_la => format!("$LA[[{}]]  (snapshot {} / {})", s.la_index[j - n], j - n + 1, s.n_la),
+            Ok(s) if j >= n && j - n < s.n_la => format!("{}  (snapshot {} / {})", s.la_label[j - n], j - n + 1, s.n_la),
             _ => format!("shape {} / {}", j + 1, n),
         }
     }
@@ -742,6 +765,8 @@ impl Doc {
         self.write_weights(&mut payload, src.xdr, &mut splices)?;
         self.upgrade_stringtrans(&mut payload, src.xdr, &mut splices)?;
         self.write_ref(&mut payload, src.xdr, &mut splices)?;
+        self.write_par(&mut payload, src.xdr)?;
+        self.write_targets(&mut payload, src.xdr)?;
         splices.sort_by(|a, b| b.0.cmp(&a.0));
         for (a, b, r) in splices {
             payload.splice(a..b, r);
@@ -945,6 +970,67 @@ impl Doc {
                 }
             }
         }
+        // Langevin / MALA: $Langevin (replaced) and the new snapshots, appended to $LCh. They refer to the symbols
+        // `names` and `dim` defined earlier in the stream.
+        let known = |at: usize| -> std::collections::HashMap<String, usize> {
+            let mut m = std::collections::HashMap::new();
+            if let Some(d) = top.names_sym.filter(|d| d.1 <= at) {
+                m.insert("names".to_string(), d.0);
+            }
+            if let Some(d) = top.dim_sym.filter(|d| d.1 <= at) {
+                m.insert("dim".to_string(), d.0);
+            }
+            m
+        };
+        let cannot = |what: &str| format!("{what} cannot be written into this file (the R symbols names / dim are not defined before it)");
+        if let Some(w) = self.langevin_w() {
+            match top.elem_names.iter().position(|x| x == "Langevin") {
+                Some(i) => {
+                    let e = top.list.elems[i];
+                    if e.2 != 0 {
+                        return Err("the stored $Langevin cannot be replaced (it defines R symbols)".into());
+                    }
+                    splices.push((e.0, e.1, rwrite::item_bytes(&w, xdr, &known(e.0)).ok_or_else(|| cannot("$Langevin"))?));
+                }
+                None => {
+                    appended.extend(rwrite::item_bytes(&w, xdr, &known(top.list.end)).ok_or_else(|| cannot("$Langevin"))?);
+                    new_names.push("Langevin");
+                }
+            }
+        }
+        let lch = self.lch_w();
+        if !lch.is_empty() {
+            let idx = top.elem_names.iter().position(|x| x == "LCh");
+            let existing = idx.map(|i| top.list.elems[i]).filter(|e| rd_i(payload, e.0).map_or(false, |f| f & 255 == 19));
+            match (idx, existing) {
+                (Some(_), Some(e)) => {
+                    // append to the list: new length in its header, the new entries after the old ones
+                    let flags = rd_i(payload, e.0)?;
+                    if flags & (1 << 9) != 0 {
+                        return Err("$LCh has attributes; the Langevin snapshots cannot be appended".into());
+                    }
+                    let len = rd_i(payload, e.0 + 4)?;
+                    let mut b = Vec::new();
+                    for w in &lch {
+                        b.extend(rwrite::item_bytes(w, xdr, &known(e.1)).ok_or_else(|| cannot("$LCh"))?);
+                    }
+                    let mut h = Vec::new();
+                    wi(&mut h, flags);
+                    wi(&mut h, len + lch.len() as i32);
+                    splices.push((e.0, e.0 + 8, h));
+                    splices.push((e.1, e.1, b));
+                }
+                (Some(i), None) => {
+                    // $LCh NULL: replaced by the list
+                    let e = top.list.elems[i];
+                    splices.push((e.0, e.1, rwrite::item_bytes(&rwrite::W::list(lch), xdr, &known(e.0)).ok_or_else(|| cannot("$LCh"))?));
+                }
+                (None, _) => {
+                    appended.extend(rwrite::item_bytes(&rwrite::W::list(lch), xdr, &known(top.list.end)).ok_or_else(|| cannot("$LCh"))?);
+                    new_names.push("LCh");
+                }
+            }
+        }
         if !new_names.is_empty() {
             // more list elements and names
             let nl = top.list.elems.len();
@@ -1005,6 +1091,211 @@ impl Doc {
         *d.min_model.write().unwrap() = None;
         d.ref_new = true;
         Ok(d)
+    }
+
+    /// the reference coefficients per axis: the length of each column (x, y, z) of ARef, i.e. of the l = 1
+    /// coefficients of that coordinate (for an axis-parallel ellipsoid the one non-zero coefficient); semi-axis =
+    /// coefficient x sqrt(3 / (4 pi)) = 0.4886 x coefficient
+    pub fn ref_coefs(aref: &[[f64; 3]; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|c| (0..3).map(|r| aref[r][c] * aref[r][c]).sum::<f64>().sqrt())
+    }
+
+    /// the document with other elastic moduli [K_b, K_ADE, Ka, mu] and other reference coefficients [x, y, z]
+    /// (absolute: each column of ARef rescaled to this length, its direction kept; a zero column takes the direction
+    /// of ARef_standard()); the SEN reference is recomputed from ARef, all energies are recomputed. Grid, Sobolev
+    /// weights and the minimisation sessions stay; each session gets a "Params" row (the energies jump there).
+    /// Saving writes $par and (if the reference changed) $ref.
+    pub fn with_params(&self, moduli: [f64; 4], coefs: [f64; 3]) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if moduli.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err("the moduli must be finite and >= 0".into());
+        }
+        if coefs.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
+            return Err("the reference coefficients must be > 0".into());
+        }
+        let old_c = Self::ref_coefs(&s.aref);
+        let zchange = old_c.iter().zip(&coefs).any(|(a, b)| (a - b).abs() > 1e-12 * a.abs().max(1.0));
+        if zchange && !s.sen {
+            return Err("no SEN reference to change (Shift+Ctrl+F inserts the standard one)".into());
+        }
+        let old = [s.par.k_b, s.par.k_ade, s.par.ka, s.par.mu];
+        let pchange = old.iter().zip(&moduli).any(|(a, b)| a != b);
+        if !pchange && !zchange {
+            return Err("nothing changed".into());
+        }
+        let mut ns = s.clone();
+        ns.par.k_b = moduli[0];
+        ns.par.k_ade = moduli[1];
+        ns.par.ka = moduli[2];
+        ns.par.mu = moduli[3];
+        if zchange {
+            let std = geom::aref_standard();
+            let std_c = Self::ref_coefs(&std);
+            for c in 0..3 {
+                if old_c[c] > 0.0 {
+                    let f = coefs[c] / old_c[c];
+                    for r in 0..3 {
+                        ns.aref[r][c] *= f;
+                    }
+                } else {
+                    for r in 0..3 {
+                        ns.aref[r][c] = std[r][c] * coefs[c] / std_c[c];
+                    }
+                }
+            }
+        }
+        let mut what = Vec::new();
+        for (i, nm) in ["K_b", "K_ADE", "Ka", "mu"].iter().enumerate() {
+            if old[i] != moduli[i] {
+                what.push(format!("{nm} {} \u{2192} {}", rser::fmt_g(old[i]), rser::fmt_g(moduli[i])));
+            }
+        }
+        if zchange {
+            let nc = Self::ref_coefs(&ns.aref);
+            what.push(format!("reference coefficients (x, y, z) {} {} {} \u{2192} {} {} {}", rser::fmt_g(old_c[0]), rser::fmt_g(old_c[1]), rser::fmt_g(old_c[2]), rser::fmt_g(nc[0]), rser::fmt_g(nc[1]), rser::fmt_g(nc[2])));
+        }
+        let what = what.join(", ");
+        ns.info.notes.push(format!("parameters changed (Alt+E): {what}"));
+        let entries: Vec<std::sync::RwLock<Arc<Entry>>> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let o = e.read().unwrap().clone();
+                std::sync::RwLock::new(Arc::new(Entry { coef: o.coef.clone(), c0: o.c0, ..Default::default() }))
+            })
+            .collect();
+        let sessions = self.sessions.lock().unwrap().clone();
+        let old_mm = self.min_model();
+        let mut d = self.rebuilt(ns, entries, self.shape_off.clone(), self.main_src.clone(), sessions);
+        let s2 = d.set.as_ref().unwrap();
+        let basis = Basis::new(s2.l, s2.pointsym);
+        let n = geom::grid_n(s2.l);
+        d.model = Some(Model::new(basis.clone(), Grid::gls(n), s2.model_par(), s2.aref));
+        d.disp = if n < DISPLAY_MIN_N { Some(Model::new(basis, Grid::gls(DISPLAY_MIN_N), s2.model_par(), s2.aref)) } else { None };
+        // the same grid (also the other one of Ctrl+G) and Sobolev weights with the new parameters and reference
+        let mm = old_mm.map(|o| {
+            Arc::new(minimize::MinModel { model: Model::new(o.model.basis.clone(), o.model.grid.clone(), s2.model_par(), s2.aref), wf: o.wf.clone(), ai: o.ai, info: o.info.clone() })
+        });
+        *d.min_model.write().unwrap() = mm.clone().map(Some);
+        d.grid_alt.store(self.grid_alt(), std::sync::atomic::Ordering::Relaxed);
+        *d.string_run.lock().unwrap() = self.string_run.lock().unwrap().take();
+        d.ref_new = self.ref_new || zchange;
+        d.par_new = self.par_new || pchange;
+        if let Some(mm) = &mm {
+            for ses in d.sessions.lock().unwrap().values() {
+                let mut g = ses.lock().unwrap();
+                g.reset_metric();
+                g.mark(mm, "Params", what.clone());
+            }
+        }
+        Ok(d)
+    }
+
+    /// file name of the snapshot: `<stem>-snapshot.<qs2 / RData>` next to `base`
+    pub fn snapshot_path(&self, base: &std::path::Path) -> std::path::PathBuf {
+        let stem = base.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "object".into());
+        base.with_file_name(format!("{stem}-snapshot.{}", self.object_ext()))
+    }
+
+    /// at a safe point of a computation: if a snapshot is due (see autosave), the whole object is written to
+    /// `<file>-snapshot.qs2`; returns the message
+    pub fn autosave_if_due(&self) -> Option<String> {
+        if !autosave::due() {
+            return None;
+        }
+        let base = autosave::base()?;
+        let out = self.snapshot_path(&base);
+        let h = autosave::interval_hours();
+        let msg = match self.save_object(&out) {
+            Ok(_) => format!("snapshot after {} h of computation: saved {} ({})", rser::fmt_g(h), out.display(), utc_now()),
+            Err(e) => format!("snapshot after {} h of computation: cannot save {}: {e}", rser::fmt_g(h), out.display()),
+        };
+        println!("{msg}");
+        autosave::saved(msg.clone());
+        Some(msg)
+    }
+
+    /// C target of member j set in the viewer (None: not set)
+    pub fn c_target(&self, j: usize) -> Option<f64> {
+        self.set.as_ref().ok().and_then(|s| s.ctargets.get(j).copied().flatten())
+    }
+
+    /// Area / Volume target of shape j (from $target or set in the viewer; None: the present values are kept)
+    pub fn target(&self, j: usize) -> Option<[f64; 2]> {
+        self.set.as_ref().ok().and_then(|s| s.targets.get(j).copied().flatten())
+    }
+
+    /// the document with the constraint targets of member j set: Area and Volume (`av`), and the C target (`c`;
+    /// Some: the C constraint is on for this member at that value, unless Alt+C is "off"; None: no C target). A
+    /// minimisation session of the member continues with them (a "Targets" row in its trace). Energies are not
+    /// recomputed (they do not depend on the targets). Saving writes them into $target (C only if it has a Curv row).
+    pub fn with_targets(&self, j: usize, av: [f64; 2], c: Option<f64>) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if j >= s.n {
+            return Err("targets belong to the main members (not to snapshots)".into());
+        }
+        if !(av[0] > 0.0 && av[1] > 0.0 && av.iter().all(|x| x.is_finite())) || c.map_or(false, |x| !x.is_finite()) {
+            return Err("the targets must be finite, Area and Volume > 0".into());
+        }
+        let old_av = s.targets[j];
+        let old_c = s.ctargets[j];
+        if old_av == Some(av) && old_c == c {
+            return Err("nothing changed".into());
+        }
+        let mut ns = s.clone();
+        ns.targets[j] = Some(av);
+        ns.ctargets[j] = c;
+        let entries: Vec<std::sync::RwLock<Arc<Entry>>> = self.entries.iter().map(|e| std::sync::RwLock::new(e.read().unwrap().clone())).collect();
+        let sessions = self.sessions.lock().unwrap().clone();
+        let mm = self.min_model();
+        let d = self.rebuilt(ns, entries, self.shape_off.clone(), self.main_src.clone(), sessions);
+        *d.min_model.write().unwrap() = mm.clone().map(Some);
+        d.grid_alt.store(self.grid_alt(), std::sync::atomic::Ordering::Relaxed);
+        *d.string_run.lock().unwrap() = self.string_run.lock().unwrap().take();
+        *d.langevin.lock().unwrap() = self.langevin.lock().unwrap().clone();
+        let mut d = d;
+        d.targets_new = true;
+        if let (Some(mm), Some(ses)) = (&mm, d.sessions.lock().unwrap().get(&j).cloned()) {
+            let fc = d.fix_c(j);
+            let mut g = ses.lock().unwrap();
+            g.set_targets(mm, av, if fc { Some(c) } else { None });
+        }
+        Ok(d)
+    }
+
+    /// $target: the edited targets of the members written in place (not for a chain with inserted / removed members,
+    /// which write_chain writes as a whole)
+    fn write_targets(&self, payload: &mut [u8], xdr: bool) -> Result<(), String> {
+        if !self.targets_new || self.restructured() {
+            return Ok(());
+        }
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let co = self.chain_off.as_ref().ok_or("the targets cannot be written (no $target in this object)")?;
+        let off = co.target.ok_or("the targets cannot be written (no $target in this object)")?;
+        let (rows, ia, iv) = co.target_rows;
+        for j in 0..s.n.min(co.n_file) {
+            if let Some(t) = s.targets[j] {
+                rser::Source::put_f64(payload, off, j * rows + ia, t[0], xdr);
+                rser::Source::put_f64(payload, off, j * rows + iv, t[1], xdr);
+            }
+            if let (Some(ic), Some(c)) = (co.target_curv, s.ctargets[j]) {
+                rser::Source::put_f64(payload, off, j * rows + ic, c, xdr);
+            }
+        }
+        Ok(())
+    }
+
+    /// $par: the changed moduli written in place (the elements must be stored doubles)
+    fn write_par(&self, payload: &mut [u8], xdr: bool) -> Result<(), String> {
+        if !self.par_new {
+            return Ok(());
+        }
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        for (nm, v) in [("K_b", s.par.k_b), ("K_ADE", s.par.k_ade), ("Ka", s.par.ka), ("mu", s.par.mu)] {
+            let off = self.par_off.iter().find(|x| x.0 == nm).map(|x| x.1).ok_or_else(|| format!("$par${nm} cannot be written (not a stored double in this file)"))?;
+            rser::Source::put_f64(payload, off, 0, v, xdr);
+        }
+        Ok(())
     }
 
     /// $ref of the standard reference (after Shift+Ctrl+F): gi11, gi12 (= -2F/D), gi22, dA on the stored grid,
@@ -1431,6 +1722,7 @@ impl Doc {
     pub fn run_string(&self, iters: usize, climb: Option<bool>, tol: &string::StringTol, progress: &dyn Fn(&str), after: &dyn Fn(&string::StringResult), stop: &dyn Fn() -> bool) -> Result<string::StringResult, String> {
         let mm_arc = self.min_model().ok_or("no minimisation model")?;
         let mm = &*mm_arc;
+        let _work = autosave::Work::new();
         // the run state is taken out of the document while iterating, so that the window (which reads the
         // document) is never blocked by the lock during a long run; it is put back at the end
         let taken = self.string_run.lock().unwrap().take();
@@ -1469,6 +1761,12 @@ impl Doc {
                 self.set_member(j, a.clone(), run.c0[j]);
             }
             after(&run.result);
+            if autosave::due() {
+                // the run state back into the document for the snapshot ($StringTrans)
+                *self.string_run.lock().unwrap() = Some(run.clone());
+                self.autosave_if_due();
+                self.string_run.lock().unwrap().take();
+            }
             if run.result.converged {
                 break;
             }
@@ -1476,6 +1774,185 @@ impl Doc {
         let r = run.result.clone();
         *self.string_run.lock().unwrap() = g;
         Ok(r)
+    }
+
+    /// Langevin / MALA run of `steps` steps on all main members (each an independent chain, see langevin.rs); the
+    /// members follow the run (live), and the run is kept for saving ($Langevin, snapshots appended to $LCh). The
+    /// step dt continues from an earlier run of this session unless given. `after` is called after every block of
+    /// at most `block` steps.
+    pub fn run_langevin(&self, steps: usize, settings: langevin::Settings, block: usize, after: &dyn Fn(&langevin::Run), stop: &dyn Fn() -> bool) -> Result<Arc<langevin::Run>, String> {
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let n = s.n;
+        if n == 0 || steps == 0 {
+            return Err("nothing to run".into());
+        }
+        let x: Vec<Vec<f64>> = (0..n).map(|j| self.coef(j).ok_or("no coefficients")).collect::<Result<_, _>>()?;
+        let c0: Vec<f64> = (0..n).map(|j| self.c0(j)).collect();
+        let targets: Vec<[f64; 2]> = (0..n).map(|j| s.targets[j].unwrap_or_else(|| { let e = mm.energy_only(&x[j], c0[j]); [e.area, e.volume] })).collect();
+        let rho = settings.rho.unwrap_or(s.par.rho);
+        let dt_prev = self.langevin.lock().unwrap().as_ref().filter(|r| r.members.len() == n).map(|r| r.members.iter().map(|m| m.dt).collect());
+        let _work = autosave::Work::new();
+        let mut run = langevin::Run::new(mm, x, c0, targets, steps, settings, string::kt_aj(), rho, dt_prev);
+        while run.step < run.steps && !stop() {
+            let k = run.next_block(block);
+            run.advance(mm, k);
+            for (j, m) in run.members.iter().enumerate() {
+                self.set_coef(j, Some(m.state.x.clone()));
+            }
+            after(&run);
+            if autosave::due() {
+                // the run so far as $Langevin, its snapshots so far in $LCh
+                let prev = self.langevin.lock().unwrap().replace(Arc::new(run.clone()));
+                let n0 = self.lch_new.lock().unwrap().len();
+                self.lch_new.lock().unwrap().extend(run.snapshots.iter().cloned());
+                self.autosave_if_due();
+                self.lch_new.lock().unwrap().truncate(n0);
+                *self.langevin.lock().unwrap() = prev;
+            }
+        }
+        // a stopped run: its snapshots so far, the samples recorded so far
+        self.lch_new.lock().unwrap().extend(run.snapshots.iter().cloned());
+        let r = Arc::new(run);
+        *self.langevin.lock().unwrap() = Some(r.clone());
+        Ok(r)
+    }
+
+    /// the trajectory snapshots of member j (or of the member a snapshot j belongs to) in the order they were
+    /// recorded: (shape index, step)
+    pub fn trajectory(&self, j: usize) -> Vec<(usize, f64)> {
+        let Ok(s) = &self.set else { return Vec::new() };
+        let member = if j < s.n { Some(j) } else { s.la_member.get(j - s.n).copied().flatten().map(|m| m.0) };
+        let Some(m) = member else { return Vec::new() };
+        s.la_member.iter().enumerate().filter_map(|(i, x)| x.filter(|x| x.0 == m).map(|x| (s.n + i, x.1))).collect()
+    }
+
+    /// the member a shape belongs to: itself for main members, the recorded member for trajectory snapshots
+    pub fn member_of(&self, j: usize) -> Option<usize> {
+        let s = self.set.as_ref().ok()?;
+        if j < s.n {
+            Some(j)
+        } else {
+            s.la_member.get(j - s.n).copied().flatten().map(|m| m.0)
+        }
+    }
+
+    /// the document with the snapshots of a Langevin run of this session added as trajectory snapshots (shown with
+    /// Shift+Left/Right, animated with Ctrl+L / Ctrl+M); they are saved through $LCh, not as edited shapes
+    pub fn with_snapshots(&self, snaps: &[langevin::Snapshot]) -> Result<Doc, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if snaps.is_empty() {
+            return Err("no snapshots".into());
+        }
+        let mut ns = s.clone();
+        let mut entries: Vec<std::sync::RwLock<Arc<Entry>>> = self.entries.iter().map(|e| std::sync::RwLock::new(e.read().unwrap().clone())).collect();
+        let mut shape_off = self.shape_off.clone();
+        let k = s.k;
+        for sn in snaps {
+            for (col, a) in sn.phi.iter().enumerate() {
+                if a.len() != 3 * k {
+                    continue;
+                }
+                ns.phi.extend_from_slice(a);
+                ns.c0.push(sn.c0.get(col).copied().unwrap_or(s.c0[0]));
+                ns.la_label.push(format!("Langevin step {} (this session) member {}", sn.step, col + 1));
+                ns.la_member.push(Some((col, sn.step as f64)));
+                ns.targets.push(None);
+                ns.ctargets.push(None);
+                ns.src_nodes.push(None);
+                ns.n_la += 1;
+                entries.push(std::sync::RwLock::new(Arc::new(Entry::default())));
+                shape_off.push(None);
+            }
+        }
+        let sessions = self.sessions.lock().unwrap().clone();
+        let d = self.rebuilt(ns, entries, shape_off, self.main_src.clone(), sessions);
+        d.grid_alt.store(self.grid_alt(), std::sync::atomic::Ordering::Relaxed);
+        *d.string_run.lock().unwrap() = self.string_run.lock().unwrap().take();
+        *d.langevin.lock().unwrap() = self.langevin.lock().unwrap().clone();
+        *d.lch_new.lock().unwrap() = self.lch_new.lock().unwrap().clone();
+        Ok(d)
+    }
+
+    /// $Langevin of the last run, laid out as $MMC of MemRBC.CUDA: sample (matrices [step, member] of Area, Volume,
+    /// Curv, E, W, accepted), acc_rate, kT, steps, dt, par
+    pub fn langevin_w(&self) -> Option<rwrite::W> {
+        use rwrite::W;
+        let r = self.langevin.lock().unwrap().clone()?;
+        let n = r.members.len();
+        let rows = r.members.iter().map(|m| m.samples.len()).min().unwrap_or(0);
+        let col = |c: usize| -> Vec<f64> { (0..n).flat_map(|j| r.members[j].samples[..rows].iter().map(move |x| x[c])).collect() };
+        let acc: Vec<i32> = (0..n).flat_map(|j| r.members[j].samples[..rows].iter().map(|x| (x[5] > 0.5) as i32)).collect();
+        let sample = W::named(vec![
+            ("Area", W::real(col(0)).dim(rows, n)),
+            ("Volume", W::real(col(1)).dim(rows, n)),
+            ("Curv", W::real(col(2)).dim(rows, n)),
+            ("E", W::real(col(3)).dim(rows, n)),
+            ("W", W::real(col(4)).dim(rows, n)),
+            ("accepted", W::new(rwrite::V::Lgl(acc)).dim(rows, n)),
+        ]);
+        let set = &r.settings;
+        Some(W::named(vec![
+            ("sample", sample),
+            ("acc_rate", W::real(r.acc_rate())),
+            ("kT", W::real(vec![r.kt; n])),
+            ("steps", W::real1(r.step as f64)),
+            ("dt", W::real(r.members.iter().map(|m| m.dt).collect())),
+            (
+                "par",
+                W::named(vec![
+                    ("method", W::str1(if set.mala { "MALA" } else { "ULA" })),
+                    ("dt0", W::real1(r.dt0)),
+                    ("burnin", W::real1(r.burnin as f64)),
+                    ("adapt", W::lgl1(Some(set.adapt && set.mala))),
+                    ("target_acc", W::real1(set.target_acc)),
+                    ("rho", W::real1(r.rho)),
+                    ("seed", W::real1(set.seed as f64)),
+                    ("sample_every", W::real1(set.sample_every as f64)),
+                    ("LChfreq", W::real1(set.snap_every as f64)),
+                    ("weights", W::str1(&r.weights)),
+                    // mobility along the Area / Volume penalty normals relative to the Sobolev weights (per member, the
+                    // smaller of the two; 1: plain Sobolev weights)
+                    ("constraint_mobility", W::real(r.members.iter().map(|m| m.precond.c.iter().copied().fold(1.0, f64::min)).collect())),
+                    ("precision", W::str1(if geom::precision_mixed() { "mixed" } else { "double" })),
+                    ("program", W::str1("MemRBCV viewer: overdamped Langevin dynamics in the Sobolev metric, penalty energy E + rho ((A - A_t)^2 + (V - V_t)^2)")),
+                ]),
+            ),
+        ]))
+    }
+
+    /// the new $LCh entries (snapshots of this session's Langevin runs) as MemRBC.CUDA's .lch_add() writes them:
+    /// list(phi [3 Ai x N], C0, app = "Langevin", step, time, info = list(kT, W))
+    pub fn lch_w(&self) -> Vec<rwrite::W> {
+        use rwrite::W;
+        let Ok(s) = &self.set else { return Vec::new() };
+        let (k, ko, off) = (s.k, s.k_orig, if s.l0 { 1 } else { 0 });
+        let time = utc_now();
+        self.lch_new
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sn| {
+                let n = sn.phi.len();
+                let mut phi = vec![0.0; 3 * ko * n];
+                for (j, a) in sn.phi.iter().enumerate() {
+                    for b in 0..3 {
+                        for r in 0..k {
+                            phi[j * 3 * ko + b * ko + r + off] = a[b * k + r];
+                        }
+                    }
+                }
+                W::named(vec![
+                    ("phi", W::real(phi).dim(3 * ko, n)),
+                    ("C0", W::real(sn.c0.clone())),
+                    ("app", W::str1("Langevin")),
+                    ("step", W::real1(sn.step as f64)),
+                    ("time", W::str1(&time)),
+                    ("info", W::named(vec![("kT", W::real(vec![sn.kt; n])), ("W", W::real(sn.w.clone()))])),
+                ])
+            })
+            .collect()
     }
 
     /// a MemRBC 0.7.0 object (read as a chain) as a MemChain object, as MemRBC.CUDA Chain_from_MemRBC() builds it
@@ -1644,6 +2121,13 @@ impl Doc {
                 ]),
             ));
         }
+        if let Some(w) = self.langevin_w() {
+            items.push(("Langevin", w));
+        }
+        let lch = self.lch_w();
+        if !lch.is_empty() {
+            items.push(("LCh", W::list(lch)));
+        }
         Ok((W::named(items).class(&["MemChain"]), changed))
     }
 
@@ -1767,6 +2251,7 @@ impl Doc {
         ns.phi.splice(at..at, a.iter().copied());
         ns.c0.insert(pos, c0);
         ns.targets.insert(pos, t);
+        ns.ctargets.insert(pos, None);
         ns.src_nodes.insert(pos, None);
         ns.tips_hist.insert(pos, Vec::new());
         ns.min_hist.insert(pos, Vec::new());
@@ -1833,6 +2318,7 @@ impl Doc {
         ns.phi = all.iter().flat_map(|&j| s.phi[j * k3..(j + 1) * k3].iter().copied()).collect();
         ns.c0 = all.iter().map(|&j| self.c0(j)).collect();
         ns.targets = all.iter().map(|&j| s.targets[j]).collect();
+        ns.ctargets = all.iter().map(|&j| s.ctargets[j]).collect();
         ns.src_nodes = all.iter().map(|&j| s.src_nodes[j]).collect();
         ns.tips_hist = keep.iter().map(|&j| s.tips_hist.get(j).cloned().unwrap_or_default()).collect();
         ns.min_hist = keep.iter().map(|&j| s.min_hist.get(j).cloned().unwrap_or_default()).collect();
@@ -1879,6 +2365,9 @@ impl Doc {
             st_span: self.st_span.clone(),
             orient_note: self.orient_note.clone(),
             ref_new: self.ref_new,
+            par_new: self.par_new,
+            targets_new: self.targets_new,
+            par_off: self.par_off.clone(),
             ref_view: OnceLock::new(),
             grid_alt: std::sync::atomic::AtomicBool::new(false),
             source: self.source.clone(),
@@ -1890,6 +2379,8 @@ impl Doc {
             c_constraint: self.c_constraint,
             string_run: std::sync::Mutex::new(None),
             replace_stringtrans: self.replace_stringtrans,
+            langevin: std::sync::Mutex::new(None),
+            lch_new: std::sync::Mutex::new(self.lch_new.lock().unwrap().clone()),
             top: self.top.clone(),
             sessions: std::sync::Mutex::new(sessions),
         }
@@ -1979,13 +2470,27 @@ impl Doc {
                 match self.main_src[j] {
                     Some(c) => {
                         prev = c;
-                        t.extend_from_slice(&old[c * rows..(c + 1) * rows]);
+                        let mut col = old[c * rows..(c + 1) * rows].to_vec();
+                        // targets edited in the viewer (Alt+E, Alt+PageUp / PageDown)
+                        if self.targets_new {
+                            if let Some(tv) = s.targets[j] {
+                                col[ia] = tv[0];
+                                col[iv] = tv[1];
+                            }
+                            if let (Some(ic), Some(c)) = (co.target_curv, s.ctargets[j]) {
+                                col[ic] = c;
+                            }
+                        }
+                        t.extend(col);
                     }
                     None => {
                         let mut col = old[prev * rows..(prev + 1) * rows].to_vec();
                         if let Some(tv) = s.targets[j] {
                             col[ia] = tv[0];
                             col[iv] = tv[1];
+                        }
+                        if let (Some(ic), Some(c)) = (co.target_curv, s.ctargets[j]) {
+                            col[ic] = c;
                         }
                         t.extend(col);
                     }
@@ -2322,7 +2827,11 @@ impl Doc {
             return Some(s.clone());
         }
         let target = self.set.as_ref().ok().and_then(|s| s.targets.get(j).copied().flatten());
-        let s = Arc::new(std::sync::Mutex::new(minimize::Session::new(mm, a, self.c0(j), target, self.fix_c(j))));
+        let mut ses = minimize::Session::new(mm, a, self.c0(j), target, self.fix_c(j));
+        if let (Some(c), true) = (self.c_target(j), ses.target_c.is_some()) {
+            ses.target_c = Some(c);
+        }
+        let s = Arc::new(std::sync::Mutex::new(ses));
         ss.insert(j, s.clone());
         Some(s)
     }
@@ -2336,6 +2845,10 @@ impl Doc {
             CMode::On => return self.coef(j).is_some(),
             CMode::Off => return false,
             CMode::Auto => {}
+        }
+        // a C target set in the viewer switches the constraint on for this member
+        if self.c_target(j).is_some() {
+            return true;
         }
         if !self.c_constraint {
             return false;
@@ -2360,6 +2873,10 @@ impl Doc {
             let mut g = s.lock().unwrap();
             if g.set_fix_c(&mm, want) {
                 changed.push(j);
+                // switched on: at the member's C target, if one is set
+                if let (true, Some(c)) = (want, self.c_target(j)) {
+                    g.target_c = Some(c);
+                }
             }
         }
         changed.sort_unstable();
@@ -2872,6 +3389,23 @@ fn set_list_elems(payload: &mut [u8], span: &TopSpan, xdr: bool, elems: Vec<(&st
 /// number of R references defined inside element i of a list
 fn e_refs(span: &TopSpan, i: usize) -> usize {
     span.list.elems.get(i).map_or(0, |e| e.2)
+}
+
+/// the present time as "YYYY-MM-DD hh:mm:ss UTC" (as R's format(Sys.time()), in UTC)
+fn utc_now() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, sec) = (t.div_euclid(86400), t.rem_euclid(86400));
+    // civil date from days since 1970-01-01 (H. Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", sec / 3600, sec % 3600 / 60, sec % 60)
 }
 
 /// rotation of the parameter sphere by `deg` degrees about its axis `axis` (0 = x, 1 = y, 2 = z)

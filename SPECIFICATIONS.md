@@ -107,6 +107,10 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 6.35 | Toggle of the C constraint. | Alt+C cycles auto → off → on; `--fix-c auto\|on\|off`; existing sessions switch at once, marked "C fix" in the \|Gp\| plot |
 | 6.36 | Save the shape as .obj on a Fibonacci grid and on the Gauss-Legendre grid. | Alt+O (Fibonacci, spherical Delaunay triangulation), Alt+Shift+O (Gauss-Legendre); `--obj fib\|gls FILE`; closed, outward-oriented mesh with vertex normals |
 | 6.37 | A toggle showing all keyboard shortcuts in a separate text view. | Alt+H: help overlay over the window, grouped, 1–3 columns, scrollable; Esc / Alt+H close |
+| 6.38 | Langevin dynamics with MALA (default), R-compatible results. | Ctrl+J (count = steps), Alt+J MALA ↔ ULA, Shift+J plot; `--langevin N[,dt]`, `--mala`, `--seed`, …; penalty energy and kT as `MMC()`; constraint-aware Sobolev mobility; `$Langevin` (as `$MMC`), `$LCh` snapshots; `$LCh` readable as snapshots |
+| 6.39 | Parameter editing window for the four elastic moduli and the reference shape's x, y, z coefficients (absolute), with a reset-to-standard button per parameter; recomputation of the reference on exit. | Alt+E dialog: K_b, K_ADE, Ka, mu, ref x / y / z (ARef column lengths); "standard" buttons / S key, "all standard"; Enter or Apply recomputes reference and energies; V saves $par and $ref |
+| 6.40 | A, V, C as adjustable constraint targets in the parameter editor; a key to change C in steps of 0.1 / 0.01. | Alt+E fields A / V / C target of the current member ("present" buttons; empty C: none); Alt+PageUp / PageDown ± 0.1, Shift ± 0.01; C target switches the C constraint on; saved in $target |
+| 6.41 | Save the current state as "-snapshot.qs2" after every 3 h of computation, with a countdown in minutes to the next saving. | `autosave`: computation time summed; `<file>-snapshot.qs2` at the next safe point; countdown in the window (bottom right) and in command-line progress lines; `--snapshot-hours H` (0: off) |
 
 ## 7. Saving
 

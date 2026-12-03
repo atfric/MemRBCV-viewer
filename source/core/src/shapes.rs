@@ -131,7 +131,10 @@ pub struct ShapeSet {
     /// additional shapes from the list $LA (coefficient snapshots), stored after the N main shapes in phi / c0
     pub n_la: usize,
     /// 1-based position of each LA shape in $LA
-    pub la_index: Vec<usize>,
+    /// label of each snapshot ($LA[[i]] or $LCh[[i]] member j, ...)
+    pub la_label: Vec<String>,
+    /// per snapshot: (member, step) for trajectory snapshots ($LCh, Langevin runs of the session); None for $LA
+    pub la_member: Vec<Option<(usize, f64)>>,
     pub c0: Vec<f64>,
     pub c0_attr: Option<Vec<f64>>,
     pub par: Params,
@@ -146,6 +149,9 @@ pub struct ShapeSet {
     pub sp_grid: Option<StoredGrid>,
     /// constraint targets (Area, Volume) per shape from $target (MemChain); None: keep the current values
     pub targets: Vec<Option<[f64; 2]>>,
+    /// C target per shape set in the viewer (parameter dialog, Alt+PageUp / PageDown): switches the C constraint on
+    /// for that member at this value; None: the C constraint follows Alt+C (C fixed at its present value)
+    pub ctargets: Vec<Option<f64>>,
     /// grid, weights, SEN reference and Sobolev weights stored in the object (MemChain), for the minimisation
     pub min_data: Option<MinData>,
     /// per shape: (node address of the double vector in the parsed object, index of its first element); resolved to
@@ -156,6 +162,8 @@ pub struct ShapeSet {
     pub l0: bool,
     /// MemChain: nodes of the per-member vectors, to write a chain with inserted members back
     pub chain_nodes: Option<ChainNodes>,
+    /// MemChain $par: node of each numeric element (name, node address), to write changed moduli back in place
+    pub par_nodes: Vec<(String, usize)>,
     /// per main member: spicule tip parameters (u, v) per recorded minimisation snapshot, from $spicule_tracks
     pub tips_hist: Vec<Vec<Vec<[f64; 2]>>>,
     /// per main member: total elapsed minimisation time of earlier sessions in seconds (incl. undone steps), from
@@ -283,6 +291,8 @@ pub fn method_code(m: &str) -> f64 {
         "Reorient" => 5.0,
         "C0" => 6.0,
         "Constraint" => 7.0,
+        "Params" => 8.0,
+        "Targets" => 9.0,
         _ => 9.0,
     }
 }
@@ -297,6 +307,8 @@ pub fn method_name(c: f64) -> &'static str {
         5 => "Reorient",
         6 => "C0",
         7 => "Constraint",
+        8 => "Params",
+        9 => "Targets",
         _ => "other",
     }
 }
@@ -374,6 +386,8 @@ pub struct ChainNodes {
     pub target_dim: Option<usize>,
     /// rows of $target: count and the rows of Area / Volume
     pub target_rows: (usize, usize, usize),
+    /// row of Curv in $target, if present
+    pub target_curv: Option<usize>,
     /// $target or $C0 carry names / column names (would no longer fit): no insertion
     pub named: bool,
 }
@@ -513,6 +527,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         info.class = obj.type_name().to_string();
     }
     let mut par = Params::default();
+    let mut par_nodes: Vec<(String, usize)> = Vec::new();
     let mut c0: Option<Vec<f64>> = None;
     let mut aref: Option<RObj> = None;
     let mut assumed = Vec::new();
@@ -540,6 +555,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
                 let ia = rn.iter().position(|x| x == "Area").unwrap_or(0);
                 let iv = rn.iter().position(|x| x == "Volume").unwrap_or(1);
                 cn.target_rows = (d0, ia, iv);
+                cn.target_curv = rn.iter().position(|x| x == "Curv" || x == "C");
                 cn.named |= dn.get(1).map_or(false, |c| !c.is_null()) || t.attr("names").is_some();
             }
             chain_nodes = Some(cn);
@@ -554,6 +570,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
             for (nm, val) in p.names().iter().zip(p.elements()) {
                 if let (Some(slot), Some(x)) = (par.get_mut(nm), val.num1()) {
                     *slot = x;
+                    par_nodes.push((nm.to_string(), std::rc::Rc::as_ptr(&val) as usize));
                 }
             }
         }
@@ -681,7 +698,8 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     let mut c0: Vec<f64> = (0..n).map(|j| c0[j % c0.len()]).collect();
 
     // coefficient snapshots in $LA (list of [K, 3] matrices, e.g. from MMC / MALA runs); NULL / other entries skipped
-    let mut la_index = Vec::new();
+    let mut la_label: Vec<String> = Vec::new();
+    let mut la_member: Vec<Option<(usize, f64)>> = Vec::new();
     // where each shape's coefficients sit in the file (node address, first element), for writing back
     let mut src_nodes: Vec<Option<(usize, usize)>> = (0..n).map(|j| main_node.as_ref().map(|m| (std::rc::Rc::as_ptr(m) as usize, j * 3 * k_orig))).collect();
     if let Some(la) = obj.get_exact("LA") {
@@ -695,13 +713,52 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
                 data.extend_from_slice(&v[base..base + k]);
             }
             c0.push(e.attr("C0").and_then(|c| c.num1()).filter(|x| x.is_finite()).unwrap_or(c0[0]));
-            la_index.push(i + 1);
+            la_label.push(format!("$LA[[{}]]", i + 1));
+            la_member.push(None);
             src_nodes.push(Some((std::rc::Rc::as_ptr(e) as usize, 0)));
         }
-        let skipped = la.len() - la_index.len();
-        info.notes.push(format!("$LA: {} coefficient snapshots{} (Shift+Left/Right)", la_index.len(), if skipped > 0 { format!(", {skipped} empty / other entries skipped") } else { String::new() }));
+        let skipped = la.len() - la_label.len();
+        info.notes.push(format!("$LA: {} coefficient snapshots{} (Shift+Left/Right)", la_label.len(), if skipped > 0 { format!(", {skipped} empty / other entries skipped") } else { String::new() }));
     }
-    let n_la = la_index.len();
+    // trajectory snapshots of MemRBC.CUDA / the viewer in $LCh: list(phi [3 Ai x N], C0, app, step, ...) per entry;
+    // every member of every snapshot becomes a snapshot shape (at most MAX_LCH_SHAPES)
+    if let Some(lch) = obj.get_exact("LCh") {
+        const MAX_LCH_SHAPES: usize = 20000;
+        let (mut nsnap, mut nshape, mut cut) = (0, 0, false);
+        for (i, e) in lch.elements().iter().enumerate() {
+            let Some(phi) = e.get_exact("phi") else { continue };
+            let Some(v) = phi.num() else { continue };
+            let blk = 3 * k_orig;
+            if v.is_empty() || v.len() % blk != 0 {
+                continue;
+            }
+            let ncol = v.len() / blk;
+            let cv = e.get_exact("C0").and_then(|c| c.num()).unwrap_or_default();
+            let app = e.get_exact("app").map(|a| a.strings().join(" ")).unwrap_or_default();
+            let stepv = e.get_exact("step").and_then(|x| x.num1());
+            let step = stepv.map(|x| format!(" step {x}")).unwrap_or_default();
+            nsnap += 1;
+            for col in 0..ncol {
+                if nshape >= MAX_LCH_SHAPES {
+                    cut = true;
+                    break;
+                }
+                for b in 0..3 {
+                    let base = col * blk + b * k_orig + if lp.l0 { 1 } else { 0 };
+                    data.extend_from_slice(&v[base..base + k]);
+                }
+                c0.push(cv.get(col).copied().filter(|x| x.is_finite()).unwrap_or(c0[col.min(n - 1)]));
+                la_label.push(format!("$LCh[[{}]] member {}{}", i + 1, col + 1, if app.is_empty() { step.clone() } else { format!(" ({app}{step})") }));
+                la_member.push(Some((col, stepv.unwrap_or(i as f64))));
+                src_nodes.push(Some((std::rc::Rc::as_ptr(&phi) as usize, col * blk)));
+                nshape += 1;
+            }
+        }
+        if nsnap > 0 {
+            info.notes.push(format!("$LCh: {nsnap} trajectory snapshots, {nshape} shapes (Shift+Left/Right){}", if cut { format!(", only the first {MAX_LCH_SHAPES} shapes") } else { String::new() }));
+        }
+    }
+    let n_la = la_label.len();
 
     let aref = match aref.as_ref().and_then(mat) {
         Some((v, mut nr, nc)) if nc >= 3 => {
@@ -734,6 +791,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     }
     let sp_grid = stored_grid(obj);
     let mut targets: Vec<Option<[f64; 2]>> = vec![None; n + n_la];
+    let ctargets: Vec<Option<f64>> = vec![None; n + n_la];
     if obj.inherits(&["MemChain"]) {
         if let Some(t) = obj.get_exact("target") {
             if let (Some(tv), Some(d)) = (t.num(), t.dim()) {
@@ -783,7 +841,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         assumed.retain(|a| a != "standard ellipsoid SEN reference");
         assumed.push("no SEN reference ($ref NULL): Ws = 0 as in MemRBC.CUDA \u{2013} Shift+Ctrl+F inserts the standard one".into());
     }
-    Ok(ShapeSet { sen, string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_index, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { sen, string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, ctargets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_label, la_member, par_nodes, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

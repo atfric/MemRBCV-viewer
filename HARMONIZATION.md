@@ -13,7 +13,7 @@ Status 2026-11-23. Checked against the R sources of MemRBC.CUDA 0.1.0 (`R/String
 | Refining a string | `StringTrans_resample(ch, N)` (spline, equidistant) | Ctrl+H, `--string-hsteps n,k` (spline midpoints, N → 2N − 1) |
 | Saddle | `Chain_saddle()` (P-RFO, dense Hessian), `StringTrans_newton()` (Newton on hyperplanes) | climbing image (parabola step) |
 | Sobolev weights | `Chain_weights(type = "power" / "physical" / "hessian")` | Ctrl+0 … Ctrl+4, `--weights` (same formulas) |
-| Sampling | `MMC`, `MMC.Rep`, `MTM`, `BiHyperTrans` | – |
+| Sampling | `MMC`, `MMC.Rep`, `MTM`, `BiHyperTrans`, `Langevin` (since 2026-12-03) | Langevin / MALA (Ctrl+J, `--langevin`): the same method as R's `Langevin()` (penalty energy, mobility with the reduced constraint normals, dt adaptation, `$Langevin` laid out as `$MMC`, snapshots in `$LCh`); `$LCh` of R runs shown as snapshots. Differences: R's penalty takes all rows of `$target` (also Curv, if present), the viewer Area and Volume; default kT 0.00411 (R) / 0.0041164 at 298.15 K (viewer, `--temperature`) |
 
 So everything the viewer does with chains and strings can be continued in R on the GPU. The usual hand-over is a coarse string, or a refined chain, from the viewer, then `StringTrans()` / `StringTrans_newton()` / `Chain_saddle()` in R.
 

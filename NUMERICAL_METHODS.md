@@ -1,6 +1,6 @@
 # MemRBCV viewer – numerical methods of the minimisation
 
-This document describes the four minimisation steps of the viewer: **s** (PRSD), **S** (PRSD with Barzilai–Borwein steps), **n** (Newton with finite-difference Hessian products) and **N** (Newton with exact Hessian products). They are ports of the chain minimisers of MemRBC.CUDA (`.ch_consiter`, `.ch_projsteps`, `.ch_projsteps_bb` in `PRSD_Chain.R`, `Newton_Chain` in `Newton.R`), run on the CPU in double precision (optionally mixed precision, section 8). The code is in `source/core/src/minimize.rs` and `hvp.rs`. [IMPLEMENTATION.md](IMPLEMENTATION.md) covers the surrounding software. Literature references are given in brackets, e.g. [7]; the list is in [section 9](#9-ai-suggested-references). General textbooks for the optimisation part are [32] (line search, SQP, CG) and [19] (trust regions).
+This document describes the four minimisation steps of the viewer: **s** (PRSD), **S** (PRSD with Barzilai–Borwein steps), **n** (Newton with finite-difference Hessian products) and **N** (Newton with exact Hessian products). They are ports of the chain minimisers of MemRBC.CUDA (`.ch_consiter`, `.ch_projsteps`, `.ch_projsteps_bb` in `PRSD_Chain.R`, `Newton_Chain` in `Newton.R`), run on the CPU in double precision (optionally mixed precision, section 8). The code is in `source/core/src/minimize.rs` and `hvp.rs`. [IMPLEMENTATION.md](IMPLEMENTATION.md) covers the surrounding software. Literature references are given in brackets, e.g. [7]; the list is in [section 10](#10-ai-suggested-references). General textbooks for the optimisation part are [32] (line search, SQP, CG) and [19] (trust regions).
 
 ## 1. The problem
 
@@ -310,7 +310,25 @@ Timings on one thread (L = 22, Ai = 528, 6963 grid points): E+grad 174 → 49 ms
 - Always float64: the constraint iteration (A, V to 1e-7 … 1e-10), the state recorded after each step (E/Es, |Gp|, max|c| in the trace), Newton n (finite differences) and N, the Sobolev weights, the string profile, the climbing image and its parabola step, and all saved values.
 - S minimisation of a perturbed L = 12 stomatocyte ends at the same energy (difference 3e-14 aJ) and |Gp| ≈ 1e-11 with or without mixed precision; the coefficients differ by 7e-6 (relative) along the rigid rotations, which leave E unchanged.
 
-## 9. AI Suggested References
+## 9. Langevin dynamics and MALA (Ctrl+J, `--langevin`)
+
+**Target.** exp(−W/kT) with the penalty energy W = E + ρ((A − A_t)² + (V − V_t)²) of MemRBC.CUDA `MMC()`; every member is an independent chain.
+
+**Step.** Euler–Maruyama for the overdamped Langevin equation dx = −M∇W dt + √(2kT) M^½ dB:
+
+  y = x − dt M∇W(x) + √(2 kT dt) M^½ ξ.
+
+MALA [Roberts & Tweedie 1996] accepts y with min(1, exp(−(W(y) − W(x))/kT) q(x|y)/q(y|x)), q(y|x) ∝ exp(−|y − x + dt M∇W(x)|²_{M⁻¹}/(4 kT dt)); the chain then has exp(−W/kT) as its invariant distribution for any dt. Without the test (ULA) the stationary distribution is biased by O(dt) (for a Gaussian: variance / (1 − dt/2) with M = covariance; checked).
+
+**Mobility M.** M = S^½ (I − Σ_k (1 − c_k) q_k q_kᵀ) S^½ with the Sobolev weights S. In the whitened coordinates z = S^(−½)x the penalty adds stiffness κ_k = 2ρ·(eigenvalues of [S^½∇A, S^½∇V] Gram matrix) along two directions q_k. These are typically 10³–10⁴ times stiffer than the shape modes; with M = S, the stable dt is set by them and the shape modes relax 10³ times slower. c_k = κ_ref/κ_k, κ_ref the largest eigenvalue of S^½ H_E S^½ orthogonal to the q_k (25 power iterations with the exact Hessian-vector products of N). M is computed once per run at the start point, so it is a constant preconditioner and MALA remains exact; noise M^½ξ, drift M∇W and the inverse M⁻¹ in q are applied in O(n).
+
+**Step size.** Start at dt = sd²/(96 kT) with sd = 0.0065 (same variance per coefficient as the `MMC` proposal with power-1 weights). During the burn-in log dt += 0.05 (α − 0.574) per step (α the acceptance probability; 0.574 the asymptotically optimal MALA rate [Roberts & Rosenthal 1998]); at its end dt is the geometric mean over the second half and stays fixed. When a run starts at a minimum, the shape modes are still cold during the burn-in and the adapted dt can be larger than ideal at equilibrium (lower acceptance afterwards, still exact); a second run in the same session starts from the adapted dt.
+
+**Check (equipartition).** At a minimum each of the d = 3Ai − 3 quadratic degrees of freedom (the 3 rigid rotations leave W unchanged) holds kT/2: ⟨W⟩ − W_min = (d/2) kT, with W_min = E* − (λ_A² + λ_V²)/(4ρ) from the constrained minimum E* and its Lagrange multipliers. L12 stomatocyte (Ai = 168, d = 501), 8000 steps, burn-in 2000: MALA 255.6 / 252.2 kT (first / second half of the samples) for 250.5; ULA at dt = 0.01: 257.7 / 265.5 kT. With M = S: dt ≈ 1e-5 and only 10 kT after the same number of steps.
+
+**Relation to MMC.** `MMC()` is random-walk Metropolis with uniform proposals of amplitude sd/(l(l+1)); uniform proposals are fine there but not for MALA (the reverse proposal density of a shifted box vanishes for most moves in high dimension). Random-walk Metropolis needs O(d) steps per independent sample, MALA O(d^⅓) [Roberts & Rosenthal 1998].
+
+## 10. AI Suggested References
 
 One representative or original reference per topic, suggested by the AI assistant; the DOIs were checked against Crossref. Numbers are cited in brackets in the text. Refs. 9 and 37 have no DOI.
 

@@ -694,3 +694,49 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - `View.show_help`, `help_scroll`: Alt+H toggles; while open, ↑ ↓ PgUp PgDn Space Home End and the wheel scroll, Esc closes, any other key closes the help and is then handled as usual. The bottom hint line names Alt+H.
 - Checked in the Linux window (1000 × 800: two columns; 600 × 500: one column, scrolling) and in the Windows build under Wine.
 
+### 89. Langevin dynamics and MALA (Ctrl+J, --langevin)
+
+- `core/src/langevin.rs`: xoshiro256++ RNG (Box–Muller normals, one stream per member from seed and index); `Target` trait; `step()` (MALA / ULA with a `Precond`); `Precond` M = S^½(I − Σ(1 − c_k) q_k q_kᵀ)S^½ (apply, noise, inverse quadratic form); `constraint_precond()` (Area / Volume penalty normals, κ_ref by 25 power iterations with `lagrangian_hvp`); `ShapeTarget` (W = E + ρ(ΔA² + ΔV²), ρ = $par$rho); `Run` (members in parallel with `parallel_layout`, burn-in adaptation of dt towards 0.574, samples, snapshots).
+- `Doc::run_langevin`, `langevin_w` ($Langevin as $MMC plus dt, par with method, dt0, burnin, adapt, rho, seed, weights, constraint_mobility, precision), `lch_w` ($LCh entries as .lch_add()); written by `write_tracks` (replace $Langevin; append to an existing $LCh by patching its length; new elements otherwise) using `rwrite::item_bytes` (items for an existing stream: only symbols already defined, XDR or little-endian); MemRBC 0.7.0 conversions get them in the new object.
+- `shapes.rs`: `$LCh` snapshots (every member of every entry) read as snapshot shapes, labels `$LCh[[i]] member j (app step s)`, at most 20000; `la_label` replaces `la_index`.
+- Window: Ctrl+J (background run, live members, `LangHist` plot of E over the steps with burn-in and ⟨E⟩ ± sd), Alt+J MALA ↔ ULA, Shift+J plot; help overlay section "Langevin / MALA". CLI: `--langevin N[,dt]`, `--mala`, `--seed`, `--langevin-burnin`, `--langevin-snap`, `--langevin-sample`, `--langevin-adapt`, `--langevin-precond`, `--rho`; summary table; STOP_LANGEVIN.txt.
+- Tests (`core/tests/langevin.rs`): RNG moments; MALA on an anisotropic Gaussian exact (variance ratios 0.997–1.0), ULA biased as theory (1.109–1.118 for 1/(1 − dt/2) = 1.111); reduced-mobility preconditioner: noise covariance = M, inverse consistent, MALA exact; run / save / reload / second run appends to $LCh. `core/tests/langevin_shape.rs` (ignored, minutes): equipartition at the L12 minimum, MALA 255.6 / 252.2 kT for 250.5 kT; ULA dt = 0.01: 257.7 / 265.5 kT; with plain S the step was 1e-5 and only 10 kT were reached.
+
+### 90. Langevin trajectories in Ctrl+L / Ctrl+M; 100 snapshots per run
+
+- Snapshots every N/100 steps by default (window and `--langevin`; `--langevin-snap K` overrides), so a run of 1000 steps records 100 snapshots of all members in $LCh (before: one, every 1000 steps).
+- `ShapeSet.la_member` (member, step) for $LCh and session snapshots; `Doc::trajectory(j)`, `Doc::member_of(j)`, `Doc::with_snapshots(snaps)` (the run's snapshots become trajectory shapes after a window run; grid switch, string run, $Langevin and $LCh carried over).
+- `View::frame_seq`: Ctrl+L / Ctrl+M use the current member's trajectory when the Langevin plot is on or a trajectory snapshot is selected (also $LCh from R files), else the member sweep; GIF `<file>-langevin-member<k>[-plot].gif`; the Langevin plot marks the step of the frame.
+- Checked in the Linux window: `300` Ctrl+J on chain.qs2 → 100 snapshots × 7 members; Ctrl+Shift+L plays 100 frames with the step marker; Ctrl+Shift+M wrote a 100-frame GIF (7.5 MB at 1000 × 800).
+
+### 91. Parameter dialog (Alt+E): elastic moduli and reference z scale
+
+- `Doc::with_params([K_b, K_ADE, Ka, mu], zscale)`: new `Params` and the Z column of ARef multiplied by `zscale`; models, display model and minimisation model rebuilt (same grid, also the Ctrl+G one, and the same Sobolev weights), SEN reference recomputed from ARef; sessions kept, each with a "Params" trace row (method code 8); `par_new` / `ref_new` for saving.
+- `ShapeSet.par_nodes`, `Doc.par_off`: payload offsets of the $par doubles, resolved at loading; `write_par` writes the four moduli in place; `write_ref` writes $ref as for Shift+Ctrl+F.
+- Keys `Key::Enter`, `Backspace`, `Tab`, and `Char('.')` (period, numpad decimal, comma) on Windows and Linux / macOS. Dialog `ParamEdit` / `draw_params`: fields with caret, the reference semi-axes, error line; Enter applies, Esc cancels; it takes all keys while open.
+- Test `core/tests/params.rs` (L12-stomatoflip): K_b × 1.5 → W_H × 1.5 exactly, W_ADE and Ws unchanged; reference z × 1.1 with Ka × 2, mu × 0.5: Ws 1.4997 → 4.9674, W_H unchanged; saved and reloaded: $par values and ARef as set, E equal to 1e-9. Window: Linux (Xvfb) and Windows build under Wine (Alt+E, Tab, typing 7.5, Backspace, 25 → Ka 7.25).
+
+### 92. Parameter dialog: absolute reference coefficients x, y, z; standard values
+
+- `Doc::ref_coefs(aref)`: column lengths of ARef (the l = 1 coefficient of each coordinate for an axis-parallel ellipsoid; semi-axis = 0.4886 × coefficient). `Doc::with_params(moduli, [x, y, z])` sets them absolutely (each column rescaled, direction kept; a zero column takes the direction of ARef_standard()).
+- Dialog with 7 fields (K_b, K_ADE, Ka, mu, ref x, ref y, ref z), each with a "standard" button (MemRBC defaults: Params::default(), ARef_standard() = 7.731, 7.731, 5.076) and the S key for the selected field; buttons "all standard", "Apply (Enter)", "Cancel (Esc)"; clicks are hit-tested against the rectangles of the last drawing (`ParamEdit.hits`); the dialog takes all clicks and keys while open. The semi-axis of the typed coefficient is shown live.
+- Test `core/tests/params.rs`: z set to 1.1 × 5.076 with x, y kept (ARef columns as expected); setting x, y, z to the standard values gives ARef_standard(); saving / reloading as before. Window (Linux): Ka typed 9, then its "standard" button → 5, ref z typed 6, Apply button → only the reference changed (7.731, 7.731, 5.076 → 6). Windows under Wine: ref z 5.5 by keys.
+
+### 93. Langevin / MALA in MemRBC.CUDA (R)
+
+- `R/Langevin.R` of MemRBC.CUDA: `Langevin(ch, nsteps, dt, kT, mala = TRUE, burnin, adapt, target_acc, precond = "auto", sample_every, LChfreq = nsteps / 100, seed, chunk, ...)`, all members batched on the GPU; helpers `.lg_precond` (QR of S^½∇Q per member on the CPU, eigen of the penalty stiffness, κ_ref by power iteration with `.ch_hvp_op`), `.lg_apply` / `.lg_noise` / `.lg_invquad` (mobility M, M^½, M⁻¹ in O(n)), `.lg_eval` (W and ∇W with `.ch_eg`, chunked); NAMESPACE export, man/Langevin.Rd, NEWS, `$Langevin` dropped by the member operations like `$MMC`; test `tests/testthat/test-langevin.R` (needs torch; not run in the build environment, which has no torch: only parsed and the Rd checked with R 4.1).
+
+### 94. Constraint targets A, V, C in the parameter dialog; C target keys
+
+- `ShapeSet.ctargets` (C target per shape, kept through insert / remove / snapshots), `Doc::target(j)`, `Doc::c_target(j)`, `Doc::with_targets(j, [A, V], C)`: new targets for member j (no energies recomputed); `fix_c(j)` is on for a member with a C target (unless Alt+C "off"); new sessions and Alt+C switches use the C target; an existing session gets `Session::set_targets` (targets, C, reset BB / trust region, "Targets" trace row, method code 9).
+- Saving: `write_targets` (in place, $target columns Area / Volume and Curv if that row exists; `ChainNodes.target_curv`), and `write_chain` for restructured chains applies edited targets to the members from the file as well.
+- Dialog: fields 8–10 "A target", "V target", "C target" for the current member with "present" buttons; "all standard" resets only the moduli and the reference. Keys Alt+PageUp / Alt+PageDown (± 0.1, Shift ± 0.01, count multiplies) via `View::step_c_target`; info panel line "targets: A … V … C …".
+- Test `core/tests/targets.rs` (L12-stomatoflip, member 1): A + 0.5, V − 0.5, C + 0.3 set while a session exists; 12 Newton steps reach A 140.5, V 99.5, C 81.1802 to 1e-7 (E 109.3525 → 109.6897); saved $target read back. Window (Linux): Alt+PageUp, Alt+Shift+PageUp, Alt+PageDown → 80.8802 → 80.9802 → 80.9902 → 80.8902; V target 99.8 in the dialog applied.
+
+### 95. Snapshots after every 3 h of computation
+
+- `core/src/autosave.rs`: process-wide computation clock (`Work` guards in the window's minimisation thread, `Doc::run_string`, `Doc::run_langevin`, `--steps`, `--overall-process`), interval (default 3 h, `set_interval_hours`, `--snapshot-hours`), base file (`set_base`: the window's file, the command-line input), `due`, `minutes_left`, `countdown`, `saved`, `last`.
+- `Doc::autosave_if_due` at safe points: after each minimisation step (session unlocked), after each string iteration (the run state put back into the document for $StringTrans), after each Langevin block (the run so far as $Langevin, its snapshots in $LCh), after each step of `--steps` / `--overall-process`; writes `Doc::snapshot_path` = `<stem>-snapshot.qs2` (RData for RData input).
+- Countdown: window, bottom right of the 3D view while computing ("next snapshot in N min of computation", "last snapshot (time)"); command line: Langevin progress lines, every 10th string iteration, `--overall-process` lines.
+- Checked with short intervals: `--steps 200S` (snapshots every ~0.7 s of computation), `--langevin 300` (snapshot with $Langevin and 90 $LCh entries mid-run), `--string 6` (snapshot with $StringTrans), window Ctrl+J (two snapshots, countdown and last-snapshot lines shown).
+

@@ -95,11 +95,28 @@ struct Writer {
     b: Vec<u8>,
     syms: HashMap<String, usize>,
     nref: usize,
+    /// little-endian (native binary format) instead of XDR
+    le: bool,
+    /// only the symbols in `syms` may be used (an item inserted into an existing stream must not define new
+    /// reference-table entries); `fail` is set otherwise
+    frozen: bool,
+    fail: bool,
 }
 
 impl Writer {
     fn int(&mut self, v: i32) {
-        self.b.extend_from_slice(&v.to_be_bytes());
+        if self.le {
+            self.b.extend_from_slice(&v.to_le_bytes());
+        } else {
+            self.b.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn dbl(&mut self, v: f64) {
+        if self.le {
+            self.b.extend_from_slice(&v.to_le_bytes());
+        } else {
+            self.b.extend_from_slice(&v.to_be_bytes());
+        }
     }
     fn charsxp(&mut self, s: Option<&str>) {
         match s {
@@ -117,7 +134,16 @@ impl Writer {
     }
     fn sym(&mut self, name: &str) {
         if let Some(&i) = self.syms.get(name) {
-            self.int(((i << 8) | 255) as i32);
+            if i < (1 << 23) {
+                self.int(((i << 8) | 255) as i32);
+            } else {
+                self.int(255);
+                self.int(i as i32);
+            }
+            return;
+        }
+        if self.frozen {
+            self.fail = true;
             return;
         }
         self.int(1);
@@ -142,8 +168,8 @@ impl Writer {
         match &w.v {
             V::Real(x) => {
                 self.int(x.len() as i32);
-                for v in x {
-                    self.b.extend_from_slice(&v.to_be_bytes());
+                for &v in x {
+                    self.dbl(v);
                 }
             }
             V::Int(x) | V::Lgl(x) => {
@@ -179,7 +205,7 @@ impl Writer {
 
 /// serialization stream (XDR, version 3, "UTF-8") of `w`
 pub fn serialize(w: &W) -> Vec<u8> {
-    let mut wr = Writer { b: Vec::new(), syms: HashMap::new(), nref: 0 };
+    let mut wr = Writer { b: Vec::new(), syms: HashMap::new(), nref: 0, le: false, frozen: false, fail: false };
     wr.b.extend_from_slice(b"X\n");
     wr.int(3);
     wr.int(0x0004_0601); // written "as" R 4.6.1
@@ -189,3 +215,13 @@ pub fn serialize(w: &W) -> Vec<u8> {
     wr.item(w);
     wr.b
 }
+
+/// `w` as one item to insert into an existing serialization stream (XDR if `xdr`, else native little-endian),
+/// with the symbols it uses taken as references to their earlier definitions in that stream (`known`: symbol name
+/// -> reference index). None if `w` needs a symbol that is not in `known`.
+pub fn item_bytes(w: &W, xdr: bool, known: &HashMap<String, usize>) -> Option<Vec<u8>> {
+    let mut wr = Writer { b: Vec::new(), syms: known.clone(), nref: 0, le: !xdr, frozen: true, fail: false };
+    wr.item(w);
+    (!wr.fail).then_some(wr.b)
+}
+
