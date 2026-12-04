@@ -135,6 +135,8 @@ pub struct ShapeSet {
     pub la_label: Vec<String>,
     /// per snapshot: (member, step) for trajectory snapshots ($LCh, Langevin runs of the session); None for $LA
     pub la_member: Vec<Option<(usize, f64)>>,
+    /// $Langevin of the file (viewer or MemRBC.CUDA Langevin()): E per member over the recorded steps, for the plot
+    pub langevin_rec: Option<LangevinRec>,
     pub c0: Vec<f64>,
     pub c0_attr: Option<Vec<f64>>,
     pub par: Params,
@@ -759,6 +761,28 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         }
     }
     let n_la = la_label.len();
+    // $Langevin: E per member over the recorded samples (sample$E [rows, N], after par$burnin every par$sample_every)
+    let langevin_rec = obj.get_exact("Langevin").and_then(|l| {
+        let e = l.path(&["sample", "E"])?;
+        let v = e.num()?;
+        let d = e.dim().unwrap_or_else(|| vec![v.len(), 1]);
+        let (r, nc) = (d[0], d.get(1).copied().unwrap_or(1));
+        if r == 0 || r * nc != v.len() {
+            return None;
+        }
+        let num = |p: &[&str]| l.path(p).and_then(|x| x.num1());
+        let burnin = num(&["par", "burnin"]).unwrap_or(0.0).max(0.0);
+        let se = num(&["par", "sample_every"]).unwrap_or(1.0).max(1.0);
+        Some(LangevinRec {
+            e: (0..nc).map(|j| v[j * r..(j + 1) * r].to_vec()).collect(),
+            burnin,
+            sample_every: se,
+            steps: num(&["steps"]).unwrap_or(burnin + r as f64 * se),
+            mala: l.path(&["par", "method"]).map_or(true, |m| m.strings().join("") != "ULA"),
+            acc: l.get_exact("acc_rate").and_then(|x| x.num()).unwrap_or_default(),
+            dt: l.get_exact("dt").and_then(|x| x.num()).unwrap_or_default(),
+        })
+    });
 
     let aref = match aref.as_ref().and_then(mat) {
         Some((v, mut nr, nc)) if nc >= 3 => {
@@ -841,10 +865,24 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         assumed.retain(|a| a != "standard ellipsoid SEN reference");
         assumed.push("no SEN reference ($ref NULL): Ws = 0 as in MemRBC.CUDA \u{2013} Shift+Ctrl+F inserts the standard one".into());
     }
-    Ok(ShapeSet { sen, string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, ctargets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_label, la_member, par_nodes, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { sen, string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, ctargets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_label, la_member, langevin_rec, par_nodes, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes
 pub fn is_memrbc(o: &RObj) -> bool {
     o.inherits(&["MemRBC", "MemChain", "MemRBC_Ens"]) || matches!(o.val, RVal::Real(_))
 }
+
+/// $Langevin of a file, for the E-over-steps plot (Shift+J) and the trajectory animation
+#[derive(Clone, Debug)]
+pub struct LangevinRec {
+    /// E per member over the samples
+    pub e: Vec<Vec<f64>>,
+    pub burnin: f64,
+    pub sample_every: f64,
+    pub steps: f64,
+    pub mala: bool,
+    pub acc: Vec<f64>,
+    pub dt: Vec<f64>,
+}
+

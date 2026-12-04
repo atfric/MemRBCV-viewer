@@ -47,6 +47,25 @@ pub fn busy() -> usize {
 // events
 
 /// notifications from background threads to the window (delivered on the UI thread via [View::notify])
+/// the E-over-steps history of a $Langevin stored in the file (Shift+J shows it)
+fn lang_hist_of(doc: &Option<Arc<Doc>>) -> Option<LangHist> {
+    let r = doc.as_ref()?.set.as_ref().ok()?.langevin_rec.clone()?;
+    let rows = r.e.first().map_or(0, |e| e.len());
+    // at most about 4000 points per member for the plot
+    let stride = (rows / 4000).max(1);
+    let idx: Vec<usize> = (0..rows).step_by(stride).collect();
+    Some(LangHist {
+        step: idx.iter().map(|&i| (r.burnin + (i + 1) as f64 * r.sample_every).round() as usize).collect(),
+        e: r.e.iter().map(|v| idx.iter().map(|&i| v[i]).collect()).collect(),
+        acc: r.acc.clone(),
+        dt: r.dt.clone(),
+        steps: r.steps.round().max(1.0) as usize,
+        burnin: r.burnin.round() as usize,
+        mala: r.mala,
+        done: true,
+    })
+}
+
 /// history of a Langevin run for the plot: per block the step and every member's E
 #[derive(Clone, Debug, Default)]
 pub struct LangHist {
@@ -366,6 +385,7 @@ impl View {
             Ok(d) => (Some(d), None),
             Err(e) => (None, Some(e)),
         };
+        let lang_hist0 = lang_hist_of(&doc);
         let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
         View {
             doc,
@@ -416,7 +436,7 @@ impl View {
             string_cache: None,
             string_live: Arc::new(Mutex::new(None)),
             lang_set: Default::default(),
-            lang_hist: Arc::new(Mutex::new(None)),
+            lang_hist: Arc::new(Mutex::new(lang_hist0)),
             show_langevin: false,
             traj_member: None,
             region_mode: 0,
@@ -560,6 +580,11 @@ impl View {
     fn ensure_grad(&mut self) {
         let Some(doc) = self.doc.clone() else { return };
         let j = self.shape;
+        // not for the frames of a GIF / dry run over a trajectory (one background job per frame, each holding the
+        // gradient and spicule data of a snapshot)
+        if self.sweeping && self.traj_member.is_some() && j >= doc.n_shapes() {
+            return;
+        }
         if doc.n_shapes() == 0 || (doc.cached_grad(j).is_some() && doc.cached_spicules(j).is_some()) || self.pending.contains(&j) {
             return;
         }
@@ -708,6 +733,13 @@ impl View {
     /// animation step (call every [PLAY_MS] while [View::playing])
     pub fn tick(&mut self) -> Resp {
         if let Some((seq, k, saved)) = self.dry.take() {
+            // a trajectory frame shown: its computed data dropped again (long trajectories at high L)
+            if let (Some(d), true) = (self.doc.clone(), self.traj_member.is_some()) {
+                let prev = self.shape;
+                if prev >= d.n_shapes() && !d.is_edited(prev) {
+                    d.set_coef(prev, None);
+                }
+            }
             if k + 1 < seq.len() {
                 self.shape = seq[k + 1];
                 self.main = self.shape;
@@ -1438,6 +1470,25 @@ impl View {
         Resp { redraw: true, title: true, ..Default::default() }
     }
 
+    /// label of a trajectory snapshot in GIF frames: method and position in the member's trajectory, e.g.
+    /// "Langevin (MALA) snapshot 117 / 221"
+    fn traj_label(&self, d: &Doc) -> Option<String> {
+        let tr = d.trajectory(self.shape);
+        let k = tr.iter().position(|x| x.0 == self.shape)?;
+        let lab = d.shape_label(self.shape);
+        // the app recorded with the snapshot ("... (Langevin step 17)"); Langevin with MALA / ULA from the run
+        let app = lab.split_once(" (").and_then(|x| x.1.split_once(" step").map(|y| y.0.to_string())).unwrap_or_default();
+        let mala = self.lang_hist.lock().unwrap().as_ref().map(|h| h.mala);
+        let what = match (app.as_str(), mala) {
+            ("Langevin", Some(true)) | ("", Some(true)) => "Langevin (MALA)".to_string(),
+            ("Langevin", Some(false)) | ("", Some(false)) => "Langevin (ULA)".to_string(),
+            ("", None) => "trajectory".to_string(),
+            (a, _) => a.to_string(),
+        };
+        let step = tr[k].1;
+        Some(format!("{what} snapshot {} / {}  \u{b7}  step {}", k + 1, tr.len(), crate::rser::fmt_g(step)))
+    }
+
     /// plot panel of a Langevin run: E (aJ) of the current member over the steps (burn-in shaded), the mean and
     /// mean +- sd after the burn-in, acceptance and step dt
     fn draw_langevin(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
@@ -1454,7 +1505,7 @@ impl View {
         } else {
             frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
         }
-        let title = format!("Langevin ({}) member {}: E over the steps", if h.mala { "MALA" } else { "ULA" }, j + 1);
+        let title = if h.e.len() > 1 { format!("Langevin ({}) member {}: E over the steps", if h.mala { "MALA" } else { "ULA" }, j + 1) } else { format!("Langevin ({}): E over the steps", if h.mala { "MALA" } else { "ULA" }) };
         text(g, rx + 14, ry + 8, &title, fsize, FontKind::Normal, fg, Align::Left);
         let info = format!(
             "step {} / {}{}  \u{b7}  acceptance {}  \u{b7}  dt {}  \u{b7}  Shift+J off",
@@ -2152,19 +2203,28 @@ impl View {
     /// the GIF's speed, without writing anything; Esc stops
     /// frames of Ctrl+L / Ctrl+M: the recorded trajectory of the current member (Langevin snapshots, $LCh) when
     /// the Langevin plot is shown or a trajectory snapshot is selected; otherwise the sweep over the members
-    fn frame_seq(&self, d: &Doc) -> (Vec<usize>, Option<usize>) {
-        if self.show_langevin || self.shape >= d.n_shapes() {
+    fn frame_seq(&mut self, d: &Doc, maxf: usize) -> (Vec<usize>, Option<usize>) {
+        // also a single member (no member sweep possible) with a recorded trajectory
+        if self.show_langevin || self.shape >= d.n_shapes() || d.n_shapes() < 2 {
             let tr = d.trajectory(self.shape);
             if tr.len() >= 2 {
-                return (tr.iter().map(|x| x.0).collect(), d.member_of(self.shape));
+                let all: Vec<usize> = tr.iter().map(|x| x.0).collect();
+                // long trajectories: condensed to frames of significant shape change
+                if all.len() > maxf {
+                    let (kept, th) = d.condense_trajectory(&all, maxf);
+                    println!("trajectory condensed: {} \u{2192} {} frames (shape change between frames \u{2265} {:.3e} in the W metric, rigid rotations removed; a typed count sets the number, e.g. 300 Ctrl+M)", all.len(), kept.len(), th);
+                    self.message = Some(format!("{} \u{2192} {} frames (shape change \u{2265} {:.3})", all.len(), kept.len(), th));
+                    return (kept, d.member_of(self.shape));
+                }
+                return (all, d.member_of(self.shape));
             }
         }
         (Self::sweep(d.n_shapes()), None)
     }
 
-    fn start_dry(&mut self, with_plot: bool) -> Resp {
+    fn start_dry(&mut self, with_plot: bool, maxf: usize) -> Resp {
         let Some(d) = self.doc.clone() else { return Resp::none() };
-        let (seq, traj) = self.frame_seq(&d);
+        let (seq, traj) = self.frame_seq(&d, maxf);
         if seq.is_empty() || self.min_busy {
             self.message = Some(if self.min_busy { "a minimisation step is still running".into() } else { "a sweep needs a chain of at least 2 members, or a recorded trajectory (Langevin)".into() });
             return Resp::redraw();
@@ -2172,7 +2232,9 @@ impl View {
         self.traj_member = traj;
         let saved = (self.shape, self.main, self.show_profile);
         self.playing = false;
-        self.message = None;
+        if traj.is_none() {
+            self.message = None;
+        }
         if !with_plot {
             self.show_profile = false;
         }
@@ -2196,23 +2258,35 @@ impl View {
     /// Ctrl+M (3D only) / Ctrl+Shift+M (3D and plot): an animated GIF of the forward and backward sweep over the
     /// chain, rendered as the window shows it now (size, rotation, colouring, info panel, scatter plot, ...);
     /// the frames are encoded in the background
-    fn make_gif(&mut self, with_plot: bool) -> Resp {
+    fn make_gif(&mut self, with_plot: bool, maxf: usize) -> Resp {
         let Some(d) = self.doc.clone() else { return Resp::none() };
         let n = d.n_shapes();
-        let (seq, traj) = self.frame_seq(&d);
+        let (seq, traj) = self.frame_seq(&d, maxf);
         if seq.is_empty() || self.min_busy {
             self.message = Some(if self.min_busy { "a minimisation step is still running".into() } else { "a sweep needs a chain of at least 2 members, or a recorded trajectory (Langevin)".into() });
             return Resp::redraw();
         }
         self.traj_member = traj;
         let out = self.gif_path(&d, with_plot);
-        // all members (or frames) computed first (the plot shows every member)
-        for j in 0..n {
-            d.view(j);
-        }
-        for &j in &seq {
-            d.view(j);
-        }
+        // the members first (the plot shows every member); the frames are computed batch by batch below
+        let prepare = |todo: &[usize]| {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let nt = crate::geom::total_threads().max(1).min(todo.len().max(1));
+            let work = || {
+                crate::geom::serial(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&j) = todo.get(i) else { break };
+                    d.view(j);
+                })
+            };
+            std::thread::scope(|sc| {
+                for _ in 1..nt {
+                    sc.spawn(&work);
+                }
+                work();
+            });
+        };
+        prepare(&(0..n).collect::<Vec<usize>>());
         let saved = (self.shape, self.main, self.show_profile, self.message.take(), self.playing);
         self.playing = false;
         if !with_plot {
@@ -2221,10 +2295,23 @@ impl View {
         let (w, h) = (self.last_size.0.max(64), self.last_size.1.max(64));
         let mut frames: Vec<Vec<u32>> = Vec::with_capacity(seq.len());
         self.sweeping = true;
-        for &j in &seq {
-            self.shape = j;
-            self.main = j;
-            frames.push(self.paint(w, h).px);
+        // frames in batches: computed side by side, rendered, and the computed data of trajectory snapshots dropped
+        // again (a long trajectory at high L would otherwise keep every frame's mesh in memory)
+        let batch = 2 * crate::geom::total_threads().max(1);
+        for part in seq.chunks(batch) {
+            prepare(part);
+            for &j in part {
+                self.shape = j;
+                self.main = j;
+                frames.push(self.paint(w, h).px);
+            }
+            if traj.is_some() {
+                for &j in part {
+                    if j >= n && !d.is_edited(j) {
+                        d.set_coef(j, None);
+                    }
+                }
+            }
         }
         self.sweeping = false;
         self.traj_member = None;
@@ -2239,9 +2326,10 @@ impl View {
         let guard = BusyGuard::new();
         std::thread::spawn(move || {
             let _guard = guard;
-            let r = write_gif(&out, &frames, w, h, (PLAY_MS / 10) as u16);
+            let nfr = frames.len();
+            let r = write_gif(&out, frames, w, h, (PLAY_MS / 10) as u16);
             *done.lock().unwrap() = Some(match r {
-                Ok(bytes) => format!("saved {} ({} frames, {:.1} MB)", out.display(), frames.len(), bytes as f64 / 1e6),
+                Ok(bytes) => format!("saved {} ({} frames, {:.1} MB)", out.display(), nfr, bytes as f64 / 1e6),
                 Err(e) => format!("cannot write {}: {e}", out.display()),
             });
             if let Some(f) = &nf {
@@ -2759,8 +2847,9 @@ impl View {
                 'V' => self.save_object(),
                 'W' if !m.ctrl => self.save_member(),
                 'S' => self.run_min(if m.shift { 'S' } else { 's' }, count),
-                'M' if m.ctrl => self.make_gif(m.shift),
-                'L' if m.ctrl => self.start_dry(m.shift),
+                // a typed count: the number of frames of a trajectory (default 200, see Doc::condense_trajectory)
+                'M' if m.ctrl => self.make_gif(m.shift, if self.rep_given { count as usize } else { GIF_FRAMES }),
+                'L' if m.ctrl => self.start_dry(m.shift, if self.rep_given { count as usize } else { GIF_FRAMES }),
                 'N' if m.ctrl => {
                     self.minus_c0sq = !self.minus_c0sq;
                     Resp::redraw()
@@ -3047,6 +3136,24 @@ impl View {
                 }
             }
             _ => {}
+        }
+        // GIF / dry run over a trajectory: the snapshot as "Langevin (MALA) snapshot k / K" instead of its label
+        // ($LCh[[i]] member j (app step s)); no snapshot-browsing hint
+        if let (Some(d), true) = (&doc, self.sweeping && self.traj_member.is_some() && self.shape >= n) {
+            if let Some(tl) = self.traj_label(d) {
+                // the counter as the (bold) head line, the file name below it; the snapshot label, the browsing hint,
+                // the gradient norms (not computed for frames) and the minimisation time left out
+                let lab = d.shape_label(self.shape);
+                for l in lines.iter_mut() {
+                    if l.contains(&lab) {
+                        *l = l.replace(&lab, "").trim().to_string();
+                    }
+                }
+                lines.retain(|l| !l.is_empty() && !l.starts_with("Shift+\u{2190}\u{2192}:") && !l.starts_with("|G") && !l.starts_with("TEMT"));
+                if !lines.is_empty() {
+                    lines.insert(0, tl);
+                }
+            }
         }
         if !lines.is_empty() || !mono.is_empty() {
             let lh = fh + 4;
@@ -3846,37 +3953,48 @@ pub fn regions_line(r: &crate::regions::Regions, mode: u8) -> String {
 
 /// animated GIF (looping) of frames 0xRRGGBB, `delay` in 1/100 s; colour quantisation of the frames in parallel;
 /// returns the file size
-pub fn write_gif(out: &std::path::Path, frames: &[Vec<u32>], w: usize, h: usize, delay: u16) -> std::io::Result<u64> {
+pub fn write_gif(out: &std::path::Path, frames: Vec<Vec<u32>>, w: usize, h: usize, delay: u16) -> std::io::Result<u64> {
     let (wu, hu) = (w.min(65535) as u16, h.min(65535) as u16);
     let nt = crate::geom::nthreads().max(1);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: Vec<Mutex<Option<gif::Frame<'static>>>> = (0..frames.len()).map(|_| Mutex::new(None)).collect();
-    let work = || loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        if i >= frames.len() {
-            break;
-        }
-        let mut rgba: Vec<u8> = Vec::with_capacity(w * h * 4);
-        for &p in &frames[i] {
-            rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
-        }
-        let mut f = gif::Frame::from_rgba_speed(wu, hu, &mut rgba, 10);
-        f.delay = delay;
-        *done[i].lock().unwrap() = Some(f);
-    };
-    std::thread::scope(|sc| {
-        for _ in 1..nt {
-            sc.spawn(&work);
-        }
-        work();
-    });
     let file = std::fs::File::create(out)?;
     let mut enc = gif::Encoder::new(std::io::BufWriter::new(file), wu, hu, &[]).map_err(std::io::Error::other)?;
     enc.set_repeat(gif::Repeat::Infinite).map_err(std::io::Error::other)?;
-    for f in done {
-        if let Some(fr) = f.into_inner().unwrap() {
-            enc.write_frame(&fr).map_err(std::io::Error::other)?;
+    // in batches of 2 x threads: quantised side by side, written in order, the source frames freed as they go
+    let mut src: Vec<Option<Vec<u32>>> = frames.into_iter().map(Some).collect();
+    let total = src.len();
+    let mut start = 0;
+    while start < total {
+        let end = (start + 2 * nt).min(total);
+        let slots: Vec<Mutex<Option<Vec<u32>>>> = src[start..end].iter_mut().map(|f| Mutex::new(f.take())).collect();
+        let done: Vec<Mutex<Option<gif::Frame<'static>>>> = (start..end).map(|_| Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= slots.len() {
+                break;
+            }
+            let Some(px) = slots[i].lock().unwrap().take() else { continue };
+            let mut rgba: Vec<u8> = Vec::with_capacity(w * h * 4);
+            for &p in &px {
+                rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+            }
+            drop(px);
+            let mut f = gif::Frame::from_rgba_speed(wu, hu, &mut rgba, 10);
+            f.delay = delay;
+            *done[i].lock().unwrap() = Some(f);
+        };
+        std::thread::scope(|sc| {
+            for _ in 1..nt {
+                sc.spawn(&work);
+            }
+            work();
+        });
+        for f in done {
+            if let Some(fr) = f.into_inner().unwrap() {
+                enc.write_frame(&fr).map_err(std::io::Error::other)?;
+            }
         }
+        start = end;
     }
     drop(enc);
     Ok(std::fs::metadata(out)?.len())
@@ -3976,6 +4094,7 @@ pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Alt+J", "MALA \u{2194} unadjusted Langevin"),
             ("Shift+J", "E-over-steps plot on / off"),
             ("Ctrl+L / Ctrl+M", "with the plot on: trajectory of the member"),
+            ("count Ctrl+L / M", "frames of a trajectory (default 200)"),
         ],
     ),
     (
@@ -4103,6 +4222,9 @@ fn draw_help(g: &mut Image, scroll: i32, dark: bool, small: bool) -> i32 {
     }
     scroll
 }
+
+/// frames of a trajectory GIF / dry run (Ctrl+M / Ctrl+L) unless a count is typed
+pub const GIF_FRAMES: usize = 200;
 
 /// fields of the parameter dialog (Alt+E): name, description
 const PARAM_FIELDS: [(&str, &str); 10] = [

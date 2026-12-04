@@ -740,3 +740,21 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - Countdown: window, bottom right of the 3D view while computing ("next snapshot in N min of computation", "last snapshot (time)"); command line: Langevin progress lines, every 10th string iteration, `--overall-process` lines.
 - Checked with short intervals: `--steps 200S` (snapshots every ~0.7 s of computation), `--langevin 300` (snapshot with $Langevin and 90 $LCh entries mid-run), `--string 6` (snapshot with $StringTrans), window Ctrl+J (two snapshots, countdown and last-snapshot lines shown).
 
+### 96. Trajectory GIF / dry run for single-member chains and files with $LCh
+
+- Ctrl+L / Ctrl+M on a single-member chain with recorded snapshots used the member sweep (impossible with one member: "needs a chain of at least 2 members"). `View::frame_seq` now takes the trajectory also when the chain has fewer than 2 members.
+- `ShapeSet.langevin_rec` (`$Langevin$sample$E`, `par$burnin`, `par$sample_every`, `steps`, `par$method`, `acc_rate`, `dt`) → `LangHist` at opening (thinned to ~4000 points): Shift+J shows E over the recorded samples of a file, and the GIF with the plot marks each frame's step.
+- Memory / time for long trajectories at high L: frames computed in batches of 2 × threads (views in parallel), the snapshot data dropped after rendering (also in the dry run); no background gradient / spicule job per trajectory frame (`ensure_grad` skipped while sweeping a trajectory); `write_gif` quantises in batches and frees the source frames as it goes. S90f-C017-38spikes-MALA.qs2 (L = 28, N = 1, 221 $LCh snapshots): Ctrl+M 136 s, peak 2.6 GB (1.05 GB before), GIF 26.9 MB; before: killed for memory (3.9 GB machine).
+- Checked: a single member cut from chain.qs2 (`--keep N:4`), `--langevin 300`, reopened: Ctrl+L plays 100 frames, Ctrl+M writes the GIF without Shift+J.
+
+### 97. Condensing long trajectories for the GIF (significant shape change)
+
+- `Doc::condense_trajectory(frames, max)`: greedy selection along the trajectory, a frame kept when its distance to the last kept frame is ≥ th; distance |R b − a|_W with the optimal rotation R (`string::best_rotation`, Horn quaternion, weights 1/wf) and W = 1/wf; first and last frame always; th by bisection (40 steps) so that as many frames as possible, at most `max`, remain; changes below 1e-9 × |a|_W never count.
+- `View::frame_seq(d, maxf)`: trajectories longer than `maxf` (default `GIF_FRAMES` = 200, typed count with Ctrl+L / Ctrl+M) are condensed; message with the threshold.
+- Test `core/tests/condense.rs`: 30 rigidly rotated copies of a member → 2 frames (rotations do not count); a 400-step Langevin trajectory → 50 frames, 17 of them in the first 100 steps (relaxation), 10 in the last 100. Window: S90f-C017-38spikes-MALA.qs2, 221 → 50 frames (`50` Ctrl+L, threshold 6.14) and → 200 (default, 2.63).
+
+### 98. GIF header of trajectory frames
+
+- In the frames of Ctrl+L / Ctrl+M over a trajectory the info panel shows "Langevin (MALA) snapshot k / K   C0 = …" (k the position in the member's trajectory, K its length; the method from the snapshot's app and the run's MALA / ULA; "MMC" etc. for R trajectories) instead of "$LCh[[i]] member j (app step s)"; the "Shift+←→: … snapshots" hint is left out; the Langevin plot title names no member for a single-member chain; the condensing message in the window is short (the full one goes to the terminal).
+- (2026-12-04) The counter is the bold head line of the frame, "Langevin (MALA) snapshot k / K · step s" (s the step of the run recorded with the snapshot), the file name below it; the shape line keeps only "C0 = …"; the |G| / |Gp| line (not computed for frames) and "TEMT" are left out. There is no physical time to show: the Langevin time is that of the Sobolev metric (mobility S), not of a hydrodynamic model.
+

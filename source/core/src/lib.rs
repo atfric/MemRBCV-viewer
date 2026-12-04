@@ -1875,6 +1875,70 @@ impl Doc {
         Ok(d)
     }
 
+    /// a trajectory (shape indices in recorded order) condensed to at most `max` frames by significant shape
+    /// change: walking along the trajectory, a frame is kept when its distance to the last kept frame reaches a
+    /// threshold; the distance is that of the coefficients in the Sobolev metric (|x|_W, W = 1/wf, as the string
+    /// arc length) after the optimal rigid rotation onto the last kept frame, so rotational diffusion does not count.
+    /// The threshold is chosen (bisection) so that as many frames as possible, at most `max`, are kept; first and last
+    /// frame always. Returns the kept frames and the threshold.
+    pub fn condense_trajectory(&self, frames: &[usize], max: usize) -> (Vec<usize>, f64) {
+        let max = max.max(2);
+        if frames.len() <= max {
+            return (frames.to_vec(), 0.0);
+        }
+        let Some(mm) = self.min_model() else { return (frames.to_vec(), 0.0) };
+        let co: Vec<Vec<f64>> = frames.iter().map(|&j| self.coef(j).unwrap_or_default()).collect();
+        if co.iter().any(|c| c.len() != 3 * mm.ai) {
+            return (frames.to_vec(), 0.0);
+        }
+        let dist = |a: &[f64], b: &[f64]| -> f64 {
+            let r = string::best_rotation(&mm, a, b);
+            let rb = string::rotate(b, &r, mm.ai);
+            let d: Vec<f64> = rb.iter().zip(a).map(|(x, y)| x - y).collect();
+            mm.nw(&d)
+        };
+        let pick = |th: f64| -> Vec<usize> {
+            let mut kept = vec![0usize];
+            let mut last = 0usize;
+            for i in 1..co.len() - 1 {
+                if dist(&co[last], &co[i]) >= th {
+                    kept.push(i);
+                    last = i;
+                }
+            }
+            kept.push(co.len() - 1);
+            kept
+        };
+        // changes below round-off (relative 1e-9, e.g. pure rotations) never count
+        let floor = 1e-9 * mm.nw(&co[0]).max(1e-300);
+        let at_floor = pick(floor);
+        if at_floor.len() <= max {
+            return (at_floor.into_iter().map(|i| frames[i]).collect(), floor);
+        }
+        // upper bound of the threshold: the largest distance from the first frame
+        let mut hi = co.iter().map(|c| dist(&co[0], c)).fold(0.0f64, f64::max).max(floor);
+        let mut lo = floor;
+        let mut best = pick(hi);
+        let mut best_th = hi;
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            let k = pick(mid);
+            if k.len() <= max {
+                hi = mid;
+                if k.len() >= best.len() {
+                    best = k;
+                    best_th = mid;
+                }
+            } else {
+                lo = mid;
+            }
+            if best.len() == max {
+                break;
+            }
+        }
+        (best.into_iter().map(|i| frames[i]).collect(), best_th)
+    }
+
     /// $Langevin of the last run, laid out as $MMC of MemRBC.CUDA: sample (matrices [step, member] of Area, Volume,
     /// Curv, E, W, accepted), acc_rate, kT, steps, dt, par
     pub fn langevin_w(&self) -> Option<rwrite::W> {
