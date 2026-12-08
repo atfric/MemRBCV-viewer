@@ -386,6 +386,8 @@ impl View {
             Err(e) => (None, Some(e)),
         };
         let lang_hist0 = lang_hist_of(&doc);
+        // a stored string without its images: say so at opening
+        let string_note = doc.as_ref().and_then(|d| d.set.as_ref().ok()).and_then(|s| s.info.notes.iter().find(|n| n.starts_with("$StringTrans: a string of")).cloned());
         let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
         View {
             doc,
@@ -463,7 +465,7 @@ impl View {
             rep_given: false,
             min_cancel: Arc::new(AtomicBool::new(false)),
             trace_cache: None,
-            message: None,
+            message: string_note,
             px_per_unit: 1.0,
             notifier: None,
             live: None,
@@ -1489,6 +1491,38 @@ impl View {
         Some(format!("{what} snapshot {} / {}  \u{b7}  step {}", k + 1, tr.len(), crate::rser::fmt_g(step)))
     }
 
+    /// status lights of the info panel: (label, colour). Red: a setting that changes what is computed, or not
+    /// converged; green: default / converged; grey: not known yet.
+    fn status_lights(&self, d: &Doc) -> Vec<(String, u32)> {
+        const RED: u32 = 0xD03020;
+        const GREEN: u32 = 0x30A040;
+        const GREY: u32 = 0x9A9AA0;
+        const YELLOW: u32 = 0xE0B000;
+        let j = self.shape;
+        let main = j < d.n_shapes();
+        let mut l = Vec::new();
+        if main {
+            // converged: |Gp| of the minimisation (with the C constraint if it is on) below --gp-tol
+            let gp = d.session_gpn(j).or_else(|| if d.fix_c(j) { None } else { d.cached_grad(j).map(|g| g.gp) });
+            l.push(match gp {
+                Some(g) if g < crate::minimize::gp_tol() => ("converged".to_string(), GREEN),
+                Some(g) => (format!("|Gp| {g:.0e}"), RED),
+                None => ("convergence ?".to_string(), GREY),
+            });
+            // Alt+C: on red, off green, auto yellow (with "(on)" when it holds C for this member)
+            l.push(match crate::c_mode() {
+                crate::CMode::On => ("C constraint on".to_string(), RED),
+                crate::CMode::Off => ("C constraint off".to_string(), GREEN),
+                crate::CMode::Auto => ((if d.fix_c(j) { "C constraint auto (on)" } else { "C constraint auto" }).to_string(), YELLOW),
+            });
+        }
+        l.push(("ortho string".to_string(), if crate::string::string_perp() { RED } else { GREEN }));
+        l.push(((if crate::geom::precision_mixed() { "mixed precision" } else { "float64" }).to_string(), if crate::geom::precision_mixed() { RED } else { GREEN }));
+        l.push(((if d.grid_alt() { "other grid" } else { "stored grid" }).to_string(), if d.grid_alt() { RED } else { GREEN }));
+        l.push(((if self.lang_set.mala { "MALA" } else { "ULA" }).to_string(), if self.lang_set.mala { GREEN } else { RED }));
+        l
+    }
+
     /// plot panel of a Langevin run: E (aJ) of the current member over the steps (burn-in shaded), the mean and
     /// mean +- sd after the burn-in, acceptance and step dt
     fn draw_langevin(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
@@ -1599,7 +1633,11 @@ impl View {
         let [a, b, cz, dd, e, f, g2] = [p.k_b, p.k_ade, p.ka, p.mu, c[0], c[1], c[2]].map(|x| crate::rser::fmt_g(x));
         let ct = d.c_target(j).map(|x| crate::rser::fmt_g(x)).unwrap_or_default();
         let _ = cc;
-        self.param_edit = Some(ParamEdit { vals: [a, b, cz, dd, e, f, g2, crate::rser::fmt_g(t[0]), crate::rser::fmt_g(t[1]), ct], sel: 0, fresh: true, err: None, hits: Vec::new(), member: j });
+        let c0est = d.c0_estimate(j);
+        if let Some((l0, ce, gp, lc)) = c0est {
+            println!("{}: C0 estimate from the C multiplier at C0 = 0: lambda_C(0) / K_b = {} / {} = {}  (lambda_C at C0 = {}: {}; |Gp| with A, V, C = {:.2e})", d.shape_label(j), crate::rser::fmt_g(l0), crate::rser::fmt_g(s.par.k_b), crate::rser::fmt_g(ce), crate::rser::fmt_g(d.c0(j)), crate::rser::fmt_g(lc), gp);
+        }
+        self.param_edit = Some(ParamEdit { vals: [a, b, cz, dd, e, f, g2, crate::rser::fmt_g(t[0]), crate::rser::fmt_g(t[1]), ct, crate::rser::fmt_g(d.c0(j))], sel: 0, fresh: true, err: None, hits: Vec::new(), member: j, c0est });
         Resp::redraw()
     }
 
@@ -1720,6 +1758,14 @@ impl View {
                 pe.sel = i;
                 pe.fresh = true;
             }
+            PAct::Std(10) => {
+                if let Some((_, ce, _, _)) = pe.c0est {
+                    pe.vals[10] = crate::rser::fmt_g((ce * 1e6).round() / 1e6);
+                    pe.sel = 10;
+                    pe.fresh = true;
+                    pe.err = None;
+                }
+            }
             PAct::Std(i) if i >= 7 => {
                 let Some(d) = self.doc.clone() else { return Resp::none() };
                 let (av, cc) = Self::present_avc(&d, pe.member);
@@ -1746,7 +1792,7 @@ impl View {
                 self.message = Some("parameters unchanged".into());
             }
             PAct::Apply => {
-                let mut v = [0.0f64; 10];
+                let mut v = [0.0f64; 11];
                 for (i, t) in pe.vals.iter().enumerate() {
                     if i == 9 && t.trim().is_empty() {
                         v[i] = f64::NAN;
@@ -1780,6 +1826,22 @@ impl View {
                 } else {
                     (d, String::new())
                 };
+                // C0 of the member (in place, monotonic check of the chain), then the parameters
+                let mut tmsg = tmsg;
+                if j < d.n_shapes() && v[10] != d.c0(j) {
+                    let old = d.c0(j);
+                    match d.set_c0(j, v[10]) {
+                        Ok(note) => {
+                            let t = format!("C0 {} \u{2192} {}{note}", crate::rser::fmt_g(old), crate::rser::fmt_g(v[10]));
+                            tmsg = if tmsg.is_empty() { t } else { format!("{tmsg}; {t}") };
+                        }
+                        Err(e) => {
+                            pe.err = Some(format!("C0: {e}"));
+                            pe.sel = 10;
+                            return Resp::redraw();
+                        }
+                    }
+                }
                 let pres = d.with_params([v[0], v[1], v[2], v[3]], [v[4], v[5], v[6]]);
                 if let (Err(e), false) = (&pres, tmsg.is_empty()) {
                     if e == "nothing changed" {
@@ -1788,7 +1850,7 @@ impl View {
                         self.shape = sh;
                         self.main = mn;
                         self.param_edit = None;
-                        self.message = Some(format!("{tmsg} \u{2013} minimise to reach them; V saves $target"));
+                        self.message = Some(format!("{tmsg} \u{2013} V saves it"));
                         println!("{}", self.message.as_deref().unwrap_or(""));
                         self.refresh_trace();
                         return Resp { redraw: true, title: true, ..Default::default() };
@@ -3155,16 +3217,24 @@ impl View {
                 }
             }
         }
+        // status lights of the info panel (red: a setting that changes the computation / not converged; green: as
+        // by default / converged; grey: not known yet)
+        let lights: Vec<(String, u32)> = match &doc {
+            Some(d) if self.show_info && d.set.is_ok() && !(self.sweeping && self.traj_member.is_some()) && !lines.is_empty() => self.status_lights(d),
+            _ => Vec::new(),
+        };
+        let ldot = (fh as f32 * 0.32).round() as i32;
+        let lights_w: i32 = lights.iter().map(|(l, _)| 2 * ldot + 6 + text_width(l, ssize, FontKind::Normal) + 14).sum();
         if !lines.is_empty() || !mono.is_empty() {
             let lh = fh + 4;
-            let mut tw = 0;
+            let mut tw = lights_w;
             for (i, l) in lines.iter().enumerate() {
                 tw = tw.max(text_width(l, fsize, if i == 0 { FontKind::Bold } else { FontKind::Normal }));
             }
             for l in &mono {
                 tw = tw.max(text_width(l, fsize - 1.0, FontKind::Mono));
             }
-            let th = lh * (lines.len() + mono.len()) as i32;
+            let th = lh * (lines.len() + mono.len() + !lights.is_empty() as usize) as i32;
             if rendered.is_some() {
                 blend_rect(&mut g, 6, 6, 6 + tw + 16, 6 + th + 10, panel, 0.72);
             }
@@ -3172,6 +3242,24 @@ impl View {
             for (i, l) in lines.iter().enumerate() {
                 text(&mut g, 14, y, l, fsize, if i == 0 { FontKind::Bold } else { FontKind::Normal }, fg, Align::Left);
                 y += lh;
+                // the status lights below the head line
+                if i == 0 && !lights.is_empty() {
+                    let mut x = 14;
+                    let cy = y + fh / 2;
+                    for (lab, col) in &lights {
+                        for dy in -ldot..=ldot {
+                            for dx in -ldot..=ldot {
+                                if dx * dx + dy * dy <= ldot * ldot {
+                                    put(&mut g, x + ldot + dx, cy + dy, *col);
+                                }
+                            }
+                        }
+                        x += 2 * ldot + 6;
+                        text(&mut g, x, y + 2, lab, ssize, FontKind::Normal, fg, Align::Left);
+                        x += text_width(lab, ssize, FontKind::Normal) + 14;
+                    }
+                    y += lh;
+                }
             }
             for l in &mono {
                 text(&mut g, 14, y, l, fsize - 1.0, FontKind::Mono, fg, Align::Left);
@@ -4078,7 +4166,7 @@ pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+0 / 1 / 4", "Sobolev weights: power 0 / 1 / 2"),
             ("Ctrl+2 / Ctrl+Shift+2", "Hessian weights per (l, m) / per l"),
             ("Ctrl+3", "physical weights"),
-            ("Alt+E", "moduli, reference, A / V / C targets"),
+            ("Alt+E", "moduli, reference, A / V / C targets, C0 + estimate"),
             ("Alt+PgUp / PgDn (+Shift)", "C target \u{b1} 0.1 (\u{b1} 0.01)"),
             ("Ctrl+G", "grid: Fibonacci \u{2194} Gauss\u{2013}Legendre"),
             ("Alt+C", "C constraint: auto \u{2192} off \u{2192} on"),
@@ -4227,7 +4315,7 @@ fn draw_help(g: &mut Image, scroll: i32, dark: bool, small: bool) -> i32 {
 pub const GIF_FRAMES: usize = 200;
 
 /// fields of the parameter dialog (Alt+E): name, description
-const PARAM_FIELDS: [(&str, &str); 10] = [
+const PARAM_FIELDS: [(&str, &str); 11] = [
     ("K_b", "bending modulus (aJ)"),
     ("K_ADE", "area-difference elasticity (aJ)"),
     ("Ka", "area-stretch modulus of the SEN (aJ/\u{b5}m\u{b2})"),
@@ -4238,6 +4326,7 @@ const PARAM_FIELDS: [(&str, &str); 10] = [
     ("A target", "Area constraint target"),
     ("V target", "Volume constraint target"),
     ("C target", "C constraint target (empty: none, C follows Alt+C)"),
+    ("C0", "spontaneous curvature of the member"),
 ];
 
 /// actions of the parameter dialog (keys and mouse)
@@ -4254,13 +4343,15 @@ enum PAct {
 /// an error, and the clickable rectangles of the last drawing
 #[derive(Clone, Debug)]
 pub struct ParamEdit {
-    vals: [String; 10],
+    vals: [String; 11],
     sel: usize,
     fresh: bool,
     err: Option<String>,
     hits: Vec<(i32, i32, i32, i32, PAct)>,
     /// the member whose targets are edited
     member: usize,
+    /// (lam_C, C0 estimate, |Gp| with A, V, C) of the member at opening
+    c0est: Option<(f64, f64, f64, f64)>,
 }
 
 /// a button: frame and centred label; returns its rectangle
@@ -4283,7 +4374,7 @@ fn draw_params(g: &mut Image, pe: &mut ParamEdit, d: Option<&Doc>, dark: bool, s
     let sen = d.and_then(|d| d.set.as_ref().ok()).map_or(false, |s| s.sen);
     let nf = PARAM_FIELDS.len() as i32;
     let bw = (w - 32).min(880).max(240);
-    let bh = (nf + 6) * lh + 12;
+    let bh = (nf + 6) * lh + 20;
     let (x0, y0) = ((w - bw) / 2, ((h - bh) / 2).max(8));
     pe.hits.clear();
     blend_rect(g, 0, 0, w, h, if dark { 0x000000 } else { 0x808080 }, 0.35);
@@ -4293,7 +4384,7 @@ fn draw_params(g: &mut Image, pe: &mut ParamEdit, d: Option<&Doc>, dark: bool, s
     let kw = 84;
     let fw = 130;
     for (i, (name, desc)) in PARAM_FIELDS.iter().enumerate() {
-        let y = y0 + 12 + lh + 8 + i as i32 * lh + if i >= 7 { 16 } else if i >= 4 { 8 } else { 0 };
+        let y = y0 + 12 + lh + 8 + i as i32 * lh + if i >= 10 { 24 } else if i >= 7 { 16 } else if i >= 4 { 8 } else { 0 };
         text(g, x0 + 16 + kw, y + 4, name, fs, FontKind::Bold, fg, Align::Right);
         let fx = x0 + 16 + kw + 12;
         blend_rect(g, fx, y, fx + fw, y + lh - 6, if i == pe.sel { sel_bg } else { field_bg }, 1.0);
@@ -4309,9 +4400,14 @@ fn draw_params(g: &mut Image, pe: &mut ParamEdit, d: Option<&Doc>, dark: bool, s
                 put(g, cx, yy, fg);
             }
         }
-        let r = button(g, fx + fw + 8, y - 1, if i >= 7 { "present" } else { "standard" }, ss, fg, btn_bg, if dark { 0x606068 } else { 0xA0A0A8 });
+        let r = button(g, fx + fw + 8, y - 1, if i == 10 { "estimate" } else if i >= 7 { "present" } else { "standard" }, ss, fg, btn_bg, if dark { 0x606068 } else { 0xA0A0A8 });
         pe.hits.push((r.0, r.1, r.2, r.3, PAct::Std(i)));
-        let mut dsc = if i >= 7 {
+        let mut dsc = if i == 10 {
+            match pe.c0est {
+                Some((l0, ce, gp, lc)) => format!("\u{3bb}_C(C0=0) / K_b = {}  (\u{3bb}_C(0) {:.4e}, \u{3bb}_C(C0) {:.1e}, |Gp| {:.1e}{})", crate::rser::fmt_g((ce * 1e6).round() / 1e6), l0, lc, gp, if gp > 1e-3 { ": not stationary, rough" } else { "" }),
+                None => "C0 of the member (no estimate: no minimisation model)".into(),
+            }
+        } else if i >= 7 {
             let (av, cc) = d.map(|d| View::present_avc(d, pe.member)).unwrap_or(([f64::NAN; 2], f64::NAN));
             format!("{desc}, member {}  (present {})", pe.member + 1, crate::rser::fmt_g([av[0], av[1], cc][i - 7]))
         } else {
@@ -4326,7 +4422,7 @@ fn draw_params(g: &mut Image, pe: &mut ParamEdit, d: Option<&Doc>, dark: bool, s
         }
         text(g, r.2 + 10, y + 4, &dsc, ss, FontKind::Normal, dim, Align::Left);
     }
-    let yb = y0 + 12 + lh + 8 + nf * lh + 22;
+    let yb = y0 + 12 + lh + 8 + nf * lh + 30;
     if let Some(e) = &pe.err {
         text(g, x0 + 16, yb, e, fs, FontKind::Normal, 0xD03020, Align::Left);
     }
@@ -4338,6 +4434,6 @@ fn draw_params(g: &mut Image, pe: &mut ParamEdit, d: Option<&Doc>, dark: bool, s
     pe.hits.push((r2.0, r2.1, r2.2, r2.3, PAct::Cancel));
     let r3 = button(g, r2.0 - 12 - 120, by, "Apply (Enter)", ss, fg, sel_bg, accent);
     pe.hits.push((r3.0, r3.1, r3.2, r3.3, PAct::Apply));
-    text(g, x0 + 16, by + lh + 4, "\u{2191} \u{2193} Tab: field \u{b7} digits . - E: number \u{b7} Backspace, Del \u{b7} S: standard value of the selected field", ss, FontKind::Normal, dim, Align::Left);
+    text(g, x0 + 16, by + lh + 4, "\u{2191} \u{2193} Tab: field \u{b7} digits . - E: number \u{b7} Backspace, Del \u{b7} S: standard / present / estimate for the selected field", ss, FontKind::Normal, dim, Align::Left);
     text(g, x0 + 16, by + 2 * lh - 2, "Enter / Apply: energies and the SEN reference (from the new ARef) recomputed \u{b7} Esc / Cancel: unchanged", ss, FontKind::Normal, dim, Align::Left);
 }

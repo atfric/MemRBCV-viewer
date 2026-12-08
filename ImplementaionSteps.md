@@ -758,3 +758,33 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - In the frames of Ctrl+L / Ctrl+M over a trajectory the info panel shows "Langevin (MALA) snapshot k / K   C0 = …" (k the position in the member's trajectory, K its length; the method from the snapshot's app and the run's MALA / ULA; "MMC" etc. for R trajectories) instead of "$LCh[[i]] member j (app step s)"; the "Shift+←→: … snapshots" hint is left out; the Langevin plot title names no member for a single-member chain; the condensing message in the window is short (the full one goes to the terminal).
 - (2026-12-04) The counter is the bold head line of the frame, "Langevin (MALA) snapshot k / K · step s" (s the step of the run recorded with the snapshot), the file name below it; the shape line keeps only "C0 = …"; the |G| / |Gp| line (not computed for frames) and "TEMT" are left out. There is no physical time to show: the Langevin time is that of the Sobolev metric (mobility S), not of a hydrodynamic model.
 
+### 99. C0 from the multiplier of the C constraint; C0 in the parameter dialog
+
+- `Doc::c0_estimate(j)`: at the present coefficients the Lagrange multipliers of Area, Volume and C (projection in the Sobolev metric, `MinModel::project` with three constraints); C0' = C0 + λ_C / K_b. Reason: the Helfrich term −K_b C0 C contributes −K_b C0 ∇C to ∇E, so a change dC0 replaces the force λ_C ∇C of the constraint when K_b dC0 = λ_C (the ½ K_b C0² A part only changes λ_A). Exact at a constrained stationary point; |Gp| (with A, V, C) is returned with it.
+- Parameter dialog: field 11 "C0" of the member (applied with `Doc::set_c0`, monotonic check) with an "estimate" button (S key) and the line "estimate C0 + λ_C / K_b = … (λ_C, |Gp|; "not stationary, rough" above 1e-3)"; the estimate is printed in the terminal when the dialog opens.
+- Test (`core/tests/targets.rs`): L12-stomatoflip member 1 at its A, V minimum: λ_C = −6e-14, estimate = C0 = −2; held at C* = C + 0.2 by the C constraint (12 N steps, |Gp| 6e-14): λ_C = 0.03569, C0' = −1.821544; C0 set to C0', C target removed, 12 N steps: C = C* to 1e-6 (81.080198), |Gp| 4e-14.
+
+### 100. GNOME desktop integration
+
+- The Linux window gets WM_CLASS "memrbcv-view" (`linview::set_wm_class`, XSetClassHint through x11-dl after minifb opened the window; minifb sets none), matching `StartupWMClass` of the desktop entry: GNOME Shell shows the window with the entry's icon and name (dash, app grid, Alt+Tab) instead of a generic one. Checked under Xvfb: the window is found by its class.
+- `linux/memrbcv-mime.xml`: also `application/x-r-rds` (*.rds) and `application/x-r-data` (*.rdata, *.rda; case-insensitive), the names RStudio uses; desktop entry and thumbnailer list them, the default application stays as it is (only .qs2 / .qdata are set to the viewer). Checked with a temporary HOME: `update-mime-database`, `gio info` gives application/x-memrbc-qs2 and application/x-r-rds, the thumbnailer command writes a 256 × 256 PNG.
+- README: requirements (glibc ≥ 2.25, XWayland), Open With for R files, the window class.
+
+### 101. Saving a replaced $StringTrans that defined R symbols
+
+- A $StringTrans written by R can contain the first definition of an R symbol (StomaFlip-C0-2_N36-L22.qs2: `row.names`, from a data.frame in $StringTrans$par). The rest of the stream refers to it by its index in the reference table, so the element could not be replaced: "the stored $StringTrans cannot be replaced (it defines R symbols)".
+- Now the new $StringTrans defines these symbols again, in their original order, in its first element `R_symbols` (a pairlist with these tags and NULL values); the reference indices of the stream stay valid. `TopSpan.syms` (all symbols with index and stream offset) finds the symbols defined inside the element; if the element defines other references than symbols the error remains. `names` defined inside the element is handled the same way.
+- Checked with StomaFlip-C0-2_N36-L22.qs2: `--string 2` (new string of 6 images) saved; base R 4.1 `unserialize()` of the written payload: all 15 top-level elements, $StringTrans (R_symbols + 21 fields), $spicule_tracks, $min_trace, $target dimnames, $ref, $grid$X intact (the old binary refused to save).
+- (2026-12-08) StomaFlip-C0-2_N36-L22.qs2 holds a 36-image $StringTrans (x, E, C, … of length 36) but only the two ends in $phi (504 × 2): the images are not stored, so the viewer cannot show or continue that string (a string needs one entry per member). The viewer now says so at opening (note and window message). A string computed in the viewer and saved with V contains its images and is shown again (checked: 6-image string saved from this file, reopened, profile and barrier shown).
+
+### 102. install.cmd restored
+
+- `install.cmd` had been removed from the folder (git commit "minimized D28f"). Without it `install.ps1` was started directly, which Windows does not run under its default execution policy: the window closed at once, before the UAC prompt.
+- Restored and improved: removes the "from the internet" mark of the folder's files (`Unblock-File`), runs `install.ps1` with `-ExecutionPolicy Bypass`, keeps the window open if the installation fails. `install.ps1` got a `trap` that shows any unexpected error (message and line) and waits for Enter instead of closing; `uninstall.cmd` pauses on errors as well.
+
+## Step 103 (2026-12-08): status lights, C0 estimate at C0 = 0
+
+- Info panel: a row of red/green/grey lights below the head line: converged (|Gp| < --gp-tol from the member's session, else the cached gradient when no C constraint), C constraint, ortho string search, mixed precision, alternate grid, MALA/ULA. Not drawn while sweeping a trajectory.
+- `Doc::session_gpn(j)`: |Gp| of the last trace row of a member's session.
+- `Doc::c0_estimate` now evaluates the C multiplier at C0 = 0 for the same shape: estimate λ_C(0)/K_b; returns (λ_C(0), estimate, |Gp|, λ_C(C0)). The Alt+E C0 row shows both multipliers. Test (targets.rs): λ_C(0) = λ_C(C0) + K_b C0 to 1e-8.
+- C-constraint light follows Alt+C: on red, off green, auto yellow ("auto (on)" when active for the member).

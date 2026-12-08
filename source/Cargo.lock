@@ -332,6 +332,7 @@ dependencies = [
  "ruzstd",
  "twox-hash",
  "windows-sys",
+ "x11-dl",
 ]
 
 [[package]]

@@ -6,7 +6,8 @@
 #                           (Nautilus runs thumbnailers in a sandbox that only sees /usr)
 #
 # Installs: the viewer memrbcv-view, the file types .qs2 / .qdata (icon, opens in the viewer on double click),
-# shape thumbnails for file managers, a menu entry and a desktop icon "MemRBCV viewer".
+# .rds / .RData / .rda ("Open With" MemRBCV viewer), shape thumbnails for file managers, a menu entry with icon
+# (also in the GNOME dash / Alt+Tab: the window has WM_CLASS memrbcv-view) and a desktop icon "MemRBCV viewer".
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,7 +57,7 @@ TryExec=$BIN
 Icon=memrbcv
 Terminal=false
 Categories=Science;Education;Graphics;Viewer;
-MimeType=application/x-memrbc-qs2;application/x-memrbc-qdata;
+MimeType=application/x-memrbc-qs2;application/x-memrbc-qdata;application/x-r-rds;application/x-r-data;
 StartupWMClass=memrbcv-view
 DESK
 $SUDO install -Dm644 "$DESKTOP_FILE" "$PREFIX/share/applications/memrbcv-view.desktop"
@@ -68,7 +69,7 @@ cat > "$THUMB_FILE" <<THUMB
 [Thumbnailer Entry]
 TryExec=$BIN
 Exec=$BIN --thumb %s %o %i
-MimeType=application/x-memrbc-qs2;application/x-memrbc-qdata;
+MimeType=application/x-memrbc-qs2;application/x-memrbc-qdata;application/x-r-rds;application/x-r-data;
 THUMB
 $SUDO install -Dm644 "$THUMB_FILE" "$PREFIX/share/thumbnailers/memrbcv.thumbnailer"
 rm -f "$DESKTOP_FILE" "$THUMB_FILE"

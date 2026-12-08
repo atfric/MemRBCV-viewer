@@ -222,6 +222,8 @@ struct TopSpan {
     dim_sym: Option<(usize, usize)>,
     /// symbol `names`: (reference index, stream offset after its definition)
     names_sym: Option<(usize, usize)>,
+    /// all symbols of the stream: (name, reference index, stream offset after the first definition)
+    syms: Vec<(String, usize, usize)>,
 }
 
 /// byte offsets (data start) in the payload of the per-member vectors of a MemChain
@@ -350,7 +352,7 @@ impl Doc {
             let nm = obj.attr("names")?;
             let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
             let nms = obj.names();
-            Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
+            Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied(), syms: src.layout.syms.iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect() })
         });
         // $basis of a MemChain (new Sobolev weights are written there)
         let basis_span = match (&set, source.as_ref()) {
@@ -359,7 +361,7 @@ impl Doc {
                 let nm = b.attr("names")?;
                 let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
                 let nms = b.names();
-                Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
+                Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied(), syms: src.layout.syms.iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect() })
             }),
             _ => None,
         };
@@ -370,7 +372,7 @@ impl Doc {
                 let nm = b.attr("names")?;
                 let names = *src.layout.strs.get(&(std::rc::Rc::as_ptr(nm) as usize))?;
                 let nms = b.names();
-                Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied() })
+                Some(TopSpan { list, names, n_names: nms.len(), elem_names: nms.clone(), dim_sym: src.layout.syms.get("dim").copied(), names_sym: src.layout.syms.get("names").copied(), syms: src.layout.syms.iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect() })
             }),
             _ => None,
         };
@@ -914,11 +916,24 @@ impl Doc {
                 None => top.list.end,
             };
             let dim = top.dim_sym.filter(|d| d.1 <= at).map(|d| d.0);
+            // symbols first defined inside the element to be replaced: later parts of the stream refer to them by
+            // index, so a new $StringTrans defines them again, in the same order, in its first element R_symbols
+            // (a pairlist with these tags and NULL values)
+            let kept: Vec<(String, usize)> = match idx {
+                Some(i) if ncol == usize::MAX && top.list.elems[i].2 != 0 => {
+                    let e = top.list.elems[i];
+                    let mut v: Vec<(String, usize, usize)> = top.syms.iter().filter(|x| x.2 > e.0 && x.2 <= e.1).cloned().collect();
+                    v.sort_by_key(|x| x.1);
+                    v.into_iter().map(|x| (x.0, x.1)).collect()
+                }
+                _ => Vec::new(),
+            };
             let mut b = Vec::new();
             if ncol == usize::MAX {
-                let names = top.names_sym.filter(|d| d.1 <= at).map(|d| d.0);
+                let names = top.names_sym.filter(|d| d.1 <= at || kept.iter().any(|k| k.0 == "names")).map(|d| d.0);
                 match (self.string_result(), names) {
-                    (Some(r), Some(ni)) => b = string_bytes(&r, xdr, ni),
+                    (Some(r), Some(ni)) => b = string_bytes(&r, xdr, ni, &kept),
+                    (None, Some(ni)) if !kept.is_empty() => b = string_bytes(&string::StringResult::default(), xdr, ni, &kept),
                     _ => wi(&mut b, 254), // erased (NULL)
                 }
             } else if ncol == 0 {
@@ -959,8 +974,9 @@ impl Doc {
             match idx {
                 Some(i) => {
                     let e = top.list.elems[i];
-                    if e.2 != 0 {
-                        return Err(format!("the stored ${name} cannot be replaced (it defines R symbols)"));
+                    // an element that defines R symbols can only be replaced by one that defines them again (above)
+                    if e.2 != 0 && kept.len() != e.2 {
+                        return Err(format!("the stored ${name} cannot be replaced (it defines {} R references{})", e.2, if kept.is_empty() { String::new() } else { format!(", {} of them symbols", kept.len()) }));
                     }
                     splices.push((e.0, e.1, b));
                 }
@@ -1213,6 +1229,32 @@ impl Doc {
         println!("{msg}");
         autosave::saved(msg.clone());
         Some(msg)
+    }
+
+    /// C0 estimate from the Lagrange multiplier of the C constraint for member j at its present coefficients:
+    /// with L = E - lam_A A - lam_V V - lam_C C stationary, changing C0 by dC0 adds -K_b dC0 grad C to grad E
+    /// (Helfrich term -K_b C0 C; its 1/2 K_b C0^2 A part goes into lam_A), so the shape is stationary without the
+    /// C constraint at C0' = C0 + lam_C / K_b. The multipliers come from the projection onto the Area / Volume / C
+    /// tangent space in the Sobolev metric; they are exact at a constrained stationary point (|Gp| -> 0), which
+    /// is also returned. The estimate itself is computed from the multiplier evaluated at C0 = 0 (same shape):
+    /// C0_est = lam_C(0) / K_b. Algebraically lam_C(0) = lam_C(C0) + K_b C0, so this equals C0 + lam_C(C0) / K_b.
+    /// Returns (lam_C at C0 = 0, C0 estimate, |Gp| with A, V, C at the member's C0, lam_C at the member's C0).
+    pub fn c0_estimate(&self, j: usize) -> Option<(f64, f64, f64, f64)> {
+        let s = self.set.as_ref().ok()?;
+        if j >= s.n || s.par.k_b == 0.0 {
+            return None;
+        }
+        let mm = self.min_model()?;
+        let a = self.coef(j)?;
+        let c0 = self.c0(j);
+        let ev = mm.eval(&a, c0);
+        let (d, lam) = mm.project(&ev.ge, &ev.js(3));
+        let gp = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let lc = *lam.get(2)?;
+        let ev0 = mm.eval(&a, 0.0);
+        let (_, lam0) = mm.project(&ev0.ge, &ev0.js(3));
+        let lc0 = *lam0.get(2)?;
+        Some((lc0, lc0 / s.par.k_b, gp, lc))
     }
 
     /// C target of member j set in the viewer (None: not set)
@@ -2947,6 +2989,13 @@ impl Doc {
         changed
     }
 
+    /// |Gp| of the last row of member j's minimisation session (None: no session or it is busy)
+    pub fn session_gpn(&self, j: usize) -> Option<f64> {
+        let ses = self.sessions.lock().unwrap().get(&j).cloned()?;
+        let g = ses.try_lock().ok()?;
+        g.trace.last().map(|r| r.gpn).filter(|x| x.is_finite())
+    }
+
     pub fn has_session(&self, j: usize) -> bool {
         self.sessions.lock().unwrap().contains_key(&j)
     }
@@ -3271,7 +3320,7 @@ impl Doc {
 }
 
 /// $StringTrans of a string result as an R list (names via a back-reference to the symbol `names`)
-fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8> {
+fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize, kept: &[(String, usize)]) -> Vec<u8> {
     let mut b = Vec::new();
     let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
     let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
@@ -3308,8 +3357,23 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8
         ("converged", It::L(r.converged)),
         ("method", It::S(STRING_METHOD)),
     ];
+    // without a result (an erased string whose element defined symbols): only R_symbols
+    let items: Vec<(&str, It)> = if r.e.is_empty() { Vec::new() } else { items };
+    let carrier = !kept.is_empty();
     wi(&mut b, 19 | (1 << 9));
-    wi(&mut b, items.len() as i32);
+    wi(&mut b, (items.len() + carrier as usize) as i32);
+    if carrier {
+        // R_symbols: pairlist(tag = NULL, ...) defining the symbols of the replaced element in their original order
+        for (nm, _) in kept {
+            wi(&mut b, 2 | (1 << 10));
+            wi(&mut b, 1);
+            wi(&mut b, 9 | if nm.is_ascii() { 1 << 18 } else { 1 << 15 });
+            wi(&mut b, nm.len() as i32);
+            b.extend_from_slice(nm.as_bytes());
+            wi(&mut b, 254);
+        }
+        wi(&mut b, 254);
+    }
     for (_, v) in &items {
         match v {
             It::R(v) => {
@@ -3337,8 +3401,8 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize) -> Vec<u8
     wi(&mut b, 2 | (1 << 10));
     wi(&mut b, ((names_ref << 8) | 255) as i32);
     wi(&mut b, 16);
-    wi(&mut b, items.len() as i32);
-    for nm in items.iter().map(|x| x.0) {
+    wi(&mut b, (items.len() + carrier as usize) as i32);
+    for nm in carrier.then_some("R_symbols").into_iter().chain(items.iter().map(|x| x.0)) {
         wi(&mut b, 9 | (1 << 18));
         wi(&mut b, nm.len() as i32);
         b.extend_from_slice(nm.as_bytes());

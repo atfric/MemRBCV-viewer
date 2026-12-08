@@ -5,7 +5,7 @@
 #  2. registers the preview handler, thumbnails, "View with MemRBCV" menu and the .qs2 file type for the current
 #     user (HKEY_CURRENT_USER, not elevated) from the Program Files copy
 #  3. puts a "MemRBCV viewer" launcher icon on the desktop (no shortcut arrow)
-# Started by install.cmd.
+# Started by install.cmd (double-click that one; it runs this script with -ExecutionPolicy Bypass).
 
 $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot.TrimEnd('\')
@@ -15,6 +15,14 @@ function Pause-End($code) {
     Write-Host ''
     Read-Host 'Press Enter to close' | Out-Null
     exit $code
+}
+
+# any unexpected error: show it and keep the window open (instead of closing at once)
+trap {
+    Write-Host ''
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "  at line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())"
+    Pause-End 1
 }
 
 Write-Host "MemRBCV viewer setup"

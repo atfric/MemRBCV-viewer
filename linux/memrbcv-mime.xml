@@ -17,4 +17,15 @@
       <match type="string" offset="0" value="\x0b\x0e\x0a\xcd"/>
     </magic>
   </mime-type>
+  <!-- R data files: saveRDS (.rds) and save (.RData / .rda); MemRBC shapes and other R objects (the viewer shows the
+       structure of objects without shapes). Defined with the names RStudio uses, so both stay compatible. -->
+  <mime-type type="application/x-r-rds">
+    <comment>R object file (saveRDS)</comment>
+    <glob pattern="*.rds"/>
+  </mime-type>
+  <mime-type type="application/x-r-data">
+    <comment>R workspace / data file (save)</comment>
+    <glob pattern="*.rdata"/>
+    <glob pattern="*.rda"/>
+  </mime-type>
 </mime-info>

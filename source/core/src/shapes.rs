@@ -858,6 +858,18 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
     };
     let min_hist = min_hist(obj, n);
     let string_trans = string_trans(obj, n);
+    // a $StringTrans whose images are not the members (e.g. a chain saved with the two ends only): profile only
+    if string_trans.is_none() {
+        if let Some(x) = obj.path(&["StringTrans", "x"]).and_then(|x| x.num()) {
+            if x.len() != n && x.len() >= 2 {
+                info.notes.push(format!(
+                    "$StringTrans: a string of {} images, but $phi holds only {} members: the images are not in this file (no plot, no continuation); Ctrl+K: new string from the ends",
+                    x.len(),
+                    n
+                ));
+            }
+        }
+    }
     let l0 = lp.l0;
     // MemRBC.CUDA: a chain without $ref has no shear-elastic network energy (Ws = 0)
     let sen = !(obj.inherits(&["MemChain"]) && obj.get_exact("ref").map_or(true, |r| r.is_null()));

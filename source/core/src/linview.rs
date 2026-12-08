@@ -160,6 +160,8 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
         }
     };
     win.set_target_fps(60);
+    #[cfg(target_os = "linux")]
+    set_wm_class(&win);
     let keyq = Arc::new(Mutex::new(Vec::<(K, bool)>::new()));
     win.set_input_callback(Box::new(KeyQueue(keyq.clone())));
     let (mut shift, mut ctrl, mut alt) = (false, false, false);
@@ -293,3 +295,26 @@ pub fn run_window(doc: Option<Arc<Doc>>, field: Field, shape: usize, theta: f64,
         }
     }
 }
+
+/// WM_CLASS "memrbcv-view" of the window (minifb sets none): GNOME Shell and other desktops then match the window to
+/// the installed memrbcv-view.desktop entry (its icon and name in the dash, Alt+Tab, the app grid)
+#[cfg(target_os = "linux")]
+fn set_wm_class(win: &Window) {
+    let Ok(x) = x11_dl::xlib::Xlib::open() else { return };
+    let id = win.get_window_handle() as std::os::raw::c_ulong;
+    if id == 0 {
+        return;
+    }
+    unsafe {
+        let d = (x.XOpenDisplay)(std::ptr::null());
+        if d.is_null() {
+            return;
+        }
+        let name = b"memrbcv-view\0";
+        let mut hint = x11_dl::xlib::XClassHint { res_name: name.as_ptr() as *mut _, res_class: name.as_ptr() as *mut _ };
+        (x.XSetClassHint)(d, id, &mut hint);
+        (x.XFlush)(d);
+        (x.XCloseDisplay)(d);
+    }
+}
+
