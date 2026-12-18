@@ -171,6 +171,10 @@ pub struct ShapeSet {
     /// per main member: total elapsed minimisation time of earlier sessions in seconds (incl. undone steps), from
     /// $min_time; None: not stored (then the step times of $min_trace are summed)
     pub min_time: Vec<Option<f64>>,
+    /// $TCT: total computation time (s) of earlier sessions; None: not stored
+    pub tct: Option<f64>,
+    /// $inversion: per member the recorded inversion (Alt+I) as 27 numbers, None: not inverted
+    pub inversions: Vec<Option<Vec<f64>>>,
     /// per main member: minimisation trace of earlier sessions, from $min_trace
     pub min_hist: Vec<Vec<HistRow>>,
     /// MemRBC 0.7.0 object read as a chain (as MemRBC.CUDA Chain_from_MemRBC): saved as a new MemChain
@@ -262,6 +266,10 @@ fn min_data_memrbc(obj: &RObj, k: usize) -> Option<MinData> {
 
 /// name of the list element with the total elapsed minimisation time per member (seconds)
 pub const TIME_NAME: &str = "min_time";
+/// total computation time of the object (seconds, written by the viewer)
+pub const TCT_NAME: &str = "TCT";
+/// recorded inversions per member (Alt+I), a list of NULL / numeric [1, 27]
+pub const INV_NAME: &str = "inversion";
 
 /// name of the list element with the recorded minimisation trace
 pub const TRACE_NAME: &str = "min_trace";
@@ -295,6 +303,7 @@ pub fn method_code(m: &str) -> f64 {
         "Constraint" => 7.0,
         "Params" => 8.0,
         "Targets" => 9.0,
+        "Invert" => 10.0,
         _ => 9.0,
     }
 }
@@ -311,6 +320,7 @@ pub fn method_name(c: f64) -> &'static str {
         7 => "Constraint",
         8 => "Params",
         9 => "Targets",
+        10 => "Invert",
         _ => "other",
     }
 }
@@ -852,6 +862,11 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         }
     }
     let tips_hist = tips_hist(obj, n);
+    let inversions: Vec<Option<Vec<f64>>> = match obj.get_exact(INV_NAME) {
+        Some(l) if l.elements().len() == n => l.elements().iter().map(|e| e.num().filter(|v| v.len() >= 29)).collect(),
+        _ => vec![None; n],
+    };
+    let tct: Option<f64> = obj.get_exact(TCT_NAME).and_then(|x| x.num()).and_then(|v| v.first().copied()).filter(|x| x.is_finite() && *x >= 0.0);
     let min_time: Vec<Option<f64>> = match obj.get_exact(TIME_NAME).and_then(|x| x.num()) {
         Some(v) if v.len() == n => v.into_iter().map(|x| if x.is_finite() { Some(x.max(0.0)) } else { None }).collect(),
         _ => vec![None; n],
@@ -877,7 +892,7 @@ pub fn shapes_from_object(obj: &RObj, obj_name: Option<String>) -> Res<ShapeSet>
         assumed.retain(|a| a != "standard ellipsoid SEN reference");
         assumed.push("no SEN reference ($ref NULL): Ws = 0 as in MemRBC.CUDA \u{2013} Shift+Ctrl+F inserts the standard one".into());
     }
-    Ok(ShapeSet { sen, string_trans, min_time, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, ctargets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_label, la_member, langevin_rec, par_nodes, c0, c0_attr, par, aref, assumed, info })
+    Ok(ShapeSet { sen, string_trans, min_time, tct, inversions, conv, min_hist, tips_hist, chain_nodes, src_nodes, k_orig, l0, sp_grid, targets, ctargets, min_data, phi: data, k, l: lp.l, pointsym: lp.pointsym, n, n_la, la_label, la_member, langevin_rec, par_nodes, c0, c0_attr, par, aref, assumed, info })
 }
 
 /// for diagnostics: is this object one of the MemRBC classes

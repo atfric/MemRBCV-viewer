@@ -68,6 +68,9 @@ options
                      Grid_for_L(L, WGrid); the file keeps its grid
   --string-perp on|off  on (default): string images descend perpendicular to the path; off: along the full
                      projected gradient (simplified string method, as StringTrans(ortho_proj = FALSE)); key Alt+K
+  --spicules both|pos  spicule tips at local maxima of H and (both, default) at local minima of H (negative-
+                     curvature spicules); pos: maxima only (as Chain_spicules)
+  --spicule-umbilic T  a tip must be nearly umbilic: |k1 - k2| / |k1 + k2| <= T (default 0.3; 0: no test)
   --fix-c auto|on|off  C constraint of the minimisation (s, S, n, N): auto (default) for the inner members of a
                      chain with equal C0 (not strings), on for every member, off never; key Alt+C (cycles)
   --snapshot-hours H  after every H hours of computation (minimisation steps, string iterations, Langevin runs;
@@ -99,7 +102,8 @@ options
   --string-images M  images inserted between the two ends for --string and for Ctrl+K in the window
                      (default 34, i.e. 36 members with the ends)
   --string-continue N  N further iterations on the current members as a string
-  --string-climb on|off|auto  climbing image always / never / in the second half of the run (default auto)
+  --string-climb on|off|auto|multi  climbing image always / never / in the second half of the run (default auto);
+                     multi: as auto, but every interior maximum of the energy profile climbs (several saddles)
   --overall-process  minimise all chain members (images) one after the other without window, with the step
                      sequence of --overall-command, then save the whole object (as key V) as
                      <file>-overall-<command>.qs2 next to the input (RData input: .RData); the file is also
@@ -110,6 +114,36 @@ options
                      Ctrl+A; 2A = twice). I<k> inserts a member between k and k+1 (numbering at
                      that point of the sequence), e.g.
                      I10,9000S,20N; steps before an I run on all members first, the I uses their results
+  --fit-params       [EXPERIMENTAL] the parameters that make member --shape closest to an equilibrium at its present shape (as
+                     Alt+F): least squares of the projected energy gradient over C0, Ka, mu (K_b fixed; K_ADE and
+                     C0 act alike at a fixed shape: only C0_eff = C0 - 2 (K_ADE / K_b) C / A is determined), for every
+                     subset; table with |Gp| and the correlations
+  --explore DIR      [EXPERIMENTAL] explore the minima around member --shape (the root, minimised first if needed): along its modes
+                     (--explore-modes, default 1-4) in both directions to the saddles and the next minima
+                     (as --mode-string), then from every new minimum again, lowest energy first, up to depth
+                     --explore-depth (3) and --explore-ewin kT above the root (50), at most --explore-max minima
+                     (200). Modes with a normal part below --explore-normal (0.3) and the second of a degenerate
+                     pair are skipped; --explore-iter: iterations of a saddle search (600). DIR holds the
+                     inventory: minima.csv, saddles.csv (the two minima, barriers, the mode the saddle was found on),
+                     tasks.csv, coefficients, minima.qs2 / saddles.qs2, explore.log, setting.txt. IDs
+                     M-<setting>-<shape> / S-<setting>-<shape>: setting = hash of C0, A, V, moduli, ARef, L, grid,
+                     weights; shapes are matched by energy and distance after rotation / mirroring. Running the
+                     same command on a non-empty DIR continues the exploration; a file STOP in DIR ends it after
+                     the current task
+  --mode-string K[,IMAGES[,ITERS]]  [EXPERIMENTAL] from member --shape (a minimum) along its K-th lowest mode of the constrained
+                     Hessian (Alt+N) in both directions: up to the saddles (mode following with relaxation, then
+                     eigenvector following), past them down into the next minima, then a string min- .. saddle- ..
+                     member .. saddle+ .. min+ with IMAGES images besides the member (default 62, split in
+                     proportion to the arc lengths) and ITERS string iterations with every energy maximum climbing
+                     (default 50). Saved as <file>-mode-K-string.qs2 (or --save-object FILE)
+  --invert auto|ball|X,Y,Z  turn every member inside out by an inversion in a sphere about the centre c, X' = c +
+                     r^2 (X - c) / |X - c|^2 (mirrored if needed). auto: the centre of an inscribed ball (radius
+                     >= 1/4 of the largest) with the least spread of log |X - c| over the membrane (least
+                     distortion); ball: centre of the largest inscribed ball; or a given point inside. Inward
+                     fingers become outward spikes; umbilic points stay umbilic, the Willmore energy is unchanged.
+                     The image is projected onto the spherical harmonics, scaled to the original area, C0 -> -C0,
+                     Area / Volume targets = the original values (C target removed). Runs after --keep, before
+                     the window, --steps and the other processes (as Alt+I in the window)
   --keep SPEC        keep only some chain members, remove the others (before anything else runs):
                      C0:A,B  members with A <= C0 <= B, e.g. --keep C0:10.232143,11.23932
                      N:LIST  members by number (1-based, as in the file), e.g. --keep N:1,32,128 or N:1-10,20
@@ -187,6 +221,17 @@ pub struct Opts {
     pub overall: Option<String>,
     pub insert_after: Vec<usize>,
     pub keep: Option<String>,
+    /// --invert: inversion of every member in a sphere (None: no; Some(None): about the largest inscribed ball)
+    pub invert: Option<Option<[f64; 3]>>,
+    /// --invert ball: about the centre of the largest inscribed ball
+    pub invert_ball: bool,
+    /// --mode-string K[,IMAGES[,ITERS]]
+    pub mode_string: Option<(usize, usize, usize)>,
+    /// --fit-params: the parameter fit of member --shape
+    pub fit_params: bool,
+    /// --explore DIR and its settings
+    pub explore: Option<PathBuf>,
+    pub explore_opts: memrbcv_core::explore::ExploreOpts,
     /// --string N / --string-continue N: string iterations (new string from the end members / continue)
     pub string: Option<(usize, bool)>,
     pub string_images: usize,
@@ -198,7 +243,7 @@ pub struct Opts {
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, obj: None, langevin: None, lset: Default::default(), lsnap: false, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
+    let mut o = Opts { file: None, more_files: Vec::new(), window: true, table: true, grad: true, str_depth: None, png: None, obj: None, langevin: None, lset: Default::default(), lsnap: false, size: (800, 800), shape: 1, field: Field::H, theta: 0.0, phi: -60.0, section: None, la: None, tips: false, plot: 0, steps: None, save_rds: None, show: false, save_object: None, thumb: None, overall: None, insert_after: Vec::new(), keep: None, invert: None, invert_ball: false, mode_string: None, fit_params: false, explore: None, explore_opts: Default::default(), string: None, string_images: 34, string_climb: None, string_tol: Default::default(), weights: None, hsteps: None, other_grid: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -267,6 +312,57 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--overall-command" => o.overall = Some(val(&mut i)?),
             "--keep" => o.keep = Some(val(&mut i)?),
+            "--fit-params" => o.fit_params = true,
+            "--explore" => o.explore = Some(PathBuf::from(val(&mut i)?)),
+            "--explore-modes" => {
+                let v = val(&mut i)?;
+                let e = "--explore-modes LIST (e.g. 1-4 or 1,2,5)";
+                let mut m = Vec::new();
+                for part in v.split(',') {
+                    match part.split_once('-') {
+                        Some((a, b)) => {
+                            let (a, b) = (a.trim().parse::<usize>().map_err(|_| e)?, b.trim().parse::<usize>().map_err(|_| e)?);
+                            m.extend(a..=b);
+                        }
+                        None => m.push(part.trim().parse::<usize>().map_err(|_| e)?),
+                    }
+                }
+                m.retain(|&k| k >= 1);
+                m.sort_unstable();
+                m.dedup();
+                if m.is_empty() || m.iter().any(|&k| k > 20) {
+                    return Err(e.into());
+                }
+                o.explore_opts.modes = m;
+            }
+            "--explore-depth" => o.explore_opts.max_depth = val(&mut i)?.parse().map_err(|_| "--explore-depth N")?,
+            "--explore-ewin" => o.explore_opts.ewin_kt = val(&mut i)?.parse::<f64>().ok().filter(|x| *x > 0.0).ok_or("--explore-ewin kT (energy window above the root)")?,
+            "--explore-max" => o.explore_opts.max_minima = val(&mut i)?.parse::<usize>().ok().filter(|x| *x >= 1).ok_or("--explore-max N (minima)")?,
+            "--explore-normal" => o.explore_opts.min_normal = val(&mut i)?.parse::<f64>().ok().filter(|x| (0.0..=1.0).contains(x)).ok_or("--explore-normal F (0 .. 1)")?,
+            "--explore-iter" => o.explore_opts.search.max_climb = val(&mut i)?.parse::<usize>().ok().filter(|x| *x >= 10).ok_or("--explore-iter N (iterations of a saddle search)")?,
+            "--mode-string" => {
+                let v = val(&mut i)?;
+                let e = "--mode-string K[,IMAGES[,ITERS]] (mode number 1 .. 12, images besides the member, default 62, string iterations, default 50)";
+                let p: Vec<usize> = v.split(',').map(|x| x.trim().parse::<usize>()).collect::<Result<_, _>>().map_err(|_| e)?;
+                if p.is_empty() || p[0] < 1 || p[0] > 12 || p.len() > 3 {
+                    return Err(e.into());
+                }
+                o.mode_string = Some((p[0], p.get(1).copied().unwrap_or(62).max(8), p.get(2).copied().unwrap_or(50)));
+            }
+            "--invert" => {
+                let v = val(&mut i)?;
+                let e = "--invert auto|ball|X,Y,Z (centre of the inversion; auto: least distortion, ball: largest inscribed ball)";
+                o.invert_ball = v == "ball";
+                o.invert = Some(if v == "auto" || v == "ball" {
+                    None
+                } else {
+                    let c: Vec<f64> = v.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| e)?;
+                    if c.len() != 3 || !c.iter().all(|x| x.is_finite()) {
+                        return Err(e.into());
+                    }
+                    Some([c[0], c[1], c[2]])
+                });
+            }
             "--string" => o.string = Some((val(&mut i)?.parse().map_err(|_| "--string N (iterations)")?, true)),
             "--other-grid" => o.other_grid = true,
             "--langevin" => {
@@ -308,6 +404,20 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--rho" => o.lset.rho = Some(val(&mut i)?.parse::<f64>().ok().filter(|x| *x >= 0.0).ok_or("--rho X (penalty factor of the Area / Volume constraints)")?),
             "--snapshot-hours" => memrbcv_core::autosave::set_interval_hours(val(&mut i)?.parse::<f64>().ok().filter(|x| *x >= 0.0).ok_or("--snapshot-hours H (hours of computation between snapshots; 0: none)")?),
+            "--spicules" => {
+                let v = val(&mut i)?;
+                let (_, u) = memrbcv_core::spicules::defaults();
+                match v.as_str() {
+                    "both" => memrbcv_core::spicules::set_defaults(true, u),
+                    "pos" => memrbcv_core::spicules::set_defaults(false, u),
+                    _ => return Err("--spicules both|pos".into()),
+                }
+            }
+            "--spicule-umbilic" => {
+                let u = val(&mut i)?.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or("--spicule-umbilic T (largest |k1 - k2| / |k1 + k2| at a tip; 0: no test)")?;
+                let (b, _) = memrbcv_core::spicules::defaults();
+                memrbcv_core::spicules::set_defaults(b, u);
+            }
             "--fix-c" => memrbcv_core::set_c_mode(memrbcv_core::CMode::parse(&val(&mut i)?).ok_or("--fix-c auto|on|off")?),
             "--precision" => {
                 let v = val(&mut i)?;
@@ -344,7 +454,11 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => Some(true),
                     "off" => Some(false),
                     "auto" => None,
-                    _ => return Err("--string-climb on|off|auto".into()),
+                    "multi" => {
+                        memrbcv_core::string::set_multi_climb(true);
+                        None
+                    }
+                    _ => return Err("--string-climb on|off|auto|multi".into()),
                 }
             }
             "--weights" => {
@@ -544,6 +658,25 @@ fn run() -> i32 {
             }
         }
     }
+    if let Some(centre) = o.invert {
+        let mut d2 = doc.clone();
+        for j in 0..doc.n_shapes() {
+            match d2.invert_member_ex(j, centre, !o.invert_ball) {
+                Ok(info) => {
+                    let (c, r, av, vred) = (info.centre, info.r, info.targets, info.v_red);
+                    println!("{}: {} about ({}, {}, {}), r = {}: C0 -> {}, reduced volume {} (targets A {}, V {})", d2.shape_label(j), if info.back { "inverted back (recorded inversion undone)" } else { "inverted" }, memrbcv_core::rser::fmt_g(c[0]), memrbcv_core::rser::fmt_g(c[1]), memrbcv_core::rser::fmt_g(c[2]), memrbcv_core::rser::fmt_g(r), memrbcv_core::rser::fmt_g(d2.c0(j)), memrbcv_core::rser::fmt_g(vred), memrbcv_core::rser::fmt_g(av[0]), memrbcv_core::rser::fmt_g(av[1]));
+                    if let Ok(nd) = d2.with_targets(j, av, None) {
+                        d2 = Arc::new(nd);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: --invert: {}: {e}", d2.shape_label(j));
+                    return 2;
+                }
+            }
+        }
+        doc = d2;
+    }
     if !o.insert_after.is_empty() {
         // one after the other, in the given order: each number refers to the chain after the insertions before
         // it, so "1,3,5,7" halves every interval of a 5-member chain
@@ -601,6 +734,78 @@ fn run() -> i32 {
     }
     if let Some(n) = o.langevin {
         return langevin_process(&doc, &file, n, &o);
+    }
+    if o.fit_params {
+        println!("EXPERIMENTAL tool (--fit-params): the results are not validated");
+        let j = o.shape.saturating_sub(1).min(doc.n_shapes().saturating_sub(1));
+        return match doc.fit_parameters(j) {
+            Ok(f) => {
+                println!("{}: {}", doc.shape_label(j), f.table());
+                0
+            }
+            Err(e) => {
+                eprintln!("error: --fit-params: {e}");
+                1
+            }
+        };
+    }
+    if let Some(dir) = &o.explore {
+        let j = o.shape.saturating_sub(1).min(doc.n_shapes().saturating_sub(1));
+        let stop = || false;
+        return match memrbcv_core::explore::run(&doc, j, dir, &o.explore_opts, &|m| println!("{m}"), &stop) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("error: --explore: {e}");
+                1
+            }
+        };
+    }
+    if let Some((k, nimg, iters)) = o.mode_string {
+        println!("EXPERIMENTAL tool (--mode-string): the results are not validated");
+        let j = o.shape.saturating_sub(1).min(doc.n_shapes().saturating_sub(1));
+        println!("{}: the 12 lowest modes ...", doc.shape_label(j));
+        let modes = match doc.low_modes(j, 12, 90, &|_, _| {}, &|| false) {
+            Ok(m) if m.len() >= k => m,
+            Ok(_) => {
+                eprintln!("error: --mode-string: fewer than {k} modes");
+                return 2;
+            }
+            Err(e) => {
+                eprintln!("error: --mode-string: {e}");
+                return 2;
+            }
+        };
+        for (i, m) in modes.iter().enumerate() {
+            println!("  mode {:>2}  mu {:>12.5e}  residual {:.1e}{}", i + 1, m.mu, m.resid, if i + 1 == k { "   <- followed" } else { "" });
+        }
+        let last = std::sync::Mutex::new(std::time::Instant::now());
+        let r = doc.mode_string(j, &modes[k - 1].v, k, nimg, iters, &memrbcv_core::string::SearchOpts::default(), &|m| {
+            let mut t = last.lock().unwrap();
+            if t.elapsed().as_secs_f64() > 10.0 {
+                *t = std::time::Instant::now();
+                println!("{m}");
+            }
+        }, &|| false, &|_, _| {}, &|_| {});
+        return match r {
+            Ok((nd, rep)) => {
+                println!("{rep}");
+                let out = o.save_object.clone().unwrap_or_else(|| memrbcv_core::mode_string_path(&file, k, nd.object_ext()));
+                match nd.save_object(&out) {
+                    Ok(_) => {
+                        println!("written {}", out.display());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}: {e}", out.display());
+                        1
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error: --mode-string: {e}");
+                1
+            }
+        };
     }
     if let Some((iters, new)) = o.string {
         return string_process(doc, &file, iters, new, o.string_images, o.string_climb, &o.string_tol, o.hsteps, &o);
@@ -1143,10 +1348,10 @@ fn record_tips(doc: &Doc, j: usize, ses: &mut memrbcv_core::minimize::Session) {
 fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<()> {
     use std::io::Write;
     let n = doc.n_shapes();
-    let head = format!("member,C0,inserted,E_aJ,E_wo_C0,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,{},steps,seconds,temt_s", Doc::REGION_COLS.join(","));
+    let head = format!("member,C0,inserted,E_aJ,E_wo_C0,E_Es,Wb,W_H,W_ADE,Ws,Area,Volume,v,C,G,Gp,Gp_eucl,Gp_minimiser,max_c,Nsp,{},steps,seconds", Doc::REGION_COLS.join(","));
     let mut rows: Vec<String> = Vec::with_capacity(n);
     println!("\nfinal state (recomputed):");
-    println!("member        C0  E_aJ                 E_wo_C0              E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp{}  steps  temt", Doc::REGION_HEAD);
+    println!("member        C0  E_aJ                 E_wo_C0              E/Es           |G|         |Gp|        |Gp|eucl    |Gp| min.   max|c|     Nsp{}  steps", Doc::REGION_HEAD);
     for j in 0..n {
         let Some(v) = doc.view(j) else { continue };
         let e = &v.energy;
@@ -1157,9 +1362,8 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
             Some((Some((gp, c)), st, sec)) => (gp, c, st, sec.max(0.0) + 0.0),
             _ => (f64::NAN, f64::NAN, 0, 0.0),
         };
-        let temt = doc.total_seconds(j);
         println!(
-            "{:>4}{} {:>8}  {:<20} {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4}{} {:>6}  {}",
+            "{:>4}{} {:>8}  {:<20} {:<20} {:<14.10} {:<11.4e} {:<11.4e} {:<11.4e} {:<11.4e} {:<10.2e} {:>4}{} {:>6}",
             j + 1,
             if doc.is_inserted(j) { "*" } else { " " },
             memrbcv_core::rser::fmt_g(doc.c0(j)),
@@ -1173,11 +1377,10 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
             cmax,
             nsp,
             doc.region_cells(j),
-            steps,
-            memrbcv_core::ui::fmt_hms(temt)
+            steps
         );
         rows.push(format!(
-            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{}{},{},{:.3},{:.3}",
+            "{},{},{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{}{},{},{:.3}",
             j + 1,
             doc.c0(j),
             doc.is_inserted(j) as i32,
@@ -1200,17 +1403,16 @@ fn final_report(doc: &Doc, csv: &std::path::Path, cmd: &str) -> std::io::Result<
             if nsp < 0 { "NA".to_string() } else { nsp.to_string() },
             doc.region_csv(j),
             steps,
-            secs,
-            temt
+            secs
         ));
     }
     let mut f = std::fs::File::create(csv)?;
-    writeln!(f, "# MemRBCV viewer --overall-process {} of {}; energies in aJ; G, Gp, Gp_eucl: Sobolev norms with the Area/Volume constraints; Gp_minimiser: with all constraints of the member (incl. C); steps, seconds: this run; temt_s: all runs", cmd, doc.name)?;
+    writeln!(f, "# MemRBCV viewer --overall-process {} of {}; energies in aJ; G, Gp, Gp_eucl: Sobolev norms with the Area/Volume constraints; Gp_minimiser: with all constraints of the member (incl. C); steps, seconds: this run; TCT {:.0} s", cmd, doc.name, doc.tct())?;
     writeln!(f, "{head}")?;
     for r in rows {
         writeln!(f, "{}", r.replace("NaN", "NA"))?;
     }
-    println!("report written to {}", csv.display());
+    println!("report written to {} (TCT {})", csv.display(), memrbcv_core::ui::fmt_hms(doc.tct()));
     Ok(())
 }
 

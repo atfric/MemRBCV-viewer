@@ -19,9 +19,12 @@ struct State {
     base: Option<PathBuf>,
     /// description of the last snapshot
     last: Option<String>,
+    /// computation seconds of this process (not reset by snapshots), up to `tot_since`
+    tot: f64,
+    tot_since: Option<Instant>,
 }
 
-static S: Mutex<State> = Mutex::new(State { interval: 3.0 * 3600.0, acc: 0.0, busy: 0, since: None, base: None, last: None });
+static S: Mutex<State> = Mutex::new(State { interval: 3.0 * 3600.0, acc: 0.0, busy: 0, since: None, base: None, last: None, tot: 0.0, tot_since: None });
 
 fn st() -> std::sync::MutexGuard<'static, State> {
     S.lock().unwrap_or_else(|e| e.into_inner())
@@ -50,6 +53,7 @@ impl Work {
         let mut s = st();
         if s.busy == 0 {
             s.since = Some(Instant::now());
+            s.tot_since = Some(Instant::now());
         }
         s.busy += 1;
         Work(())
@@ -63,12 +67,22 @@ impl Drop for Work {
             if let Some(t) = s.since.take() {
                 s.acc += t.elapsed().as_secs_f64();
             }
+            if let Some(t) = s.tot_since.take() {
+                s.tot += t.elapsed().as_secs_f64();
+            }
         }
     }
 }
 
 fn computed(s: &State) -> f64 {
     s.acc + s.since.map_or(0.0, |t| t.elapsed().as_secs_f64())
+}
+
+/// computation seconds of this process: time in which at least one minimisation, string or Langevin run was
+/// working (idle time not counted); the base of the total computation time (TCT) of a document
+pub fn process_seconds() -> f64 {
+    let s = st();
+    s.tot + s.tot_since.map_or(0.0, |t| t.elapsed().as_secs_f64())
 }
 
 /// a snapshot is due (interval reached and the file known)

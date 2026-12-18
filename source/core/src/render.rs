@@ -135,6 +135,8 @@ pub struct RenderOpts {
     pub contour_color: [f32; 3],
     /// points marked with a dot when visible (spicule tips), model coordinates
     pub markers: Vec<[f32; 3]>,
+    /// per marker: true = negative-curvature tip (blue dot); empty or shorter: dark dot
+    pub marker_neg: Vec<bool>,
     /// polylines on the surface (spicule tracks), model coordinates, drawn where visible
     pub lines: Vec<Vec<[f32; 3]>>,
     pub line_color: [f32; 3],
@@ -148,7 +150,7 @@ pub struct RenderOpts {
 
 impl Default for RenderOpts {
     fn default() -> Self {
-        RenderOpts { r: view_matrix(0.0, -60.0), center: [0.0; 3], scale: 1.0, cx: 0.0, cy: 0.0, light: [-0.4, 0.5, 1.0], ambient: 0.36, specular: 0.25, clip: None, section_color: [0.80, 0.78, 0.74], contour_color: [0.05, 0.05, 0.05], markers: Vec::new(), lines: Vec::new(), line_color: [0.05, 0.75, 0.15], line_colors: Vec::new(), axis: None, axis2: None }
+        RenderOpts { r: view_matrix(0.0, -60.0), center: [0.0; 3], scale: 1.0, cx: 0.0, cy: 0.0, light: [-0.4, 0.5, 1.0], ambient: 0.36, specular: 0.25, clip: None, section_color: [0.80, 0.78, 0.74], contour_color: [0.05, 0.05, 0.05], markers: Vec::new(), marker_neg: Vec::new(), lines: Vec::new(), line_color: [0.05, 0.75, 0.15], line_colors: Vec::new(), axis: None, axis2: None }
     }
 }
 
@@ -338,7 +340,8 @@ pub fn render(img: &mut Image, x: &[[f32; 3]], nrm: &[[f32; 3]], col: &[[f32; 3]
         let zr = sz.iter().fold(0.0f64, |m, &z| m.max(z.abs()));
         let tol = 0.04 * zr.max(1e-9);
         let rr = ((w.min(h) as f64) / 140.0).clamp(2.5, 7.0);
-        for q in &o.markers {
+        for (qi, q) in o.markers.iter().enumerate() {
+            let fill = if o.marker_neg.get(qi).copied().unwrap_or(false) { 0x002050E0 } else { 0x00101010 };
             let p = [q[0] as f64 - o.center[0], q[1] as f64 - o.center[1], q[2] as f64 - o.center[2]];
             let mx = 0.5 * w as f64 + o.cx + o.scale * (r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2]);
             let my = 0.5 * h as f64 + o.cy - o.scale * (r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2]);
@@ -360,7 +363,7 @@ pub fn render(img: &mut Image, x: &[[f32; 3]], nrm: &[[f32; 3]], col: &[[f32; 3]
                     }
                     let px = yy as usize * w + xx as usize;
                     if d <= rr - 1.0 {
-                        img.px[px] = 0x00101010;
+                        img.px[px] = fill;
                     } else if d <= rr + 0.6 {
                         img.px[px] = 0x00FFFFFF;
                     }

@@ -155,8 +155,8 @@ This document collects the requirements given for the MemRBCV viewer, grouped by
 | 10.3 | A vertical line marks where the minimisation was restarted. | Dashed line labelled "restart" |
 | 10.4 | The plot also marks where the spicule count changed. | Orange tick with the new count ("19 sp") |
 | 10.5 | An elapsed-time counter for all s, S, n, N processing, per shape and in total, from the beginning of the processing on, not reset when the viewer is reopened. | Info panel "processing time"; step times saved in `$min_trace` (8th column) |
-| 10.6 | Ctrl+Z does not subtract from the total elapsed minimisation time, reported as TEMT in the main info panel; the time of the individual shape is shown in the footer of the right-side plot panel with the label "temt". | TEMT in the info panel, "temt" in the plot footer, `$min_time` in saved files |
-| 10.7 | TEMT and temt are not updated while a single s, S, n or N step is processed, only at the end of each step. | Values from finished steps only |
+| 10.6 | (changed 2026-12-12) The elapsed-time displays TEMT / temt are removed; the total computation time (TCT) is recorded in the background and shown at load only. | `$TCT` (s): minimisation, string and Langevin computing time without idle time, all sessions; window message and file summary at load |
+| 10.7 | TCT does not count idle time. | Summed while at least one computation runs (autosave clock, not reset by snapshots) |
 
 ## 11. Performance
 

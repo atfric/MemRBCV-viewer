@@ -266,8 +266,19 @@ impl MinModel {
         let d = (0..g.len()).map(|i| self.s(i) * (g[i] - (0..m).map(|k| lam[k] * j[k][i]).sum::<f64>())).collect();
         (d, lam)
     }
+    /// gradients of Area and Volume (for tests and diagnostics)
+    pub fn constraint_gradients(&self, a: &[f64], c0: f64) -> (Vec<f64>, Vec<f64>) {
+        let ev = self.eval(a, c0);
+        let [ga, gv, _] = ev.gq;
+        (ga, gv)
+    }
+    /// Lagrange multipliers of Area and Volume at `a` (projection of the energy gradient in the Sobolev metric)
+    pub fn constraint_multipliers(&self, a: &[f64], c0: f64) -> Vec<f64> {
+        let ev = self.eval(a, c0);
+        self.project(&ev.ge, &[&ev.gq[0], &ev.gq[1]]).1
+    }
     /// |X|_W with W = 1 / wf
-    pub(crate) fn nw(&self, x: &[f64]) -> f64 {
+    pub fn nw(&self, x: &[f64]) -> f64 {
         x.iter().enumerate().map(|(i, v)| v * v / self.s(i)).sum::<f64>().sqrt()
     }
     pub(crate) fn wdot(&self, x: &[f64], y: &[f64]) -> f64 {
@@ -408,7 +419,177 @@ struct State {
     cmax: f64,
 }
 
+/// a low-eigenvalue mode of the constrained Hessian (Alt+N): eigenvalue mu of H_L v = mu W v on the tangent space
+/// of the constraints (rigid rotations removed), W = S^-1 the Sobolev metric; v normalised to |v|_W = 1
+#[derive(Clone, Debug)]
+pub struct Mode {
+    pub mu: f64,
+    pub v: Vec<f64>,
+    /// |H_L v - mu W v|_W* relative to |mu| + |H_L|, of the Ritz pair
+    pub resid: f64,
+}
+
+/// eigenvalues (ascending) and eigenvectors (columns) of a small dense symmetric matrix (cyclic Jacobi)
+pub(crate) fn sym_eig_dense(m: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = m.len();
+    let mut a: Vec<Vec<f64>> = m.to_vec();
+    let mut v = vec![vec![0.0; n]; n];
+    for (i, r) in v.iter_mut().enumerate() {
+        r[i] = 1.0;
+    }
+    for _ in 0..100 {
+        let off: f64 = (0..n).flat_map(|p| (p + 1..n).map(move |q| (p, q))).map(|(p, q)| a[p][q] * a[p][q]).sum();
+        let diag: f64 = (0..n).map(|p| a[p][p] * a[p][p]).sum::<f64>().max(1e-300);
+        if off < 1e-28 * diag {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q].abs() < 1e-300 {
+                    continue;
+                }
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = if theta == 0.0 { 1.0 } else { theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt()) };
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let sn = t * c;
+                for r in 0..n {
+                    let (arp, arq) = (a[r][p], a[r][q]);
+                    a[r][p] = c * arp - sn * arq;
+                    a[r][q] = sn * arp + c * arq;
+                }
+                for r in 0..n {
+                    let (apr, aqr) = (a[p][r], a[q][r]);
+                    a[p][r] = c * apr - sn * aqr;
+                    a[q][r] = sn * apr + c * aqr;
+                }
+                for r in v.iter_mut() {
+                    let (vrp, vrq) = (r[p], r[q]);
+                    r[p] = c * vrp - sn * vrq;
+                    r[q] = sn * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&x, &y| a[x][x].partial_cmp(&a[y][y]).unwrap_or(std::cmp::Ordering::Equal));
+    let vals = idx.iter().map(|&i| a[i][i]).collect();
+    let vecs = idx.iter().map(|&i| (0..n).map(|r| v[r][i]).collect()).collect();
+    (vals, vecs)
+}
+
+/// the `k` lowest modes of H_L v = mu W v at the point `a` on the tangent space of the constraint gradients `jc`
+/// (rigid rotations removed), Lagrangian multipliers `lam`; Lanczos in the W inner product (see
+/// [Session::low_modes]), started from `start` (a previous mode, for tracking) or a smooth random vector
+pub fn modes_at(mm: &MinModel, a: &[f64], c0: f64, jc: &[Vec<f64>], lam: &[f64], k: usize, msteps: usize, start: Option<&[f64]>, progress: &dyn Fn(usize, usize), stop: &dyn Fn() -> bool) -> Option<Vec<Mode>> {
+    let a = a.to_vec();
+    let n = a.len();
+    let rot = rotgen(&a, mm.ai);
+    let jt: Vec<Vec<f64>> = jc.iter().cloned().chain(rot.into_iter()).collect();
+    let mj = jt.len();
+    let mut g = vec![vec![0.0; mj]; mj];
+    for p in 0..mj {
+        for q in 0..mj {
+            g[p][q] = (0..n).map(|i| jt[p][i] * mm.s(i) * jt[q][i]).sum();
+        }
+    }
+    let gi = pinv_sym(&g);
+    // r (a covector) -> S (r - J^T lam), the W-orthogonal tangent vector
+    let proj = |r: &[f64]| -> Vec<f64> {
+        let rhs: Vec<f64> = (0..mj).map(|p| (0..n).map(|i| jt[p][i] * r[i] * mm.s(i)).sum()).collect();
+        let lam: Vec<f64> = (0..mj).map(|p| (0..mj).map(|q| gi[p][q] * rhs[q]).sum()).collect();
+        (0..n).map(|i| mm.s(i) * (r[i] - (0..mj).map(|p| lam[p] * jt[p][i]).sum::<f64>())).collect()
+    };
+    // a vector x -> its W-orthogonal projection onto the tangent space
+    let projv = |x: &[f64]| -> Vec<f64> { proj(&(0..n).map(|i| x[i] / mm.s(i)).collect::<Vec<f64>>()) };
+    let lam = lam.to_vec();
+    let op = |v: &[f64]| -> Vec<f64> { proj(&mm.model.lagrangian_hvp(&a, v, c0, &lam)) };
+    let dim = n.saturating_sub(mj);
+    let m = msteps.min(dim).max(1);
+    // start: smooth random vector (low degrees weighted by S), projected
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let x0: Vec<f64> = match start {
+        Some(v) if v.len() == n => v.to_vec(),
+        _ => (0..n).map(|i| rnd() * mm.s(i)).collect(),
+    };
+    let mut q = projv(&x0);
+    let nq = mm.nw(&q);
+    if !(nq > 0.0) {
+        return Some(Vec::new());
+    }
+    q.iter_mut().for_each(|x| *x /= nq);
+    let mut qs: Vec<Vec<f64>> = vec![q];
+    let mut alpha: Vec<f64> = Vec::new();
+    let mut beta: Vec<f64> = Vec::new();
+    let mut b_last = 0.0;
+    for it in 0..m {
+        if stop() {
+            return None;
+        }
+        progress(it + 1, m);
+        let qj = qs[it].clone();
+        let mut w = op(&qj);
+        let aj = mm.wdot(&qj, &w);
+        alpha.push(aj);
+        // full re-orthogonalisation (twice) and back onto the tangent space
+        for _ in 0..2 {
+            for qi in &qs {
+                let c = mm.wdot(qi, &w);
+                w.iter_mut().zip(qi).for_each(|(x, y)| *x -= c * y);
+            }
+        }
+        w = projv(&w);
+        let b = mm.nw(&w);
+        b_last = b;
+        if it + 1 == m || !(b > 1e-12 * aj.abs().max(1e-300)) {
+            break;
+        }
+        beta.push(b);
+        qs.push(w.iter().map(|x| x / b).collect());
+    }
+    let kk = alpha.len();
+    let mut t = vec![vec![0.0; kk]; kk];
+    for i in 0..kk {
+        t[i][i] = alpha[i];
+        if i + 1 < kk {
+            t[i][i + 1] = beta[i];
+            t[i + 1][i] = beta[i];
+        }
+    }
+    let (vals, vecs) = sym_eig_dense(&t);
+    let hnorm = vals.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-300);
+    let mut out = Vec::new();
+    for (mu, y) in vals.iter().zip(&vecs).take(k) {
+        let mut v = vec![0.0; n];
+        for (c, qi) in y.iter().zip(&qs) {
+            v.iter_mut().zip(qi).for_each(|(x, z)| *x += c * z);
+        }
+        let nv = mm.nw(&v).max(1e-300);
+        v.iter_mut().for_each(|x| *x /= nv);
+        // Ritz residual from the last Lanczos coefficient: beta_m |y_m|
+        let resid = b_last * y[kk - 1].abs() / (mu.abs() + hnorm);
+        out.push(Mode { mu: *mu, v, resid });
+    }
+    Some(out)
+}
+
 impl Session {
+    /// the `k` lowest modes of the Hessian of the Lagrangian L = E - lam . Q (exact Hessian-vector products) at the
+    /// present coefficients, on the tangent space of the constraints (Area, Volume, and C when it is held) with the
+    /// three rigid rotations removed, in the Sobolev metric W = S^-1: H_L v = mu W v. Lanczos with full
+    /// re-orthogonalisation in the W inner product, `msteps` steps (each one Hessian-vector product); `progress`
+    /// gets "k / m"; `stop` aborts (None)
+    pub fn low_modes(&self, mm: &MinModel, k: usize, msteps: usize, progress: &dyn Fn(usize, usize), stop: &dyn Fn() -> bool) -> Option<Vec<Mode>> {
+        let a = self.a.clone();
+        let s0 = self.state(mm, &a);
+        modes_at(mm, &a, self.c0, &s0.j, &s0.lam, k, msteps, None, progress, stop)
+    }
+
     /// `fix_c`: also keep the integrated curvature C at its current value (third constraint)
     pub fn new(mm: &MinModel, a: Vec<f64>, c0: f64, target: Option<[f64; 2]>, fix_c: bool) -> Session {
         let en = mm.model.evaluate(&a, c0, false).energy;
@@ -492,7 +673,7 @@ impl Session {
         r
     }
 
-    fn push_undo(&mut self) {
+    pub(crate) fn push_undo(&mut self) {
         self.undo.push((self.a.clone(), self.trace.len()));
         if self.undo.len() > 200 {
             self.undo.remove(0);

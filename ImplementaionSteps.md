@@ -788,3 +788,79 @@ Each step was built for Windows and Linux; the binaries are in `bin/` and `bin/l
 - `Doc::session_gpn(j)`: |Gp| of the last trace row of a member's session.
 - `Doc::c0_estimate` now evaluates the C multiplier at C0 = 0 for the same shape: estimate λ_C(0)/K_b; returns (λ_C(0), estimate, |Gp|, λ_C(C0)). The Alt+E C0 row shows both multipliers. Test (targets.rs): λ_C(0) = λ_C(C0) + K_b C0 to 1e-8.
 - C-constraint light follows Alt+C: on red, off green, auto yellow ("auto (on)" when active for the member).
+
+## Step 104 (2026-12-09): negative spicules, umbilic test
+
+- `ShapeEval.kg` / `ShapeView.kg`: Gaussian curvature K = (LN − M²)/(EG − F²) per point (same pass as H).
+- `spicules::count_k`: local maxima of H (H ≥ H_crit) and, with `both` (default), local minima (H ≤ −H_crit); each tip must satisfy |k1 − k2|/|k1 + k2| = √(H² − 4K)/|H| ≤ `umbilic` (default 0.3). `Spicules` gained n_pos, n_neg, H− range, h_next_neg, tips_sign, tips_aniso, n_aniso. Negative tips drawn blue.
+- CLI: `--spicules both|pos`, `--spicule-umbilic T`. Test spicule_sign.rs (38-spike sample: all 38 outward tips kept with ratio ≤ 0.12; mirrored H gives the same tips as negative).
+- MemRBC.CUDA: `Chain_fields(field = "K")`, `Chain_spicules(both = TRUE, umbilic = 0.3)` with the same definition (checked on the St26 and 38-spike display meshes: identical counts, 8 negative / 38 positive).
+- One tip per connected region of sign·H ≥ H_crit (second extrema on the same finger dropped). St26 snapshot: 8 negative spicules (test stomatocyte_with_eight_inward_spicules).
+
+## Step 105 (2026-12-10): inversion in a sphere (Alt+I, --invert)
+
+- `Doc::invert_member(_ex)`, `inversion_centre` (largest inscribed ball or least log-distance spread), `moebius_balanced` (hyperbolic re-centring of the parameter sphere), `param_samples(_da)`; `set_c0_ex(check)`; trace method "Invert" (code 10), dashed line in the |Gp| plot.
+- UI: Alt+I (least distortion), Alt+Shift+I (largest ball); targets A, V = before, C target removed. CLI `--invert auto|ball|X,Y,Z` (after --keep).
+- Memory: the minimisation model shares the basis tables of the spicule model on the same stored grid (`Model::share_tables`): St26 after one step 1.74 GB instead of 2.5 GB; Alt+I had run out of memory (3.9 GB machine).
+- Test invert.rs (St26: area = target, C0 flipped, ∫H² within 25 %, undo restores, trace finite).
+- Saving targets: when $target cannot be patched in place (not a plain stored double matrix, e.g. written by R as an ALTREP wrapper or integer, or missing), the element is rewritten as a double matrix [Area, Volume (, Curv)] with dimnames, or appended (`write_target_element`); checked with R readRDS. MEMRBCV_REWRITE_TARGET=1 forces the rewrite (test).
+
+## Step 106 (2026-12-12): AppImage
+
+- `source/tools/build-appimage.sh`: AppDir (AppRun, desktop entry, hicolor icons, MIME XML) from `bin/linux/memrbcv-view`, packed by appimagetool (continuous, git 11d54c9) with `--runtime-file` (type2 runtime, static) and `--appimage-extract-and-run` (no FUSE needed to build). Output `bin/linux/MemRBCV-x86_64.AppImage` (3.3 MB), in SHA256SUMS. Tested in the VM: --help, --png, window under Xvfb (with --appimage-extract-and-run; the VM has no FUSE).
+
+## Step 107 (2026-12-12): TCT instead of TEMT
+
+- TEMT (info panel) and temt (plot footer) removed, with `View::elapsed` / `elapsed_cache`.
+- `autosave::process_seconds()`: computing time of the process (Work guards of minimisation, string and Langevin runs; idle time not counted; not reset by snapshots). `Doc::tct()` = TCT of the file ($TCT, else the summed $min_time / trace times) + process time since load. Written as `$TCT` (numeric(1)) with $min_time; in a new MemChain too.
+- Shown at load: window message, "TCT" line of `info_text`; `--overall-process` prints it (the per-member temt column of its table / CSV is removed).
+
+## Step 108 (2026-12-12): mode display (Alt+N), active weights in the info panel
+
+- `minimize::Session::low_modes` (Lanczos in the W inner product on the constraint tangent space, rotations removed, exact HVP of the Lagrangian), `sym_eig_dense`; `MinModel::constraint_gradients / constraint_multipliers`; `Doc::low_modes`, `mode_field`, `render_deformed` (render_lines split into render_view).
+- UI: `ModeState` / `ModeShow`; Alt+N starts the computation (background, progress in the info panel), animation via the play timer (1.8 s period), ↑↓ modes, Alt+Shift+N arrows; normal-displacement colours, normal part in %. Off with Alt+N or a member change.
+- Info panel: "weights k" (Ctrl+0 … Ctrl+4 numbering, recognised for stored power weights, else "stored") before |G| / |Gp|.
+- Test modes.rs.
+
+## Step 109 (2026-12-13): weights light, involutive inversion, mode table
+
+- Info panel: "weights k" moved into the status lights (red unless 1 = power-1); removed from the |Gp| line.
+- Inversion as an involution: `InvRec` (c, r, s, t, mirror, Lorentz matrix of the Möbius re-centring, targets before, fingerprint, coefficients before) per member, saved as `$inversion` (list of NULL / numeric [29 + 3 Ai, 1]). Alt+I on an inverted member: unchanged → the coefficients before (exact identity); changed → the inverse map F⁻¹ with T(p) = L(1, p). Möbius re-centring composed as Lorentz boosts (`boost_of_ball_point`, `lorentz_apply`, `lorentz_inverse`; unit test against T_c). Finding: the re-centring loses the detail of the far side of the original at degree L (|Δa|/|a| 0.6 at L = 12 for the inverse map with it, 0.01 without), hence the stored coefficients. Tests: twice_inverted_is_the_identity (incl. save / reload), back_inversion_of_a_changed_shape_is_the_inverse_map.
+- Alt+N prints the table of the 12 modes (mu, normal %, residual) when they are computed.
+
+## Step 110 (2026-12-14): saddles and minima along a mode, mode strings, multi-climbing
+
+- string.rs: `climbing_images` (multi: every interior maximum), `StringRun::multi_climb`, reparametrisation between fixed images, g_climb = max over climbing images; `$StringTrans$climbing_images`; `--string-climb multi`.
+- minimize.rs: `modes_at` (Lanczos at any point, optional start vector), `Session::low_modes` on top.
+- string.rs: `mode_search` (activation along the tracked mode + perpendicular BB with line search; μ < 0: Newton along the mode + perpendicular descent; descent with PRSD_BB / Newton), `SearchOpts`, `SearchResult`, `resample_path`, `path_length`, `bb_block_perp`.
+- lib.rs: `Doc::mode_string` (both directions in parallel, images by arc length, new string document, string run with multi-climbing, report), `mode_string_path` (`<file>-mode-N-string.qs2`).
+- UI: Alt+Shift+N in the mode display (typed count: images), progress in the info line, result saved and opened; arrows moved to Alt+A. CLI `--mode-string K[,IMAGES[,ITERS]]`.
+- Test mode_search.rs (needs samples/sf-string-2.qs2). Pipeline check: sf-string-2 image 3, mode 1, 20 images: saddle E/Es 5.33218 both ways, minima 5.31066 / 5.31064 (the string's ends), 21-member string saved.
+- Live energy profile of a mode string (2026-12-14): `string::SearchObs` observer of `mode_search` ([distance, E, mu, phase]), `Doc::mode_string(.., obs, obs_string)`; UI `ModeLive`, `draw_mode_live` in the plot panel (searches over the distance, saddles / current points / minima marked; then the string profile with the climbing images); no animation or arrows during the job; short progress line; the info panel clipped at the plot panel.
+
+## Step 111 (2026-12-15): exploration of minima and saddles (--explore DIR)
+
+- core/src/explore.rs: `ExploreOpts`, `Minimum`, `Saddle` (with the mode it was found on: number, eigenvalue and normal part at the parent minimum, direction), `TaskRow`, `Inventory` (find_minimum / find_saddle by energy + rotated / mirrored W distance, atomic save, load), `setting_key`, `shape_key` (canonical principal-axes form, mirror-invariant), `shape_distance`, `run` (root minimised if needed; queue: minima within depth and window, lowest energy first; per minimum the modes once, deterministic; per mode both directions in parallel via string::mode_search; tangential and degenerate modes skipped; new minima checked by their two lowest eigenvalues; exports minima.qs2 / saddles.qs2 every 5 tasks and at the end; STOP file).
+- CLI `--explore DIR`, `--explore-modes`, `--explore-depth`, `--explore-ewin`, `--explore-max`, `--explore-normal`, `--explore-iter`. `MinModel::nw` public.
+- Tests: explore.rs (shape key invariant under rotation and mirroring, matching, save / load). Checked: L12 run with small budgets, restart with more modes, STOP in the middle of a task and continuation.
+
+## Step 112 (2026-12-15): parameter fit for a given shape (Alt+F, --fit-params)
+
+- `Doc::fit_parameters` (component gradients by evaluations with one modulus set, projection onto the A / V tangent space, normal equations in the W metric for every subset of (C0, K_ADE, Ka, mu) except C0 with K_ADE, feasibility, tie rule: C0 at the present K_ADE, then fewer free), `FitRow` (with C0_eff), `ParamFit::table`.
+- Finding: C0 and K_ADE are exactly collinear at a fixed shape (W_ADE = K_ADE C²/A): only C0_eff = C0 − 2 (K_ADE/K_b) C/A is determined.
+- UI Alt+F (fit, table on the terminal), Alt+Shift+F (apply the best row: with_params + set_c0). CLI --fit-params. Test fit_params.rs (recovers C0, Ka, mu of the L12 minimum from wrong values; C0_eff invariant under K_ADE).
+
+## Step 113 (2026-12-16): quicklooks in saved files
+
+- Viewer: `ui::quicklook_image` / `quicklook_png` (400 × 400: three views oblique / side / top coloured by H, a panel with L, C0, A, V, v, C, E, E/Es, |Gp|, spicules, H range, $LCh, $StringTrans, TCT), stored on every save as `$quicklook_png` (RAWSXP; `rwrite::V::Raw`; write_tracks raw element); `Doc::ql_member` (the window's current member). Checked: R `readRDS` + `writeBin` gives the PNG (127 / 183 KB for L12 / L28).
+- MemRBC.CUDA: R/Quicklook.R: `.quicklook` (base R only: the viewer's spherical harmonics, view rotation and H; painter's algorithm with polygon(); 2 / 4 s at L = 12 / 28), exported as `Quicklook()`; `Chain_save(quicklook = TRUE)` stores it with environment baseenv() plus `$quicklook_info` (Chain_Energy). Test test-quicklook.R (sphere: area 4πr², v = 1, |H| = 2/r; only stats / graphics / grDevices used).
+- NUMERICAL_METHODS section 14 (2026-12-16): equivalence with the ADE model of Miao et al. / Lim et al.: K_b = κ_b, K_ADE = κ̄π/2, K_b C0 = κ_b C0′ + κ̄π ΔA0/(A D); D-free reduced form Δa0 = K_b C0 A/(16π K_ADE R_A); Lim's Δā0 = K_b D C0/(2 K_ADE) needs D (left unspecified).
+
+## Step 114 (2026-12-17): experimental tools marked
+
+- Alt+Shift+N (mode strings), Alt+F (parameter fit), --explore, --mode-string, --fit-params marked EXPERIMENTAL: their info lines and messages start with "EXPERIMENTAL" and are drawn in red (ui::EXPERIMENTAL, experimental_color); Alt+H has a section "Experimental (results not validated)" in red; command-line help "[EXPERIMENTAL]" and a note when they run (also in explore.log); README / NUMERICAL_METHODS headings.
+
+## Step 115 (2026-12-17): method references in NUMERICAL_METHODS.md
+
+- Each method section 2–14 ends with a "References for section N" line; in-text citations added where a specific technique is used (Pinchon–Hoggan rotation, Fibonacci grid, Euler–Maruyama, MALA / Metropolis–Hastings, step adaptation, Möbius normalisation, shrinking ball, Lanczos / Jacobi, ART / ART nouveau, dimer, eigenvector following, multi-climbing as own extension of [33, 36], least squares, mixed precision). Own constructions without a published original are named as such.
+- New refs 40–68 in section 15. ✓ = checked against Crossref (40–43, 47, 48, 57); † = from the assistant's training data, to be checked manually.

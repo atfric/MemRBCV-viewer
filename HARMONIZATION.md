@@ -100,3 +100,7 @@ The viewer has no memory limit for the number of images. MemRBC.CUDA computes al
 - Check: `$ref` = NULL set in R on the example chain D2E9 (which carries this reference), then inserted again in the viewer and saved. R's `readRDS` of the written stream gives gi11, gi22 and dA equal to R's own reference to 1e-13, ARef identical, and the energies equal the original.
 
 - **Recomputed on loading** (2026-11-26): the viewer builds the SEN reference from `ARef` (l = 1) on the stored grid, as `Chain_load(ref_init = TRUE)` does, instead of taking the stored `$ref` fields. A stored `$ref` that deviates (e.g. after `Chain_load(ref_init = FALSE)` and a different reference) is reported in the "Energy grid" info line. For the sample files the two agree to round-off.
+
+## 8. Spicule definition (2026-12-09)
+
+Viewer and `Chain_spicules()` use the same definition: local maxima of H ≥ H_crit and (default) local minima H ≤ −H_crit, each tip nearly umbilic (|k1 − k2| / |k1 + k2| ≤ 0.3, from H and the Gaussian curvature K, `Chain_fields(field = "K")`), one tip per connected region of |H| ≥ H_crit, merge distance 0.5. Viewer `--spicules pos --spicule-umbilic 0` = R `both = FALSE, umbilic = 0`. Checked with the same mesh fields on both sides: St26 snapshot 8 negative spicules, 38-spike echinocyte 38 positive.

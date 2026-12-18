@@ -99,8 +99,10 @@ pub struct StringResult {
     /// path length in the W (Sobolev) metric
     pub length: f64,
     pub iterations: usize,
-    /// climbing image (0-based), if active
+    /// climbing image (0-based), if active (with several: the highest)
     pub climb: Option<usize>,
+    /// all climbing images (multi-climbing: every interior energy maximum)
+    pub climbs: Vec<usize>,
     /// per iteration: [max |g_perp| of the inner images, max E, max |dE| (aJ), max displacement / mean spacing,
     /// |Gp| of the climbing image (NaN without)]
     pub history: Vec<[f64; 5]>,
@@ -158,6 +160,35 @@ pub struct StringRun {
     pub nbb: usize,
     /// iterations with smoothing still to come (a new string starts with SMOOTH_ITERS, a continued one with 0)
     pub smooth_left: usize,
+    /// every interior maximum of the energy profile climbs (several saddles), not only the highest image
+    pub multi_climb: bool,
+}
+
+static MULTI_CLIMB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// default of [StringRun::multi_climb] for strings continued from the members (`--string-climb multi`)
+pub fn set_multi_climb(on: bool) {
+    MULTI_CLIMB.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn multi_climb() -> bool {
+    MULTI_CLIMB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the climbing images of an energy profile: the highest inner image, or (multi) every inner image above both
+/// neighbours, highest first
+pub fn climbing_images(e: &[f64], multi: bool) -> Vec<usize> {
+    let n = e.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut v: Vec<usize> = if multi { (1..n - 1).filter(|&j| e[j] > e[j - 1] && e[j] >= e[j + 1]).collect() } else { Vec::new() };
+    if v.is_empty() {
+        if let Some(j) = (1..n - 1).max_by(|&a, &b| e[a].partial_cmp(&e[b]).unwrap_or(std::cmp::Ordering::Equal)) {
+            v.push(j);
+        }
+    }
+    v.sort_by(|&a, &b| e[b].partial_cmp(&e[a]).unwrap_or(std::cmp::Ordering::Equal));
+    v
 }
 
 /// eigen decomposition of a small symmetric matrix (Jacobi); returns (eigenvalues, eigenvectors as columns)
@@ -333,11 +364,24 @@ fn bb_block(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], climb
     (mm.consiter(a, c0, t, 2, 1e-9), alpha, g0)
 }
 
+/// as [bb_block] without climbing, always on the part of the gradient perpendicular to `tau` (whatever Alt+K says)
+fn bb_block_perp(mm: &MinModel, a0: &[f64], c0: f64, t: &[f64; 2], tau: &[f64], alpha0: f64, nbb: usize, step_cap: f64) -> (Vec<f64>, f64, f64) {
+    let was = string_perp();
+    if !was {
+        set_string_perp(true);
+    }
+    let r = bb_block(mm, a0, c0, t, tau, false, alpha0, 1e4, nbb, step_cap, false);
+    if !was {
+        set_string_perp(false);
+    }
+    r
+}
+
 impl StringRun {
     /// a string from given images (ends included)
     pub fn new(images: Vec<Vec<f64>>, c0: Vec<f64>, targets: Vec<[f64; 2]>) -> StringRun {
         let n = images.len();
-        StringRun { images, c0, targets, alpha: vec![1e-3; n], result: StringResult::default(), nbb: 10, smooth_left: 0 }
+        StringRun { images, c0, targets, alpha: vec![1e-3; n], result: StringResult::default(), nbb: 10, smooth_left: 0, multi_climb: multi_climb() }
     }
 
     /// the BB step lengths per image (for carrying them over to a refined string)
@@ -418,29 +462,27 @@ impl StringRun {
         t.iter().map(|x| x / nt).collect()
     }
 
-    /// redistribute the images to equal arc length (the climbing image, if any, stays)
-    fn reparametrise(&mut self, mm: &MinModel, climb: Option<usize>) {
+    /// redistribute the images to equal arc length between the fixed images: the ends and the climbing images
+    fn reparametrise(&mut self, mm: &MinModel, climbs: &[usize]) {
         let n = self.images.len();
         let l = self.arclen(mm);
         let total = l[n - 1];
         if !(total > 0.0) {
             return;
         }
+        let mut fixed: Vec<usize> = climbs.iter().copied().filter(|&c| c > 0 && c < n - 1).collect();
+        fixed.push(0);
+        fixed.push(n - 1);
+        fixed.sort_unstable();
+        fixed.dedup();
         let target = |j: usize| -> f64 {
-            match climb {
-                Some(c) if c > 0 && c < n - 1 => {
-                    if j <= c {
-                        l[c] * j as f64 / c as f64
-                    } else {
-                        l[c] + (total - l[c]) * (j - c) as f64 / (n - 1 - c) as f64
-                    }
-                }
-                _ => total * j as f64 / (n - 1) as f64,
-            }
+            let k = fixed.iter().position(|&f| f >= j).unwrap_or(fixed.len() - 1).max(1);
+            let (fa, fb) = (fixed[k - 1], fixed[k]);
+            l[fa] + (l[fb] - l[fa]) * (j - fa) as f64 / (fb - fa).max(1) as f64
         };
         let old = self.images.clone();
         for j in 1..n - 1 {
-            if Some(j) == climb {
+            if fixed.contains(&j) {
                 continue;
             }
             let sj = target(j);
@@ -469,7 +511,8 @@ impl StringRun {
         let s_old: Vec<f64> = l0.iter().map(|x| x / l0[n - 1].max(1e-300)).collect();
         let smoothing = self.smooth_left > 0;
         self.smooth_left = self.smooth_left.saturating_sub(1);
-        let climb = if climbing && n > 2 { (1..n - 1).max_by(|&a, &b| e[a].partial_cmp(&e[b]).unwrap_or(std::cmp::Ordering::Equal)) } else { None };
+        let climbs: Vec<usize> = if climbing { climbing_images(&e, self.multi_climb) } else { Vec::new() };
+        let climb = climbs.first().copied();
         let mut gp = vec![0.0; n];
         let taus: Vec<Vec<f64>> = (1..n - 1).map(|j| self.tangent(mm, j, &e)).collect();
         // the climbing image never takes a longer step than the median of the others
@@ -516,7 +559,7 @@ impl StringRun {
         }
         // climbing image: to the maximum along the path of the parabola through it and its two neighbours
         // (energies over the W arc length), at most half a spacing per iteration
-        if let Some(c) = climb {
+        for &c in &climbs {
             let ec: Vec<f64> = [c - 1, c, c + 1].iter().map(|&k| mm.model.evaluate(&self.images[k], self.c0[k], false).energy.e).collect();
             let dm: Vec<f64> = self.images[c].iter().zip(&self.images[c - 1]).map(|(a, b)| a - b).collect();
             let dp: Vec<f64> = self.images[c + 1].iter().zip(&self.images[c]).map(|(a, b)| a - b).collect();
@@ -540,7 +583,7 @@ impl StringRun {
         // mild smoothing of the path (not the climbing image)
         let old = self.images.clone();
         for j in 1..n - 1 {
-            if Some(j) == climb || !smoothing {
+            if climbs.contains(&j) || !smoothing {
                 continue;
             }
             for i in 0..old[j].len() {
@@ -548,9 +591,10 @@ impl StringRun {
             }
         }
         self.align(mm);
-        self.reparametrise(mm, climb);
+        self.reparametrise(mm, &climbs);
         self.result.iterations += 1;
         self.result.climb = climb;
+        self.result.climbs = climbs.clone();
         self.update_result(mm, gp);
         // changes of this iteration (convergence), insensitive to the sliding of the images along the path:
         // dE: the new energies against the old profile E(s) at the new arc lengths;
@@ -567,7 +611,7 @@ impl StringRun {
         };
         let (mut de, mut dx, mut ss, mut cnt) = (0.0f64, 0.0f64, 0.0f64, 0usize);
         for j in 1..n - 1 {
-            if Some(j) == climb {
+            if climbs.contains(&j) {
                 continue;
             }
             let dej = (self.result.e[j] - e_old_at(self.result.s[j])).abs();
@@ -580,13 +624,18 @@ impl StringRun {
             let dp: Vec<f64> = d.iter().zip(t).map(|(a, b)| a - c * b).collect();
             dx = dx.max(mm.nw(&dp) / spacing);
         }
-        let gc = match climb {
-            Some(c) => {
-                let ev = mm.eval(&self.images[c], self.c0[c]);
-                let (d, _) = mm.project(&ev.ge, &ev.js(2));
-                d.iter().map(|x| x * x).sum::<f64>().sqrt()
-            }
-            None => f64::NAN,
+        // |Gp| of the climbing images: the largest
+        let gc = if climbs.is_empty() {
+            f64::NAN
+        } else {
+            climbs
+                .iter()
+                .map(|&c| {
+                    let ev = mm.eval(&self.images[c], self.c0[c]);
+                    let (d, _) = mm.project(&ev.ge, &ev.js(2));
+                    d.iter().map(|x| x * x).sum::<f64>().sqrt()
+                })
+                .fold(0.0, f64::max)
         };
         let barrier = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max) - v[0].max(v[n - 1]);
         let db = (barrier(&self.result.e) - barrier(&e)).abs();
@@ -692,4 +741,239 @@ mod spline_tests {
         // two points: the mean
         assert_eq!(spline_midpoints(&[0.0, 1.0], &[vec![1.0], vec![3.0]]), vec![vec![2.0]]);
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// saddle search along a mode (Alt+Shift+N, --mode-string)
+
+/// settings of a saddle search along a mode
+#[derive(Clone, Copy, Debug)]
+pub struct SearchOpts {
+    /// largest move per iteration, relative to |a0|_W
+    pub step_rel: f64,
+    /// |Gp| at which the saddle counts as found
+    pub g_saddle: f64,
+    /// iterations of the climb (each: a mode update and `nbb` dimer BB steps)
+    pub max_climb: usize,
+    pub nbb: usize,
+    /// Lanczos steps of each mode update
+    pub lanczos: usize,
+    /// S blocks (10 PRSD_BB steps each) of the descent into the next minimum, then Newton steps
+    pub max_descent: usize,
+    pub newton: usize,
+}
+
+impl Default for SearchOpts {
+    fn default() -> Self {
+        SearchOpts { step_rel: 0.01, g_saddle: 1e-5, max_climb: 600, nbb: 5, lanczos: 30, max_descent: 300, newton: 8 }
+    }
+}
+
+/// result of a saddle search in one direction
+#[derive(Clone, Debug, Default)]
+pub struct SearchResult {
+    /// +1 / -1: direction along the mode
+    pub sign: f64,
+    /// points of the climb (first: the start next to the minimum, last: the saddle)
+    pub climb: Vec<Vec<f64>>,
+    pub saddle: Vec<f64>,
+    /// eigenvalue of the followed mode at the saddle (< 0) and |Gp| there
+    pub mu: f64,
+    pub g_saddle: f64,
+    pub saddle_found: bool,
+    /// points of the descent (first: next to the saddle, last: the minimum)
+    pub descent: Vec<Vec<f64>>,
+    pub minimum: Vec<f64>,
+    pub g_min: f64,
+    pub min_found: bool,
+    /// the descent ended in the start minimum again
+    pub fell_back: bool,
+    /// energies (aJ) of start, saddle, minimum
+    pub e: [f64; 3],
+    pub iterations: usize,
+}
+
+/// from the minimum `a0` (C0 `c0`, Area / Volume targets `t`) along the mode `v0` (direction `sign`) up to the
+/// saddle by min-mode following: each iteration re-identifies the followed mode (a few Lanczos steps started from
+/// the previous one, the Ritz vector of largest overlap) and takes dimer steps on the projected gradient with its
+/// component along the mode reversed (uphill along the mode, downhill in all other directions), at most `step_rel`
+/// |a0|_W per iteration. The saddle: |Gp| < g_saddle with a negative eigenvalue along the mode. Then a step
+/// past it and PRSD_BB / Newton steps down into the next minimum.
+/// a point of a running search for live plots: [|x - a0|_W, E (aJ), mu along the mode, phase] with phase 0: climb
+/// (mu > 0), 1: converging (mu < 0), 2: the saddle, 3: descent, 4: the minimum
+pub type SearchObs<'a> = &'a dyn Fn([f64; 4]);
+
+pub fn mode_search(mm: &MinModel, a0: &[f64], c0: f64, t: [f64; 2], v0: &[f64], sign: f64, o: &SearchOpts, progress: &dyn Fn(&str), stop: &dyn Fn() -> bool, obs: SearchObs) -> SearchResult {
+    let mut r = SearchResult { sign, ..Default::default() };
+    let dist = |x: &[f64]| -> f64 { mm.nw(&x.iter().zip(a0).map(|(p, q)| p - q).collect::<Vec<f64>>()) };
+    let h = o.step_rel * mm.nw(a0);
+    let gp_of = |x: &[f64]| -> (f64, Vec<Vec<f64>>, Vec<f64>, f64, Vec<f64>) {
+        let ev = mm.eval(x, c0);
+        let js = ev.js(2);
+        let (d, lam) = mm.project(&ev.ge, &js);
+        let jc: Vec<Vec<f64>> = js.iter().map(|j| j.to_vec()).collect();
+        (d.iter().map(|x| x * x).sum::<f64>().sqrt(), jc, lam, ev.e, d)
+    };
+    r.e[0] = mm.energy(a0, c0);
+    let nv = mm.nw(v0).max(1e-300);
+    let mut v: Vec<f64> = v0.iter().map(|x| sign * x / nv).collect();
+    let mut x: Vec<f64> = a0.iter().zip(&v).map(|(a, b)| a + 2.0 * h * b).collect();
+    x = mm.consiter(x, c0, &t, 4, 1e-10);
+    r.climb.push(a0.to_vec());
+    r.climb.push(x.clone());
+    let mut alpha = 1e-3;
+    let mut mu = f64::NAN;
+    let mut gp = f64::NAN;
+    for it in 0..o.max_climb {
+        if stop() {
+            break;
+        }
+        r.iterations = it + 1;
+        let (g, jc, lam, e, dvec) = gp_of(&x);
+        gp = g;
+        // the followed mode at x
+        // (all Ritz pairs of the Krylov space; the one closest to the previous mode, if clearly so)
+        let mut ov = f64::NAN;
+        if let Some(ms) = crate::minimize::modes_at(mm, &x, c0, &jc, &lam, o.lanczos, o.lanczos, Some(&v), &|_, _| {}, &|| false) {
+            if let Some(best) = ms.iter().max_by(|p, q| mm.wdot(&p.v, &v).abs().partial_cmp(&mm.wdot(&q.v, &v).abs()).unwrap_or(std::cmp::Ordering::Equal)) {
+                ov = mm.wdot(&best.v, &v);
+                if ov.abs() > 0.7 {
+                    let sgn = if ov < 0.0 { -1.0 } else { 1.0 };
+                    v = best.v.iter().map(|y| sgn * y).collect();
+                    mu = best.mu;
+                } else {
+                    // no clear successor: keep the direction, its Rayleigh quotient as the curvature
+                    let hv = mm.model.lagrangian_hvp(&x, &v, c0, &lam);
+                    mu = v.iter().zip(&hv).map(|(a, b)| a * b).sum::<f64>() / mm.wdot(&v, &v).max(1e-300);
+                }
+            }
+        }
+        progress(&format!("saddle search {}: iteration {}, E {:.6} aJ, |Gp| {:.2e}, mu {:.3e}, overlap {:.3}", if sign > 0.0 { "+" } else { "-" }, it + 1, e, gp, mu, ov.abs()));
+        if mu < 0.0 && gp < o.g_saddle {
+            r.saddle_found = true;
+            obs([dist(&x), e, mu, 2.0]);
+            break;
+        }
+        obs([dist(&x), e, mu, if mu < 0.0 { 1.0 } else { 0.0 }]);
+        // dimer steps: uphill along v, downhill perpendicular
+        if mu > 0.0 {
+            // positive curvature along the mode (activation, as ART nouveau): a fixed step uphill along the tracked
+            // mode, then descent perpendicular to it with line search (the energy rises in a controlled way and the
+            // mode keeps its identity)
+            x = x.iter().zip(&v).map(|(a, b)| a + h * b).collect();
+            x = mm.consiter(x, c0, &t, 2, 1e-10);
+            let (xn, al, _) = bb_block_perp(mm, &x, c0, &t, &v, alpha, o.nbb, h);
+            x = xn;
+            alpha = al;
+        } else {
+            // negative curvature: a Newton step along the mode onto the maximum (g.v / mu), then descent steps
+            // perpendicular to it with line search (eigenvector following)
+            let gv = mm.wdot(&dvec, &v);
+            let sv = (-gv / mu).clamp(-h, h);
+            x = x.iter().zip(&v).map(|(a, b)| a + sv * b).collect();
+            x = mm.consiter(x, c0, &t, 2, 1e-10);
+            let (xn, al, _) = bb_block_perp(mm, &x, c0, &t, &v, alpha, o.nbb, h);
+            x = xn;
+            alpha = al;
+        }
+        if it % 4 == 3 {
+            r.climb.push(x.clone());
+        }
+        // runaway: far away from the start or no shape any more
+        let dist: Vec<f64> = x.iter().zip(a0).map(|(p, q)| p - q).collect();
+        if !(mm.nw(&dist) < 2.0 * mm.nw(a0)) || !x.iter().all(|y| y.is_finite()) {
+            break;
+        }
+    }
+    r.climb.push(x.clone());
+    r.saddle = x.clone();
+    r.mu = mu;
+    r.g_saddle = gp;
+    r.e[1] = mm.energy(&x, c0);
+    if !r.saddle_found {
+        r.minimum = x;
+        return r;
+    }
+    // past the saddle and down into the next minimum
+    let mut y: Vec<f64> = x.iter().zip(&v).map(|(a, b)| a + 3.0 * h * b).collect();
+    y = mm.consiter(y, c0, &t, 4, 1e-10);
+    let mut ses = crate::minimize::Session::new(mm, y, c0, Some(t), false);
+    r.descent.push(x.clone());
+    r.descent.push(ses.a.clone());
+    for b in 0..o.max_descent {
+        if stop() || ses.converged() {
+            break;
+        }
+        ses.prsd_bb(mm, &|_| {});
+        let row = ses.trace.last().cloned();
+        obs([dist(&ses.a), mm.energy(&ses.a, c0), f64::NAN, 3.0]);
+        if let Some(row) = row {
+            progress(&format!("descent {}: block {}, E/Es {:.8}, |Gp| {:.2e}", if sign > 0.0 { "+" } else { "-" }, b + 1, row.e_es, row.gpn));
+            if row.gpn < 1e-3 {
+                // close to the minimum: Newton
+                break;
+            }
+        }
+        r.descent.push(ses.a.clone());
+    }
+    for _ in 0..o.newton {
+        if stop() || ses.converged() {
+            break;
+        }
+        ses.newton_exact(mm, &|_| {});
+    }
+    r.descent.push(ses.a.clone());
+    r.minimum = ses.a.clone();
+    r.g_min = ses.trace.last().map_or(f64::NAN, |x| x.gpn);
+    obs([dist(&r.minimum), mm.energy(&r.minimum, c0), f64::NAN, 4.0]);
+    r.min_found = r.g_min < 1e-5;
+    r.e[2] = mm.energy(&r.minimum, c0);
+    let back: Vec<f64> = r.minimum.iter().zip(a0).map(|(p, q)| p - q).collect();
+    let rot = best_rotation(mm, a0, &r.minimum);
+    let mr = rotate(&r.minimum, &rot, mm.ai);
+    let back_r: Vec<f64> = mr.iter().zip(a0).map(|(p, q)| p - q).collect();
+    r.fell_back = mm.nw(&back).min(mm.nw(&back_r)) < 0.02 * mm.nw(a0);
+    r
+}
+
+/// a path through the given points resampled to `n` points equally spaced in the W arc length (each point
+/// rotated onto its predecessor first); the ends are kept
+pub fn resample_path(mm: &MinModel, pts: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
+    if pts.len() < 2 || n < 2 {
+        return pts.to_vec();
+    }
+    let mut p: Vec<Vec<f64>> = vec![pts[0].clone()];
+    for q in &pts[1..] {
+        let r = best_rotation(mm, p.last().unwrap(), q);
+        p.push(rotate(q, &r, mm.ai));
+    }
+    let mut l = vec![0.0; p.len()];
+    for k in 1..p.len() {
+        let d: Vec<f64> = p[k].iter().zip(&p[k - 1]).map(|(a, b)| a - b).collect();
+        l[k] = l[k - 1] + mm.nw(&d);
+    }
+    let total = l[p.len() - 1].max(1e-300);
+    (0..n)
+        .map(|j| {
+            let sj = total * j as f64 / (n - 1) as f64;
+            let mut k = 1;
+            while k < p.len() - 1 && l[k] < sj {
+                k += 1;
+            }
+            let f = ((sj - l[k - 1]) / (l[k] - l[k - 1]).max(1e-300)).clamp(0.0, 1.0);
+            p[k - 1].iter().zip(&p[k]).map(|(a, b)| (1.0 - f) * a + f * b).collect()
+        })
+        .collect()
+}
+
+/// W arc length of a path (each point rotated onto its predecessor)
+pub fn path_length(mm: &MinModel, pts: &[Vec<f64>]) -> f64 {
+    let mut l = 0.0;
+    for k in 1..pts.len() {
+        let r = best_rotation(mm, &pts[k - 1], &pts[k]);
+        let q = rotate(&pts[k], &r, mm.ai);
+        let d: Vec<f64> = q.iter().zip(&pts[k - 1]).map(|(a, b)| a - b).collect();
+        l += mm.nw(&d);
+    }
+    l
 }

@@ -14,6 +14,7 @@ pub mod regions;
 pub mod string;
 pub mod langevin;
 pub mod autosave;
+pub mod explore;
 #[cfg(windows)]
 pub mod winview;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -66,6 +67,8 @@ pub struct ShapeView {
     pub x: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub h: Vec<f32>,
+    /// Gaussian curvature per vertex
+    pub kg: Vec<f32>,
     pub alpha: Vec<f32>,
     pub beta: Vec<f32>,
     pub radius: f32,
@@ -187,6 +190,14 @@ pub struct Doc {
     shape_off: Vec<Option<(usize, usize)>>,
     /// MemChain: byte offsets of the per-member data in the payload, to write inserted members back
     chain_off: Option<ChainOff>,
+    /// recorded inversions per member (Alt+I; InvRec vectors), saved as $inversion
+    inversions: std::sync::Mutex<std::collections::HashMap<usize, Vec<f64>>>,
+    /// total computation time (s) recorded in the file ($TCT, else the summed minimisation times), and the process
+    /// computation time (autosave::process_seconds) when the file was loaded: TCT = tct_file + process - tct_start
+    tct_file: f64,
+    tct_start: f64,
+    /// the member drawn in the quicklook PNG of a saved file (the window sets its current member)
+    pub ql_member: std::sync::atomic::AtomicUsize,
     /// per main shape: its column in the file (None: inserted in the viewer)
     main_src: Vec<Option<usize>>,
     /// number of main shapes in the file
@@ -257,6 +268,19 @@ struct Entry {
 /// shape index for [Doc::render_lines] that draws the SEN reference shape (Ctrl+F)
 pub const REF_SHAPE: usize = usize::MAX;
 
+/// `<stem>-mode-<k>-string.<ext>` next to `p` (`...-string2`, ... if it exists)
+pub fn mode_string_path(p: &std::path::Path, k: usize, ext: &str) -> std::path::PathBuf {
+    let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
+    for i in 1.. {
+        let name = if i == 1 { format!("{stem}-mode-{k}-string.{ext}") } else { format!("{stem}-mode-{k}-string{i}.{ext}") };
+        let q = p.with_file_name(name);
+        if !q.exists() {
+            return q;
+        }
+    }
+    unreachable!()
+}
+
 /// `<stem>-viewer.<ext>` next to `p` (`-viewer2`, `-viewer3`, ... if it exists)
 pub fn modified_path(p: &std::path::Path, ext: &str) -> std::path::PathBuf {
     let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "shape".into());
@@ -273,17 +297,21 @@ pub fn modified_path(p: &std::path::Path, ext: &str) -> std::path::PathBuf {
 
 /// one-line spicule summary
 pub fn spicule_line(sp: &spicules::Spicules) -> String {
+    let r2 = |x: f64| rser::fmt_g((x * 100.0).round() / 100.0);
+    let umb = if sp.umbilic > 0.0 && sp.n_aniso > 0 { format!(", {} not umbilic", sp.n_aniso) } else { String::new() };
     if sp.n == 0 {
-        return format!("spicules: 0   (highest maximum H = {})", if sp.h_next.is_finite() { rser::fmt_g(sp.h_next) } else { "-".into() });
+        let neg = if sp.both { format!(", lowest minimum {}", if sp.h_next_neg.is_finite() { rser::fmt_g(sp.h_next_neg) } else { "-".into() }) } else { String::new() };
+        return format!("spicules: 0   (highest maximum H = {}{neg}{umb})", if sp.h_next.is_finite() { rser::fmt_g(sp.h_next) } else { "-".into() });
     }
-    format!(
-        "spicules: {}   H tips {} .. {}, next {}   P = {}",
-        sp.n,
-        rser::fmt_g((sp.h_tip_min * 100.0).round() / 100.0),
-        rser::fmt_g((sp.h_tip_max * 100.0).round() / 100.0),
-        if sp.h_next.is_finite() { rser::fmt_g((sp.h_next * 100.0).round() / 100.0) } else { "-".into() },
-        rser::fmt_g((sp.polarity * 1000.0).round() / 1000.0)
-    )
+    let mut s = if sp.both { format!("spicules: {} (+{} / \u{2212}{})", sp.n, sp.n_pos, sp.n_neg) } else { format!("spicules: {}", sp.n) };
+    if sp.n_pos > 0 {
+        s += &format!("   H+ {} .. {}", r2(sp.h_tip_min), r2(sp.h_tip_max));
+    }
+    if sp.n_neg > 0 {
+        s += &format!("   H\u{2212} {} .. {}", r2(sp.h_neg_min), r2(sp.h_neg_max));
+    }
+    s += &format!(", next {}   P = {}{umb}", if sp.h_next.is_finite() { r2(sp.h_next) } else { "-".into() }, rser::fmt_g((sp.polarity * 1000.0).round() / 1000.0));
+    s
 }
 
 /// minimum GLS n of the display mesh
@@ -399,6 +427,7 @@ impl Doc {
             },
             Err(_) => Vec::new(),
         };
+        let invs0: std::collections::HashMap<usize, Vec<f64>> = set.as_ref().map(|s| s.inversions.iter().enumerate().filter_map(|(j, v)| v.clone().map(|v| (j, v))).collect()).unwrap_or_default();
         let mut d = Doc {
             name: name.to_string(),
             format: loaded.format,
@@ -419,6 +448,10 @@ impl Doc {
             source,
             shape_off,
             chain_off,
+            inversions: std::sync::Mutex::new(invs0),
+            tct_file: 0.0,
+            tct_start: autosave::process_seconds(),
+            ql_member: std::sync::atomic::AtomicUsize::new(0),
             n_file: main_src.len(),
             main_src,
             save_tag: None,
@@ -438,6 +471,11 @@ impl Doc {
             par_off,
             ref_view: OnceLock::new(),
             grid_alt: std::sync::atomic::AtomicBool::new(false),
+        };
+        // TCT of earlier sessions: $TCT, else (files written before 2026-12-12) the summed minimisation times
+        d.tct_file = match d.set.as_ref().ok().and_then(|s| s.tct) {
+            Some(t) => t,
+            None => (0..d.n_shapes()).map(|k| d.stored_seconds(k)).filter(|x| x.is_finite()).sum(),
         };
         d.fix_orientation();
         Ok(d)
@@ -629,7 +667,7 @@ impl Doc {
         }
         let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
         let radius = ev.x.iter().map(|p| ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt()).fold(0.0f32, f32::max);
-        Arc::new(ShapeView { x: ev.x, normals, h: ev.h, alpha: ev.alpha, beta: ev.beta, radius, center, energy })
+        Arc::new(ShapeView { x: ev.x, normals, h: ev.h, kg: ev.kg, alpha: ev.alpha, beta: ev.beta, radius, center, energy })
     }
 
     pub fn cached_grad(&self, j: usize) -> Option<GradNorms> {
@@ -693,13 +731,13 @@ impl Doc {
                         Some((m, nb)) => {
                             let ev = m.evaluate(&a, self.c0(j), false);
                             let kind = s.sp_grid.as_ref().map(|g| g.kind.clone()).unwrap_or_default();
-                            Arc::new(spicules::count_ab(&ev.h, &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len()), Some((&m.grid.u, &m.grid.v)), Some((&ev.alpha, &ev.beta))))
+                            Arc::new(spicules::count_k(&ev.h, Some(&ev.kg), &ev.x, nb, st, &format!("stored {kind} mesh, {} points", ev.x.len()), Some((&m.grid.u, &m.grid.v)), Some((&ev.alpha, &ev.beta))))
                         }
                         None => match self.view(j) {
                             Some(v) => {
                                 let nb = self.sp_disp_nb.get_or_init(|| spicules::neighbours(v.x.len(), self.faces()));
                                 let dm = self.disp.as_ref().or(self.model.as_ref());
-                                Arc::new(spicules::count_ab(&v.h, &v.x, nb, st, "GLS display mesh", dm.map(|d| (&d.grid.u[..], &d.grid.v[..])), Some((&v.alpha, &v.beta))))
+                                Arc::new(spicules::count_k(&v.h, Some(&v.kg), &v.x, nb, st, "GLS display mesh", dm.map(|d| (&d.grid.u[..], &d.grid.v[..])), Some((&v.alpha, &v.beta))))
                             }
                             None => Arc::new(spicules::Spicules::default()),
                         },
@@ -768,7 +806,7 @@ impl Doc {
         self.upgrade_stringtrans(&mut payload, src.xdr, &mut splices)?;
         self.write_ref(&mut payload, src.xdr, &mut splices)?;
         self.write_par(&mut payload, src.xdr)?;
-        self.write_targets(&mut payload, src.xdr)?;
+        self.write_targets(&mut payload, src.xdr, &mut splices)?;
         splices.sort_by(|a, b| b.0.cmp(&a.0));
         for (a, b, r) in splices {
             payload.splice(a..b, r);
@@ -832,6 +870,12 @@ impl Doc {
         }
     }
 
+    /// total computation time (TCT, seconds): the time recorded in the file plus the computing time since it was
+    /// loaded (minimisation, string and Langevin runs; idle time not counted)
+    pub fn tct(&self) -> f64 {
+        self.tct_file + (autosave::process_seconds() - self.tct_start).max(0.0)
+    }
+
     /// computing time of this session's steps of member j (None while a step holds the session)
     pub fn session_seconds(&self, j: usize) -> Option<f64> {
         let ses = self.sessions.lock().unwrap().get(&j).cloned();
@@ -892,7 +936,17 @@ impl Doc {
         // ncol 0: a plain numeric vector with one value per member
         // usize::MAX: the string result ($StringTrans)
         let st_data: Vec<Vec<f64>> = if self.string_result().is_some() || self.replace_stringtrans { vec![vec![1.0]] } else { Vec::new() };
-        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 8usize), (shapes::TIME_NAME, times, 0usize), ("StringTrans", st_data, usize::MAX)];
+        let tct = vec![vec![self.tct()]];
+        // the quicklook PNG ($quicklook_png, raw), bytes as numbers here
+        let ql: Vec<Vec<f64>> = match ui::quicklook_png(self, self.ql_member.load(std::sync::atomic::Ordering::Relaxed).min(s.n.saturating_sub(1))) {
+            Some(p) => vec![p.into_iter().map(|b| b as f64).collect()],
+            None => Vec::new(),
+        };
+        let invs: Vec<Vec<f64>> = {
+            let m = self.inversions.lock().unwrap();
+            (0..s.n).map(|j| m.get(&j).cloned().unwrap_or_default()).collect()
+        };
+        let elems = [(shapes::TRACKS_NAME, tracks, 3usize), (shapes::TRACE_NAME, traces, 8usize), (shapes::TIME_NAME, times, 0usize), (shapes::TCT_NAME, tct, 0usize), (shapes::INV_NAME, invs, 1usize), ("quicklook_png", ql, usize::MAX - 1), ("StringTrans", st_data, usize::MAX)];
         let wi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let wf = |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
         let rd_i = |p: &[u8], off: usize| -> Result<i32, String> {
@@ -936,9 +990,16 @@ impl Doc {
                     (None, Some(ni)) if !kept.is_empty() => b = string_bytes(&string::StringResult::default(), xdr, ni, &kept),
                     _ => wi(&mut b, 254), // erased (NULL)
                 }
+            } else if ncol == usize::MAX - 1 {
+                // a raw vector (RAWSXP)
+                let bytes: Vec<u8> = data.first().map(|d| d.iter().map(|&x| x as u8).collect()).unwrap_or_default();
+                wi(&mut b, 24);
+                wi(&mut b, bytes.len() as i32);
+                b.extend_from_slice(&bytes);
             } else if ncol == 0 {
+                // one value per entry: per member ($min_time) or a single one ($TCT)
                 wi(&mut b, 14);
-                wi(&mut b, s.n as i32);
+                wi(&mut b, data.len() as i32);
                 for d in &data {
                     wf(&mut b, d.first().copied().unwrap_or(0.0));
                 }
@@ -1307,13 +1368,18 @@ impl Doc {
 
     /// $target: the edited targets of the members written in place (not for a chain with inserted / removed members,
     /// which write_chain writes as a whole)
-    fn write_targets(&self, payload: &mut [u8], xdr: bool) -> Result<(), String> {
+    fn write_targets(&self, payload: &mut [u8], xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
         if !self.targets_new || self.restructured() {
             return Ok(());
         }
         let s = self.set.as_ref().map_err(|e| e.clone())?;
-        let co = self.chain_off.as_ref().ok_or("the targets cannot be written (no $target in this object)")?;
-        let off = co.target.ok_or("the targets cannot be written (no $target in this object)")?;
+        // in place when $target is a plain stored double matrix; otherwise (missing, integer, ALTREP-wrapped as R
+        // may write it, ...) the element is written anew
+        let in_place = self.chain_off.as_ref().and_then(|co| co.target.map(|off| (co, off)));
+        let force = std::env::var("MEMRBCV_REWRITE_TARGET").is_ok();
+        let Some((co, off)) = in_place.filter(|_| !force) else {
+            return self.write_target_element(payload, xdr, splices);
+        };
         let (rows, ia, iv) = co.target_rows;
         for j in 0..s.n.min(co.n_file) {
             if let Some(t) = s.targets[j] {
@@ -1325,6 +1391,120 @@ impl Doc {
             }
         }
         Ok(())
+    }
+
+    /// $target written as a new element: a double matrix [Area, Volume (, Curv) x members] with dimnames, replacing
+    /// the stored $target (whatever its storage) or appended. Members without a target get their present values;
+    /// the Curv row only when every member has a C target. The R symbols `dim` / `dimnames` are referenced when
+    /// defined before, or defined here when the replaced element defined them.
+    fn write_target_element(&self, payload: &mut [u8], xdr: bool, splices: &mut Vec<(usize, usize, Vec<u8>)>) -> Result<(), String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        let top = self.top.as_ref().ok_or("the targets cannot be written into this file (unknown list layout)")?;
+        let n = s.n;
+        let mm = self.min_model();
+        let present = |j: usize| -> [f64; 3] {
+            match (self.coef(j), mm.as_deref()) {
+                (Some(a), Some(mm)) => {
+                    let e = mm.energy_only(&a, self.c0(j));
+                    [e.area, e.volume, e.curv]
+                }
+                _ => [f64::NAN; 3],
+            }
+        };
+        let with_c = (0..n).all(|j| s.ctargets.get(j).copied().flatten().is_some());
+        let rn: Vec<&str> = if with_c { vec!["Area", "Volume", "Curv"] } else { vec!["Area", "Volume"] };
+        let rows = rn.len();
+        let mut vals = Vec::with_capacity(rows * n);
+        for j in 0..n {
+            let p = present(j);
+            let t = s.targets.get(j).copied().flatten().unwrap_or([p[0], p[1]]);
+            vals.push(t[0]);
+            vals.push(t[1]);
+            if with_c {
+                vals.push(s.ctargets[j].unwrap_or(p[2]));
+            }
+        }
+        if vals.iter().any(|x| !x.is_finite()) {
+            return Err("the targets cannot be written (no present Area / Volume)".into());
+        }
+        let wi = move |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let wf = move |b: &mut Vec<u8>, v: f64| b.extend_from_slice(&if xdr { v.to_be_bytes() } else { v.to_le_bytes() });
+        let chars = move |b: &mut Vec<u8>, t: &str| {
+            wi(b, 9 | (1 << 18));
+            wi(b, t.len() as i32);
+            b.extend_from_slice(t.as_bytes());
+        };
+        // position of the element (start, end) or the end of the list (append)
+        let pos = top.elem_names.iter().position(|x| x == "target").and_then(|i| top.list.elems.get(i).copied());
+        let (start, end) = pos.map_or((top.list.end, top.list.end), |e| (e.0, e.1));
+        // symbols first defined inside the replaced element must be exactly those defined here, in this order
+        let mut inside: Vec<(usize, String)> = top.syms.iter().filter(|x| x.2 > start && x.2 <= end).map(|x| (x.2, x.0.clone())).collect();
+        inside.sort();
+        let inside: Vec<String> = inside.into_iter().map(|x| x.1).collect();
+        let mut defined: Vec<String> = Vec::new();
+        let mut sym = |b: &mut Vec<u8>, name: &str| -> Result<(), String> {
+            match top.syms.iter().find(|x| x.0 == name) {
+                Some(x) if x.2 <= start => {
+                    if x.1 < (1 << 23) {
+                        wi(b, ((x.1 << 8) | 255) as i32);
+                    } else {
+                        wi(b, 255);
+                        wi(b, x.1 as i32);
+                    }
+                    Ok(())
+                }
+                Some(x) if x.2 <= end && pos.is_some() => {
+                    wi(b, 1);
+                    chars(b, name);
+                    defined.push(name.to_string());
+                    Ok(())
+                }
+                // appended, the symbol not in the file and none first defined after the list: defined here (it gets
+                // the next reference index, nothing later refers to an index above it)
+                None if pos.is_none() && top.syms.iter().all(|x| x.2 <= start) => {
+                    wi(b, 1);
+                    chars(b, name);
+                    Ok(())
+                }
+                _ => Err(format!("the targets cannot be written into this file (R symbol `{name}` not defined before $target)")),
+            }
+        };
+        let mut b = Vec::new();
+        wi(&mut b, 14 | (1 << 9));
+        wi(&mut b, vals.len() as i32);
+        for &x in &vals {
+            wf(&mut b, x);
+        }
+        wi(&mut b, 2 | (1 << 10));
+        sym(&mut b, "dim")?;
+        wi(&mut b, 13);
+        wi(&mut b, 2);
+        wi(&mut b, rows as i32);
+        wi(&mut b, n as i32);
+        wi(&mut b, 2 | (1 << 10));
+        sym(&mut b, "dimnames")?;
+        wi(&mut b, 19);
+        wi(&mut b, 2);
+        wi(&mut b, 16);
+        wi(&mut b, rows as i32);
+        for r in &rn {
+            chars(&mut b, r);
+        }
+        wi(&mut b, 254);
+        wi(&mut b, 254);
+        if defined != inside {
+            return Err(format!("the targets cannot be written into this file ($target defines the R symbols {inside:?})"));
+        }
+        match pos {
+            Some(_) => {
+                splices.push((start, end, b));
+                Ok(())
+            }
+            None => {
+                let elems: Vec<(&str, Box<dyn Fn(NamesSym) -> Option<Vec<u8>> + '_>)> = vec![("target", Box::new(move |_| Some(b.clone())))];
+                set_list_elems(payload, top, xdr, elems, splices)
+            }
+        }
     }
 
     /// $par: the changed moduli written in place (the elements must be stored doubles)
@@ -2199,6 +2379,10 @@ impl Doc {
             items.push((shapes::TRACE_NAME, mat(traces, 8)));
             items.push((shapes::TIME_NAME, W::real((0..n).map(|j| self.total_seconds(j)).collect())));
         }
+        items.push((shapes::TCT_NAME, W::real(vec![self.tct()])));
+        if let Some(p) = ui::quicklook_png(self, self.ql_member.load(std::sync::atomic::Ordering::Relaxed).min(n.saturating_sub(1))) {
+            items.push(("quicklook_png", W::new(rwrite::V::Raw(p))));
+        }
         if let Some(r) = self.string_result() {
             items.push((
                 "StringTrans",
@@ -2217,6 +2401,7 @@ impl Doc {
                     ("ortho_proj", W::lgl1(Some(string::string_perp()))),
                     ("iterations", W::real1(r.iterations as f64)),
                     ("climbing_image", W::real1(r.climb.map_or(rwrite::na_real(), |c| (c + 1) as f64))),
+                    ("climbing_images", W::real(r.climbs.iter().map(|&c| (c + 1) as f64).collect())),
                     ("history_GN_perp_max", W::real(r.history.iter().map(|h| h[0]).collect())),
                     ("history_E_max", W::real(r.history.iter().map(|h| h[1]).collect())),
                     ("history_dE_max", W::real(r.history.iter().map(|h| h[2]).collect())),
@@ -2445,6 +2630,7 @@ impl Doc {
     }
 
     fn rebuilt(&self, ns: shapes::ShapeSet, entries: Vec<std::sync::RwLock<Arc<Entry>>>, shape_off: Vec<Option<(usize, usize)>>, main_src: Vec<Option<usize>>, sessions: std::collections::HashMap<usize, Arc<std::sync::Mutex<minimize::Session>>>) -> Doc {
+        let invs_keep = if ns.n == self.n_shapes() { self.inversions.lock().unwrap().clone() } else { Default::default() };
         let min_model = std::sync::RwLock::new(self.min_model.read().unwrap().clone());
         let weights_new = std::sync::Mutex::new(self.weights_new.lock().unwrap().clone());
         let sp_disp_nb = OnceLock::new();
@@ -2479,6 +2665,10 @@ impl Doc {
             source: self.source.clone(),
             shape_off,
             chain_off: self.chain_off.clone(),
+            inversions: std::sync::Mutex::new(invs_keep),
+            tct_file: self.tct_file,
+            tct_start: self.tct_start,
+            ql_member: std::sync::atomic::AtomicUsize::new(self.ql_member.load(std::sync::atomic::Ordering::Relaxed)),
             main_src,
             n_file: self.n_file,
             save_tag: self.save_tag.clone(),
@@ -2633,7 +2823,14 @@ impl Doc {
             return m.clone();
         }
         let mut w = self.min_model.write().unwrap();
-        w.get_or_insert_with(|| self.set.as_ref().ok().and_then(minimize::MinModel::from_set).map(Arc::new)).clone()
+        w.get_or_insert_with(|| self.set.as_ref().ok().and_then(minimize::MinModel::from_set).map(|mut mm| {
+            // the spicule model on the same stored grid: share its basis tables (~6 x 8 bytes x coefficients x points,
+            // 0.8 GB at L = 28 on 19182 points) instead of building a second copy
+            if let Some((sm, _)) = &self.sp_model {
+                mm.model.share_tables(sm);
+            }
+            Arc::new(mm)
+        })).clone()
     }
 
     /// members for the Sobolev weights: (coefficients, C0, Area target or area) of the main members
@@ -2738,6 +2935,11 @@ impl Doc {
     /// session of the member continues with the new C0 (marked "C0" in its trace), a running string uses it too.
     /// Saving writes $C0. Returns a note (warning if the chain was not monotonic before).
     pub fn set_c0(&self, j: usize, c0: f64) -> Result<String, String> {
+        self.set_c0_ex(j, c0, true)
+    }
+
+    /// as [Doc::set_c0]; `check`: refuse a C0 that makes a monotonic chain non-monotonic
+    pub fn set_c0_ex(&self, j: usize, c0: f64, check: bool) -> Result<String, String> {
         let n = self.n_shapes();
         if j >= n {
             return Err("select a chain member (not a $LA snapshot)".into());
@@ -2751,7 +2953,7 @@ impl Doc {
         let eps = 1e-12;
         let mono = |v: &[f64]| v.windows(2).all(|w| w[1] >= w[0] - eps) || v.windows(2).all(|w| w[1] <= w[0] + eps);
         let mut note = String::new();
-        if mono(&old) && !mono(&new) {
+        if check && mono(&old) && !mono(&new) {
             let lo = if j > 0 { format!("member {}: {}", j, rser::fmt_g(old[j - 1])) } else { "-".into() };
             let hi = if j + 1 < n { format!("member {}: {}", j + 2, rser::fmt_g(old[j + 1])) } else { "-".into() };
             return Err(format!("C0 = {} would make the chain non-monotonic (neighbours {lo}, {hi})", rser::fmt_g(c0)));
@@ -2809,6 +3011,540 @@ impl Doc {
                 }
             }
         }
+    }
+
+    /// points of member j on a Gauss-Legendre (u) x uniform (v) grid fine enough to project shapes that are not
+    /// band-limited (2L + 8 by 4L + 8): (parameter points, quadrature weights for dOmega, X, unit normal Xu x Xv)
+    fn param_samples(&self, a: &[f64]) -> Option<(Vec<(f64, f64)>, Vec<f64>, Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+        self.param_samples_da(a).map(|(uv, wt, x, nr, _)| (uv, wt, x, nr))
+    }
+
+    /// as param_samples, also the area element per sample (|Xu x Xv| du dv)
+    fn param_samples_da(&self, a: &[f64]) -> Option<(Vec<(f64, f64)>, Vec<f64>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<f64>)> {
+        let m = self.model.as_ref()?;
+        let ai = m.basis.ai;
+        let l = m.basis.l_max;
+        let (nx, nv) = (2 * l + 8, 4 * l + 8);
+        let (xs, wx) = geom::gauss_legendre(nx, -1.0, 1.0);
+        let mut w = m.basis.work();
+        let (mut uv, mut wt, mut x, mut nr, mut da) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (ix, &t) in xs.iter().enumerate() {
+            let u = t.clamp(-1.0, 1.0).acos();
+            for iv in 0..nv {
+                let v = 2.0 * std::f64::consts::PI * iv as f64 / nv as f64;
+                m.basis.eval(u, v, 1, &mut w);
+                let mut d = [[0.0f64; 3]; 3];
+                for (q, dq) in d.iter_mut().enumerate() {
+                    for c in 0..3 {
+                        dq[c] = (0..ai).map(|k| a[c * ai + k] * w.y[q * ai + k]).sum();
+                    }
+                }
+                let n = [d[1][1] * d[2][2] - d[1][2] * d[2][1], d[1][2] * d[2][0] - d[1][0] * d[2][2], d[1][0] * d[2][1] - d[1][1] * d[2][0]];
+                let ln = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-300);
+                uv.push((u, v));
+                wt.push(wx[ix] * 2.0 * std::f64::consts::PI / nv as f64);
+                x.push(d[0]);
+                nr.push([n[0] / ln, n[1] / ln, n[2] / ln]);
+                da.push(wx[ix] * 2.0 * std::f64::consts::PI / nv as f64 / u.sin().max(1e-12) * ln);
+            }
+        }
+        Some((uv, wt, x, nr, da))
+    }
+
+    /// centre and radius of the largest ball inside member j (shrinking-ball estimate of the medial axis on the
+    /// sample points): the default centre of the inversion, deep inside the cell body
+    pub fn inscribed_ball(&self, j: usize) -> Option<([f64; 3], f64)> {
+        self.inversion_centre(j, false)
+    }
+
+    /// centre for the inversion of member j: `balanced` = false: centre of the largest inscribed ball; true: of the
+    /// inscribed balls (medial points) with radius >= 1/4 of the largest, the centre c that minimises the
+    /// area-weighted variance of log |X - c| over the membrane (the inversion rescales lengths by r^2 / |X - c|^2,
+    /// so this keeps the image least distorted). Returns (centre, radius of its inscribed ball).
+    pub fn inversion_centre(&self, j: usize, balanced: bool) -> Option<([f64; 3], f64)> {
+        let a = self.coef(j)?;
+        let (_, _, x, nr, da) = self.param_samples_da(&a)?;
+        // outward normals: Xu x Xv points outward when the signed volume is positive
+        let vol: f64 = x.iter().zip(&nr).map(|(p, n)| p[0] * n[0] + p[1] * n[1] + p[2] * n[2]).sum();
+        let sg = if vol >= 0.0 { 1.0 } else { -1.0 };
+        let ball = |i: usize| {
+            let n = nr[i].map(|c| sg * c);
+            let mut r = f64::INFINITY;
+            for (k, q) in x.iter().enumerate() {
+                if k == i {
+                    continue;
+                }
+                let d = [x[i][0] - q[0], x[i][1] - q[1], x[i][2] - q[2]];
+                let dn = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+                if dn > 1e-12 {
+                    r = r.min((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / (2.0 * dn));
+                }
+            }
+            r
+        };
+        let best: Vec<f64> = geom::par_chunks(x.len(), |lo, hi| (lo..hi).map(ball).collect::<Vec<f64>>()).concat();
+        let (i, r) = best.iter().enumerate().filter(|(_, r)| r.is_finite()).fold((usize::MAX, 0.0), |acc, (i, &r)| if r > acc.1 { (i, r) } else { acc });
+        if i == usize::MAX {
+            return None;
+        }
+        let centre = |i: usize| {
+            let n = nr[i].map(|c| sg * c);
+            [x[i][0] - best[i] * n[0], x[i][1] - best[i] * n[1], x[i][2] - best[i] * n[2]]
+        };
+        if !balanced {
+            return Some((centre(i), r));
+        }
+        // candidates: medial points with a ball of at least r_max / 4 (every 4th sample is enough)
+        let cand: Vec<usize> = (0..x.len()).filter(|&k| k % 4 == 0 && best[k].is_finite() && best[k] >= 0.25 * r).collect();
+        let atot: f64 = da.iter().sum();
+        let spread = |c: [f64; 3]| {
+            let (mut m1, mut m2) = (0.0, 0.0);
+            for (p, &w) in x.iter().zip(&da) {
+                let l = 0.5 * ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).max(1e-300).ln();
+                m1 += w * l;
+                m2 += w * l * l;
+            }
+            m2 / atot - (m1 / atot).powi(2)
+        };
+        let sc: Vec<(f64, usize)> = geom::par_chunks(cand.len(), |lo, hi| cand[lo..hi].iter().map(|&k| (spread(centre(k)), k)).collect::<Vec<_>>()).concat();
+        let (_, k) = sc.into_iter().filter(|(v, _)| v.is_finite()).fold((f64::INFINITY, i), |acc, (v, k)| if v < acc.0 { (v, k) } else { acc });
+        Some((centre(k), best[k]))
+    }
+
+    /// Alt+I / --invert: member j inverted in a sphere about `centre` (default: [Doc::inversion_centre], balanced), X' = c + r^2 M (X - c) / |X - c|^2 at the same parameter points (M: mirror x -> -x when needed to keep
+    /// the outward orientation; the inversion itself reverses it). The former outside becomes the inside: inward
+    /// fingers become outward spikes. Umbilic points stay umbilic, k1 - k2 is scaled by |X - c|^2 / r^2, the
+    /// Willmore energy is unchanged. The image is projected onto the spherical harmonics (l >= 1: translation
+    /// dropped), scaled to the original area, and C0 -> -C0. A session of the member gets an "Invert" row (Ctrl+Z
+    /// restores the shape; C0 is set back with Alt+E). Returns (centre, radius, A, V before, reduced volume after).
+    pub fn invert_member(&self, j: usize, centre: Option<[f64; 3]>) -> Result<InvertInfo, String> {
+        self.invert_member_ex(j, centre, true)
+    }
+
+    /// as [Doc::invert_member]; without a centre: `balanced` (default) or the largest inscribed ball
+    pub fn invert_member_ex(&self, j: usize, centre: Option<[f64; 3]>, balanced: bool) -> Result<InvertInfo, String> {
+        if j >= self.n_shapes() {
+            return Err("select a chain member (not a snapshot)".into());
+        }
+        let m = self.model.as_ref().ok_or("no model")?;
+        let mm = self.min_model().ok_or("no minimisation model")?;
+        let a = self.coef(j).ok_or("no coefficients")?;
+        let c0 = self.c0(j);
+        let e0 = mm.energy_only(&a, c0);
+        let ai = m.basis.ai;
+        let mut w = m.basis.work();
+        let dir = |u: f64, v: f64| [u.sin() * v.cos(), u.sin() * v.sin(), u.cos()];
+        let inv = |c: [f64; 3], r: f64, p: [f64; 3]| {
+            let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+            let q = r * r / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            [c[0] + q * d[0], c[1] + q * d[1], c[2] + q * d[2]]
+        };
+        // an inverted member: the exact inverse map of its recorded inversion (the second inversion is the
+        // identity, up to the projection onto degree L)
+        let rec = self.inversions.lock().unwrap().get(&j).cloned();
+        if let (Some(rec), None) = (rec, centre) {
+            let r = InvRec::from_vec(&rec).ok_or("bad inversion record")?;
+            // unchanged since the inversion: the coefficients before it (exactly the identity)
+            let fp = coef_fingerprint(&a);
+            if r.a0.len() == a.len() && fp == r.fp {
+                let b = r.a0.clone();
+                let e2 = mm.energy_only(&b, -c0);
+                self.set_c0_ex(j, -c0, false)?;
+                self.apply_inverted(j, &mm, b, "inverted back (unchanged since the inversion: the coefficients before it)".into());
+                self.inversions.lock().unwrap().remove(&j);
+                return Ok(InvertInfo { centre: r.c, r: r.r, before: [e0.area, e0.volume], targets: r.av0, v_red: e2.v_red, volume: e2.volume, back: true });
+            }
+            let (uv, wt, _, _) = self.param_samples(&a).ok_or("no model")?;
+            let mut b = vec![0.0; 3 * ai];
+            let mut yp = vec![0.0; ai];
+            for (&(u, v), &wk) in uv.iter().zip(&wt) {
+                // material point p carried the image at q = T(p)
+                let q = lorentz_apply(&r.l, dir(u, v));
+                let (uq, vq) = (q[2].clamp(-1.0, 1.0).acos(), q[1].atan2(q[0]));
+                m.basis.eval(u, v, 0, &mut w);
+                yp.copy_from_slice(&w.y[..ai]);
+                m.basis.eval(uq, vq, 0, &mut w);
+                let y: [f64; 3] = [0, 1, 2].map(|cc| (0..ai).map(|k| a[cc * ai + k] * w.y[k]).sum::<f64>());
+                // F^-1(y) = I(M y / s + t)
+                let z = [r.mirror * y[0] / r.s + r.t[0], y[1] / r.s + r.t[1], y[2] / r.s + r.t[2]];
+                let x = inv(r.c, r.r, z);
+                for cc in 0..3 {
+                    for k in 0..ai {
+                        b[cc * ai + k] += wk * x[cc] * yp[k];
+                    }
+                }
+            }
+            let e2 = mm.energy_only(&b, -c0);
+            if !(e2.area > 0.0 && e2.volume > 0.0) {
+                return Err("the inverted-back shape is not a valid surface".into());
+            }
+            self.set_c0_ex(j, -c0, false)?;
+            self.apply_inverted(j, &mm, b, format!("inverted back about ({}, {}, {}), r {}", rser::fmt_g(r.c[0]), rser::fmt_g(r.c[1]), rser::fmt_g(r.c[2]), rser::fmt_g(r.r)));
+            self.inversions.lock().unwrap().remove(&j);
+            return Ok(InvertInfo { centre: r.c, r: r.r, before: [e0.area, e0.volume], targets: r.av0, v_red: e2.v_red, volume: e2.volume, back: true });
+        }
+        let (c, r) = match centre {
+            Some(c) => {
+                let (_, _, x, _) = self.param_samples(&a).ok_or("no model")?;
+                let r = x.iter().map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+                (c, r)
+            }
+            None => self.inversion_centre(j, balanced).ok_or("no inscribed ball found")?,
+        };
+        if !(r > 1e-9) {
+            return Err("the centre lies on the surface".into());
+        }
+        let (uv, wt, x, _) = self.param_samples(&a).ok_or("no model")?;
+        let ys: Vec<[f64; 3]> = x.iter().map(|&p| inv(c, r, p)).collect();
+        // the l = 0 part (a translation) is not in the basis: t, the mean over the parameter sphere
+        let wsum: f64 = wt.iter().sum();
+        let t: [f64; 3] = [0, 1, 2].map(|cc| ys.iter().zip(&wt).map(|(y, &wk)| wk * y[cc]).sum::<f64>() / wsum);
+        let mut b = vec![0.0; 3 * ai];
+        for ((&(u, v), &wk), y) in uv.iter().zip(&wt).zip(&ys) {
+            m.basis.eval(u, v, 0, &mut w);
+            for cc in 0..3 {
+                for k in 0..ai {
+                    b[cc * ai + k] += wk * y[cc] * w.y[k];
+                }
+            }
+        }
+        let mut mirror = 1.0;
+        let mut e1 = mm.energy_only(&b, -c0);
+        if e1.volume < 0.0 {
+            for k in 0..ai {
+                b[k] = -b[k];
+            }
+            mirror = -1.0;
+            e1 = mm.energy_only(&b, -c0);
+        }
+        if !(e1.area > 0.0 && e1.volume > 0.0) {
+            return Err("the inverted shape is not a valid surface (centre too close to the membrane?)".into());
+        }
+        // Moebius re-centring of the parameter sphere (keeps a conformal parametrisation conformal): the material
+        // points are spread evenly again after the inversion piled the area onto few of them
+        let mut l = LORENTZ_ID;
+        if let Some((bb, ll)) = self.moebius_balanced_l(&b).filter(|_| std::env::var("MEMRBCV_NO_MOEBIUS").is_err()) {
+            b = bb;
+            l = ll;
+        }
+        let area0 = self.target(j).map_or(e0.area, |t| t[0]);
+        let sc = (area0 / mm.energy_only(&b, -c0).area).sqrt();
+        b.iter_mut().for_each(|x| *x *= sc);
+        let e2 = mm.energy_only(&b, -c0);
+        let av0 = self.target(j).unwrap_or([e0.area, e0.volume]);
+        self.set_c0_ex(j, -c0, false)?;
+        self.apply_inverted(j, &mm, b, format!("inverted about ({}, {}, {}), r {}", rser::fmt_g(c[0]), rser::fmt_g(c[1]), rser::fmt_g(c[2]), rser::fmt_g(r)));
+        let rec = InvRec { c, r, s: sc, t, mirror, l, av0, fp: coef_fingerprint(&self.coef(j).map(|x| x.to_vec()).unwrap_or_default()), a0: a.to_vec() };
+        self.inversions.lock().unwrap().insert(j, rec.to_vec());
+        Ok(InvertInfo { centre: c, r, before: [e0.area, e0.volume], targets: [area0, av0[1]], v_red: e2.v_red, volume: e2.volume, back: false })
+    }
+
+    /// the coefficients of an inversion into member j, its session (undo, a trace row) and a running string
+    fn apply_inverted(&self, j: usize, mm: &minimize::MinModel, b: Vec<f64>, info: String) {
+        let _ = self.session(j);
+        if let Some(sess) = self.sessions.lock().unwrap().get(&j).cloned() {
+            let mut g = sess.lock().unwrap();
+            g.push_undo();
+            g.a = b.clone();
+            g.reset_metric();
+            g.mark(mm, "Invert", info);
+        }
+        self.set_coef(j, Some(b.clone()));
+        if let Some(rr) = self.string_run.lock().unwrap().as_mut() {
+            if let Some(im) = rr.images.get_mut(j) {
+                *im = b;
+            }
+        }
+    }
+
+    /// Alt+Shift+N / --mode-string: from member j (a minimum) along the mode `v` (number `mode_no`, 1-based) in both
+    /// directions up to the saddles and down into the next minima (string::mode_search, the two directions in
+    /// parallel), then a new string document min- .. saddle- .. member j .. saddle+ .. min+ with `n_images` images
+    /// besides member j, distributed over the two sides (and within each side over climb and descent) in proportion
+    /// to their W arc length (at least 4 per part); a side without a saddle ends where the search stopped, one
+    /// without a new minimum at its saddle. The string is then relaxed with `iters` iterations, every interior
+    /// energy maximum climbing (multi-climbing: both saddles exact). Returns the document and a report.
+    /// `obs(side, point)`: the points of the two searches as they run (side -1 / +1, see [string::SearchObs]);
+    /// `obs_string`: the string after each iteration
+    #[allow(clippy::too_many_arguments)]
+    pub fn mode_string(&self, j: usize, v: &[f64], mode_no: usize, n_images: usize, iters: usize, opts: &string::SearchOpts, progress: &(dyn Fn(&str) + Sync), stop: &(dyn Fn() -> bool + Sync), obs: &(dyn Fn(i32, [f64; 4]) + Sync), obs_string: &(dyn Fn(&string::StringResult) + Sync)) -> Result<(Doc, String), String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if j >= s.n {
+            return Err("select a chain member".into());
+        }
+        if s.chain_nodes.is_none() && s.conv.is_none() {
+            return Err("a string needs a MemChain or MemRBC 0.7.0 object".into());
+        }
+        let mm_arc = self.min_model().ok_or("no minimisation model")?;
+        let mm = &*mm_arc;
+        let a0 = self.coef(j).ok_or("no coefficients")?.to_vec();
+        let c0 = self.c0(j);
+        let e0 = mm.energy_only(&a0, c0);
+        let t = self.target(j).unwrap_or([e0.area, e0.volume]);
+        let side_text = std::sync::Mutex::new(["".to_string(), "".to_string()]);
+        let show = |k: usize, m: &str| {
+            let mut g = side_text.lock().unwrap();
+            g[k] = m.to_string();
+            progress(&format!("mode {mode_no}: {}   |   {}", g[0], g[1]));
+        };
+        let (rp, rm) = std::thread::scope(|sc| {
+            let hp = sc.spawn(|| geom::with_threads((geom::nthreads() / 2).max(1), || string::mode_search(mm, &a0, c0, t, v, 1.0, opts, &|m| show(0, m), stop, &|p| obs(1, p))));
+            let rm = geom::with_threads((geom::nthreads() / 2).max(1), || string::mode_search(mm, &a0, c0, t, v, -1.0, opts, &|m| show(1, m), stop, &|p| obs(-1, p)));
+            (hp.join().unwrap(), rm)
+        });
+        if stop() {
+            return Err("stopped".into());
+        }
+        let es = mm.model.par.es;
+        let mut rep = format!("{}: mode {mode_no} string (C0 {}, E/Es {:.8})", self.shape_label(j), rser::fmt_g(c0), e0.e / es);
+        let mut parts: Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = Vec::new();
+        for r in [&rm, &rp] {
+            let dir = if r.sign > 0.0 { "+" } else { "-" };
+            let mut climb = r.climb.clone();
+            let mut descent: Vec<Vec<f64>> = Vec::new();
+            if r.saddle_found {
+                rep += &format!("\n  {dir}: saddle E/Es {:.8} (barrier {:.6} aJ = {:.2} kT), mu {:.3e}, |Gp| {:.1e}, {} iterations", r.e[1] / es, r.e[1] - e0.e, (r.e[1] - e0.e) / string::kt_aj(), r.mu, r.g_saddle, r.iterations);
+                if r.min_found && !r.fell_back {
+                    descent = r.descent.clone();
+                    rep += &format!("; minimum E/Es {:.8} (dE {:+.6} aJ), |Gp| {:.1e}", r.e[2] / es, r.e[2] - e0.e, r.g_min);
+                } else if r.fell_back {
+                    rep += "; the descent fell back into the start minimum (side ends at the saddle)";
+                } else {
+                    rep += &format!("; no minimum reached (|Gp| {:.1e}; side ends at the saddle)", r.g_min);
+                }
+            } else {
+                rep += &format!("\n  {dir}: no saddle within {} iterations (E/Es {:.8}, mu {:.3e}); side ends there", r.iterations, r.e[1] / es, r.mu);
+                climb.push(r.saddle.clone());
+            }
+            if climb.len() < 2 {
+                climb.push(r.saddle.clone());
+            }
+            parts.push((climb, descent));
+        }
+        // images per part in proportion to the arc lengths
+        let lens: Vec<[f64; 2]> = parts.iter().map(|(c, d)| [string::path_length(mm, c), if d.len() > 1 { string::path_length(mm, d) } else { 0.0 }]).collect();
+        let total: f64 = lens.iter().map(|l| l[0] + l[1]).sum::<f64>().max(1e-300);
+        let nparts = lens.iter().map(|l| (l[0] > 0.0) as usize + (l[1] > 0.0) as usize).sum::<usize>().max(1);
+        let free = n_images.saturating_sub(4 * nparts);
+        let mut counts: Vec<[usize; 2]> = lens.iter().map(|l| [if l[0] > 0.0 { 4 + (free as f64 * l[0] / total).round() as usize } else { 0 }, if l[1] > 0.0 { 4 + (free as f64 * l[1] / total).round() as usize } else { 0 }]).collect();
+        // exact total
+        let mut sum: isize = counts.iter().map(|c| (c[0] + c[1]) as isize).sum();
+        while sum != n_images as isize {
+            let (k, i) = (0..2).flat_map(|k| (0..2).map(move |i| (k, i))).filter(|&(k, i)| counts[k][i] > 0).max_by(|a, b| lens[a.0][a.1].partial_cmp(&lens[b.0][b.1]).unwrap()).unwrap();
+            if sum < n_images as isize {
+                counts[k][i] += 1;
+                sum += 1;
+            } else if counts[k][i] > 2 {
+                counts[k][i] -= 1;
+                sum -= 1;
+            } else {
+                break;
+            }
+        }
+        // side point lists from the start member outwards (start excluded)
+        let side = |k: usize| -> Vec<Vec<f64>> {
+            let (c, d) = &parts[k];
+            let mut out: Vec<Vec<f64>> = Vec::new();
+            if counts[k][0] > 0 {
+                out.extend(string::resample_path(mm, c, counts[k][0] + 1).into_iter().skip(1));
+            }
+            if counts[k][1] > 0 && d.len() > 1 {
+                out.extend(string::resample_path(mm, d, counts[k][1] + 1).into_iter().skip(1));
+            }
+            out
+        };
+        let (minus, plus) = (side(0), side(1));
+        let mut images: Vec<Vec<f64>> = minus.into_iter().rev().collect();
+        let centre = images.len();
+        images.push(a0.clone());
+        images.extend(plus);
+        for im in images.iter_mut() {
+            *im = mm.consiter(im.clone(), c0, &t, 3, 1e-10);
+        }
+        rep += &format!("\n  {} images: {} on the - side, the start member at {}, {} on the + side", images.len(), centre, centre + 1, images.len() - centre - 1);
+        // the new document: the start member, the others inserted around it
+        let mut d = self.keep(&[j], &format!("mode-{mode_no}-string"))?;
+        d.set_coef(0, Some(images[0].clone()));
+        for (k, im) in images.iter().enumerate().skip(1) {
+            d = d.with_member(k, im.clone(), c0, Some(t));
+        }
+        d.c_constraint = false;
+        d.replace_stringtrans = true;
+        let n = images.len();
+        let mut run = string::StringRun::new(images, vec![c0; n], vec![t; n]);
+        run.multi_climb = true;
+        run.update_result(mm, vec![0.0; n]);
+        run.result.iterations = 0;
+        run.result.history.clear();
+        *d.string_run.lock().unwrap() = Some(run);
+        if iters > 0 {
+            let tol = string::StringTol::default();
+            if let Some(run) = d.string_run.lock().unwrap().as_ref() {
+                obs_string(&run.result);
+            }
+            let r = d.run_string(iters, Some(true), &tol, &|m| progress(&format!("mode {mode_no} string: {m}")), &|r| obs_string(r), stop)?;
+            let maxima: Vec<String> = r.climbs.iter().map(|&c| format!("image {} E/Es {:.8}", c + 1, r.e_es[c])).collect();
+            rep += &format!("\n  string: {} iterations (multi-climbing), climbing images: {}, |Gp| of the climbing images {:.1e}{}", r.iterations, maxima.join(", "), r.g_climb, if r.converged { ", converged" } else { "" });
+        }
+        Ok((d, rep))
+    }
+
+    /// Alt+F / --fit-params: the parameters that make member j (its present shape) closest to an equilibrium. At a
+    /// fixed shape the energy gradient is linear in x = (K_b C0, K_ADE, Ka, mu) with K_b fixed (the energy scale):
+    /// grad E = K_b g_bend + x0 g_C0 + x1 g_ADE + x2 g_stretch + x3 g_shear (each g from an evaluation with only
+    /// that modulus set; the C0^2 term is a multiple of grad A and falls into its multiplier). Projected onto the
+    /// tangent space of Area and Volume in the Sobolev metric, the squared W norm is minimised (linear least
+    /// squares) over every subset of the four (the others at their present values). Rows with negative moduli are
+    /// marked infeasible; the best feasible row has the smallest |Gp|. Correlations of the four from their Gram
+    /// matrix (|corr| near 1: hardly separable). C0 and K_ADE are never free together: at a fixed shape their
+    /// projected gradients are both along grad C (W_ADE = K_ADE C^2 / A), so only the effective spontaneous
+    /// curvature C0_eff = C0 - 2 (K_ADE / K_b) C / A is determined; it is reported with every row.
+    pub fn fit_parameters(&self, j: usize) -> Result<ParamFit, String> {
+        let s = self.set.as_ref().map_err(|e| e.clone())?;
+        if j >= s.n {
+            return Err("select a chain member".into());
+        }
+        let mm = self.min_model().ok_or("no minimisation model")?;
+        let a = self.coef(j).ok_or("no coefficients")?.to_vec();
+        let par = mm.model.par.clone();
+        let c0 = self.c0(j);
+        let grad = |f: &dyn Fn(&mut geom::Params), c: f64| -> Vec<f64> {
+            let mut m2 = mm.model.clone();
+            let mut p = par.clone();
+            p.k_b = 0.0;
+            p.k_ade = 0.0;
+            p.ka = 0.0;
+            p.mu = 0.0;
+            f(&mut p);
+            m2.par = p;
+            m2.evaluate(&a, c, true).grad_e
+        };
+        let g_b = grad(&|p| p.k_b = 1.0, 0.0);
+        let g_bc: Vec<f64> = grad(&|p| p.k_b = 1.0, 1.0);
+        let g_c0: Vec<f64> = g_bc.iter().zip(&g_b).map(|(x, y)| x - y).collect();
+        let g_ade = grad(&|p| p.k_ade = 1.0, 0.0);
+        let g_ka = grad(&|p| p.ka = 1.0, 0.0);
+        let g_mu = grad(&|p| p.mu = 1.0, 0.0);
+        let (ga, gv) = mm.constraint_gradients(&a, c0);
+        let proj = |g: &[f64]| mm.project(g, &[&ga, &gv]).0;
+        let pb: Vec<f64> = proj(&g_b).iter().map(|x| par.k_b * x).collect();
+        let pg: Vec<Vec<f64>> = [&g_c0, &g_ade, &g_ka, &g_mu].iter().map(|g| proj(g)).collect();
+        let x_now = [par.k_b * c0, par.k_ade, par.ka, par.mu];
+        let gram: Vec<Vec<f64>> = (0..4).map(|p| (0..4).map(|q| mm.wdot(&pg[p], &pg[q])).collect()).collect();
+        let names = ["C0", "K_ADE", "Ka", "mu"];
+        let mut rows = Vec::new();
+        let en = mm.energy_only(&a, c0);
+        let ca = en.curv / en.area;
+        for mask in 0u32..16 {
+            // C0 and K_ADE are not separable (see above)
+            if mask & 3 == 3 {
+                continue;
+            }
+            let free: Vec<usize> = (0..4).filter(|&i| mask & (1 << i) != 0).collect();
+            // r = P(K_b g_b + sum over the fixed x_i g_i)
+            let mut r = pb.clone();
+            for i in (0..4).filter(|i| !free.contains(i)) {
+                r.iter_mut().zip(&pg[i]).for_each(|(a, b)| *a += x_now[i] * b);
+            }
+            let mut x = x_now;
+            if !free.is_empty() {
+                let gm: Vec<Vec<f64>> = free.iter().map(|&p| free.iter().map(|&q| gram[p][q]).collect()).collect();
+                let rhs: Vec<f64> = free.iter().map(|&p| -mm.wdot(&pg[p], &r)).collect();
+                let gi = geom::pinv_sym(&gm);
+                for (k, &p) in free.iter().enumerate() {
+                    x[p] = (0..free.len()).map(|l| gi[k][l] * rhs[l]).sum();
+                }
+            }
+            let mut res = pb.clone();
+            for i in 0..4 {
+                res.iter_mut().zip(&pg[i]).for_each(|(a, b)| *a += x[i] * b);
+            }
+            let gp = res.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let feasible = x[1] >= 0.0 && x[2] >= 0.0 && x[3] >= 0.0 && x.iter().all(|v| v.is_finite());
+            rows.push(FitRow { free: free.iter().map(|&i| names[i]).collect(), c0: x[0] / par.k_b, c0_eff: x[0] / par.k_b - 2.0 * x[1] / par.k_b * ca, moduli: [par.k_b, x[1], x[2], x[3]], gp, feasible });
+        }
+        let gp_now = rows[0].gp;
+        // smallest |Gp| among the feasible rows; of equally good ones (C0 or K_ADE free: the same C0_eff) the one
+        // that fits C0 at the present K_ADE, then the one with fewer free parameters
+        let gmin = rows.iter().filter(|r| r.feasible).map(|r| r.gp).fold(f64::INFINITY, f64::min);
+        // ties: equal within 1e-9 of the scale of the bending gradient (round-off at an exact equilibrium)
+        let scale = pb.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let tie = |r: &FitRow| r.feasible && r.gp <= gmin * (1.0 + 1e-6) + 1e-9 * scale;
+        let key = |r: &FitRow| (!r.free.contains(&"C0") as usize, r.free.len());
+        let best = (0..rows.len()).filter(|&i| tie(&rows[i])).min_by_key(|&i| key(&rows[i])).unwrap_or(0);
+        let mut corr = Vec::new();
+        for p in 0..4 {
+            for q in p + 1..4 {
+                let c = gram[p][q] / (gram[p][p] * gram[q][q]).sqrt().max(1e-300);
+                corr.push((names[p], names[q], c));
+            }
+        }
+        Ok(ParamFit { member: j, rows, best, gp_now, corr })
+    }
+
+    /// the recorded inversion of member j (Alt+I inverts it back), if any
+    pub fn inversion_of(&self, j: usize) -> Option<InvRec> {
+        self.inversions.lock().unwrap().get(&j).and_then(|v| InvRec::from_vec(v))
+    }
+
+    /// coefficients of the same surface re-parametrised by a Moebius transformation T of the parameter sphere (a
+    /// composition of hyperbolic translations, kept as one 4 x 4 Lorentz matrix L acting on (1, p)) such that the
+    /// area-weighted centroid of the parameter points is 0: X'(q) = X(T^-1(q)). Conformal maps stay conformal; the
+    /// area is spread more evenly over the parameter sphere. None: no model or already balanced.
+    pub fn moebius_balanced_l(&self, a: &[f64]) -> Option<(Vec<f64>, [[f64; 4]; 4])> {
+        let m = self.model.as_ref()?;
+        let (uv, wt, _, _, da) = self.param_samples_da(a)?;
+        let dir = |u: f64, v: f64| [u.sin() * v.cos(), u.sin() * v.sin(), u.cos()];
+        let mut p: Vec<[f64; 3]> = uv.iter().map(|&(u, v)| dir(u, v)).collect();
+        let atot: f64 = da.iter().sum();
+        let mut l = LORENTZ_ID;
+        let mut moved = false;
+        for _ in 0..200 {
+            let mut c = [0.0; 3];
+            for (q, &w) in p.iter().zip(&da) {
+                for k in 0..3 {
+                    c[k] += w * q[k] / atot;
+                }
+            }
+            let nc = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            if nc < 1e-7 {
+                break;
+            }
+            // damped step (the centroid moves less than c under T_c)
+            let bst = boost_of_ball_point(c.map(|t| t * 0.9));
+            for q in p.iter_mut() {
+                *q = lorentz_apply(&bst, *q);
+            }
+            l = mat4_mul(&bst, &l);
+            moved = true;
+        }
+        if !moved {
+            return None;
+        }
+        let linv = lorentz_inverse(&l);
+        let ai = m.basis.ai;
+        let mut w = m.basis.work();
+        let mut out = vec![0.0; 3 * ai];
+        let mut yq = vec![0.0; ai];
+        for (&(u, v), &wk) in uv.iter().zip(&wt) {
+            let x = lorentz_apply(&linv, dir(u, v));
+            let (up, vp) = (x[2].clamp(-1.0, 1.0).acos(), x[1].atan2(x[0]));
+            m.basis.eval(u, v, 0, &mut w);
+            yq.copy_from_slice(&w.y[..ai]);
+            m.basis.eval(up, vp, 0, &mut w);
+            for cc in 0..3 {
+                let xp: f64 = (0..ai).map(|k| a[cc * ai + k] * w.y[k]).sum();
+                for k in 0..ai {
+                    out[cc * ai + k] += wk * xp * yq[k];
+                }
+            }
+        }
+        Some((out, l))
+    }
+
+    /// as [Doc::moebius_balanced_l], the coefficients only
+    pub fn moebius_balanced(&self, a: &[f64]) -> Option<Vec<f64>> {
+        self.moebius_balanced_l(a).map(|x| x.0)
     }
 
     /// whether Ctrl+G switched to the other grid
@@ -3058,6 +3794,7 @@ impl Doc {
                 for h in &s.info.history {
                     line("History", h.clone());
                 }
+                line("TCT", format!("{} (total computation time recorded in the file{})", crate::ui::fmt_hms(self.tct_file), if s.tct.is_none() { ", from the minimisation times" } else { "" }));
             }
         }
         o
@@ -3292,6 +4029,65 @@ impl Doc {
 
     pub fn render_lines(&self, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], line_colors: &[[f32; 3]], axis: Option<[[f32; 3]; 2]>, axis2: Option<[[f32; 3]; 2]>, vcols: Option<&[[f32; 3]]>) -> Option<(Image, Option<(f32, f32)>)> {
         let v = if j == REF_SHAPE { self.reference_view()? } else { self.view(j)? };
+        self.render_view(&v, j, field, w, h, rot, zoom, pan, bg, radius, with_bar, clip, marks, lines, line_colors, axis, axis2, vcols)
+    }
+
+    /// the active Sobolev weights as the number of their key Ctrl+0 … Ctrl+4 (0 power-0, 1 power-1, 2 Hessian
+    /// diagonal, 3 physical, 4 power-2), recognised also for the weights stored in the file; "stored" otherwise
+    pub fn weights_label(&self) -> String {
+        if let Some(w) = self.weights_new.lock().unwrap().as_ref() {
+            return match w {
+                minimize::Weights::Power(p) if *p == 0.0 => "0".into(),
+                minimize::Weights::Power(p) if *p == 1.0 => "1".into(),
+                minimize::Weights::Power(p) if *p == 2.0 => "4".into(),
+                minimize::Weights::Power(p) => format!("power-{p}"),
+                minimize::Weights::Hessian { per_l, .. } => if *per_l { "2 (per l)".into() } else { "2".into() },
+                minimize::Weights::Physical { .. } => "3".into(),
+            };
+        }
+        let Some(mm) = self.min_model() else { return "-".into() };
+        for (p, lab) in [(1.0, "1"), (0.0, "0"), (2.0, "4")] {
+            let w = mm.model.basis.wf(p);
+            if w.len() == mm.wf.len() && w.iter().zip(&mm.wf).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(1e-300)) {
+                return lab.into();
+            }
+        }
+        "stored".into()
+    }
+
+    /// the `k` lowest modes of the constrained Hessian of member j (see [minimize::Session::low_modes])
+    pub fn low_modes(&self, j: usize, k: usize, msteps: usize, progress: &dyn Fn(usize, usize), stop: &dyn Fn() -> bool) -> Result<Vec<minimize::Mode>, String> {
+        let mm = self.min_model().ok_or("no minimisation model")?;
+        let ses = self.session(j).ok_or("no coefficients for this member")?;
+        let g = ses.lock().map_err(|_| "the member is busy")?;
+        g.low_modes(&mm, k, msteps, progress, stop).ok_or_else(|| "stopped".to_string())
+    }
+
+    /// displacement field of the coefficient vector `v` at the display-mesh vertices (X is linear in the coefficients)
+    pub fn mode_field(&self, v: &[f64]) -> Option<Vec<[f32; 3]>> {
+        let m = self.disp.as_ref().or(self.model.as_ref())?;
+        Some(m.evaluate(v, 0.0, false).x)
+    }
+
+    /// member j drawn with its display-mesh vertices moved by `s` times the field `dx` (normals recomputed)
+    pub fn render_deformed(&self, j: usize, dx: &[[f32; 3]], s: f32, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, lines: &[Vec<[f32; 3]>], line_colors: &[[f32; 3]], vcols: Option<&[[f32; 3]]>) -> Option<Image> {
+        let v0 = self.view(j)?;
+        if dx.len() != v0.x.len() {
+            return None;
+        }
+        let x: Vec<[f32; 3]> = v0.x.iter().zip(dx).map(|(p, d)| [p[0] + s * d[0], p[1] + s * d[1], p[2] + s * d[2]]).collect();
+        let mut normals = geom::vertex_normals(&x, self.faces());
+        // the orientation of the undeformed normals
+        let dot: f64 = normals.iter().zip(&v0.normals).map(|(a, b)| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) as f64).sum();
+        if dot < 0.0 {
+            normals.iter_mut().for_each(|nn| *nn = [-nn[0], -nn[1], -nn[2]]);
+        }
+        let v = ShapeView { x, normals, h: v0.h.clone(), kg: Vec::new(), alpha: Vec::new(), beta: Vec::new(), radius: v0.radius, center: v0.center, energy: v0.energy.clone() };
+        self.render_view(&v, j, Field::H, w, h, rot, zoom, pan, bg, radius, false, None, &[], lines, line_colors, None, None, vcols).map(|x| x.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_view(&self, v: &ShapeView, j: usize, field: Field, w: usize, h: usize, rot: [[f64; 3]; 3], zoom: f64, pan: (f64, f64), bg: Option<[f32; 3]>, radius: Option<f32>, with_bar: bool, clip: Option<f64>, marks: &[[f32; 3]], lines: &[Vec<[f32; 3]>], line_colors: &[[f32; 3]], axis: Option<[[f32; 3]; 2]>, axis2: Option<[[f32; 3]; 2]>, vcols: Option<&[[f32; 3]]>) -> Option<(Image, Option<(f32, f32)>)> {
         let mut img = Image::new(w, h, [1.0; 3]);
         match bg {
             Some(c) => img.px.fill(render::rgb(c)),
@@ -3307,7 +4103,7 @@ impl Doc {
         let r = radius.unwrap_or(v.radius).max(1e-6) as f64;
         let bar = with_bar && zl.is_some() && w > 200;
         let usable = (w.min(h) as f64) * if bar { 0.42 } else { 0.46 };
-        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), lines: lines.to_vec(), line_colors: line_colors.to_vec(), axis, axis2, ..Default::default() };
+        let opts = RenderOpts { r: rot, center: v.center.map(|c| c as f64), scale: usable / r * zoom, cx: pan.0 - if bar { w as f64 * 0.03 } else { 0.0 }, cy: pan.1, clip, markers: marks.to_vec(), marker_neg: match self.cached_spicules(j) { Some(sp) if j != REF_SHAPE && sp.tips == marks => sp.tips_sign.iter().map(|&s| s < 0).collect(), _ => Vec::new() }, lines: lines.to_vec(), line_colors: line_colors.to_vec(), axis, axis2, ..Default::default() };
         render::render(&mut img, &v.x, &v.normals, &cols, self.faces(), &opts);
         if vcols.is_some() {
             return Some((img, None));
@@ -3349,6 +4145,7 @@ fn string_bytes(r: &string::StringResult, xdr: bool, names_ref: usize, kept: &[(
         ("ortho_proj", It::L(string::string_perp())),
         ("iterations", It::R(vec![r.iterations as f64])),
         ("climbing_image", It::R(vec![r.climb.map_or(na, |c| (c + 1) as f64)])),
+        ("climbing_images", It::R(r.climbs.iter().map(|&c| (c + 1) as f64).collect())),
         ("history_GN_perp_max", It::R(r.history.iter().map(|h| h[0]).collect())),
         ("history_E_max", It::R(r.history.iter().map(|h| h[1]).collect())),
         ("history_dE_max", It::R(r.history.iter().map(|h| h[2]).collect())),
@@ -3595,3 +4392,223 @@ fn distinct_axis(m: &[[f64; 3]; 3]) -> [f64; 3] {
     e.map(|x| x / n)
 }
 
+/// result of an inversion (Alt+I)
+#[derive(Clone, Debug)]
+pub struct InvertInfo {
+    pub centre: [f64; 3],
+    pub r: f64,
+    /// Area and Volume before
+    pub before: [f64; 2],
+    /// Area / Volume targets to set after (forward: those before; back: those recorded before the first inversion)
+    pub targets: [f64; 2],
+    pub v_red: f64,
+    pub volume: f64,
+    /// the recorded inversion of the member was undone (second inversion)
+    pub back: bool,
+}
+
+/// the map of an inversion, F(x) = s M (I(x) - t) with I(x) = c + r^2 (x - c) / |x - c|^2, M = diag(mirror, 1, 1),
+/// and the parameter map q = T(p) (Lorentz matrix L on (1, p)); `av0`: Area / Volume targets before. Saved per
+/// member in `$inversion` (numeric [29 + 3 Ai, 1]: c, r, s, t, mirror, L row-major, A0, V0, fingerprint of the
+/// inverted coefficients, the coefficients before)
+#[derive(Clone, Debug)]
+pub struct InvRec {
+    pub c: [f64; 3],
+    pub r: f64,
+    pub s: f64,
+    pub t: [f64; 3],
+    pub mirror: f64,
+    pub l: [[f64; 4]; 4],
+    pub av0: [f64; 2],
+    /// fingerprint of the coefficients right after the inversion, and the coefficients before it: unchanged since,
+    /// the second inversion restores them exactly
+    pub fp: [f64; 2],
+    pub a0: Vec<f64>,
+}
+
+/// fingerprint of a coefficient vector (to recognise it unchanged)
+pub fn coef_fingerprint(a: &[f64]) -> [f64; 2] {
+    [a.iter().map(|x| x * x).sum(), a.iter().enumerate().map(|(i, x)| x * ((i % 97) as f64 + 1.0)).sum()]
+}
+
+impl InvRec {
+    /// numbers before the coefficients
+    pub const LEN: usize = 29;
+    pub fn to_vec(&self) -> Vec<f64> {
+        let mut v = Vec::with_capacity(Self::LEN);
+        v.extend_from_slice(&self.c);
+        v.push(self.r);
+        v.push(self.s);
+        v.extend_from_slice(&self.t);
+        v.push(self.mirror);
+        for row in &self.l {
+            v.extend_from_slice(row);
+        }
+        v.extend_from_slice(&self.av0);
+        v.extend_from_slice(&self.fp);
+        v.extend_from_slice(&self.a0);
+        v
+    }
+    pub fn from_vec(v: &[f64]) -> Option<InvRec> {
+        if v.len() < Self::LEN || !v.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let mut l = [[0.0; 4]; 4];
+        for (i, row) in l.iter_mut().enumerate() {
+            row.copy_from_slice(&v[9 + 4 * i..13 + 4 * i]);
+        }
+        Some(InvRec { c: [v[0], v[1], v[2]], r: v[3], s: v[4], t: [v[5], v[6], v[7]], mirror: v[8], l, av0: [v[25], v[26]], fp: [v[27], v[28]], a0: v[29..].to_vec() })
+    }
+}
+
+const LORENTZ_ID: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// the Lorentz boost of the Moebius map T_c of the unit sphere that takes the ball point c to 0 (T_c(p) = ((1 -
+/// |c|^2) p - 2 (1 - c.p) c) / (1 - 2 c.p + |c|^2)): velocity beta = 2 c / (1 + |c|^2), acting on (1, p)
+fn boost_of_ball_point(c: [f64; 3]) -> [[f64; 4]; 4] {
+    let cc = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+    let b = c.map(|x| 2.0 * x / (1.0 + cc));
+    let bb = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+    if bb < 1e-300 {
+        return LORENTZ_ID;
+    }
+    let g = 1.0 / (1.0 - bb).sqrt();
+    let mut l = [[0.0; 4]; 4];
+    l[0][0] = g;
+    for i in 0..3 {
+        l[0][i + 1] = -g * b[i];
+        l[i + 1][0] = -g * b[i];
+        for k in 0..3 {
+            l[i + 1][k + 1] = if i == k { 1.0 } else { 0.0 } + (g - 1.0) * b[i] * b[k] / bb;
+        }
+    }
+    l
+}
+
+/// the point of the unit sphere L (1, p) / its time component
+fn lorentz_apply(l: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    let v = [1.0, p[0], p[1], p[2]];
+    let y: [f64; 4] = [0, 1, 2, 3].map(|i| (0..4).map(|k| l[i][k] * v[k]).sum::<f64>());
+    let q = [y[1] / y[0], y[2] / y[0], y[3] / y[0]];
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt().max(1e-300);
+    q.map(|x| x / n)
+}
+
+fn mat4_mul(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut c = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for k in 0..4 {
+            c[i][k] = (0..4).map(|m| a[i][m] * b[m][k]).sum();
+        }
+    }
+    c
+}
+
+/// L^-1 = eta L^T eta for a Lorentz matrix (eta = diag(1, -1, -1, -1))
+fn lorentz_inverse(l: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let eta = [1.0, -1.0, -1.0, -1.0];
+    let mut r = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for k in 0..4 {
+            r[i][k] = eta[i] * l[k][i] * eta[k];
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod moebius_tests {
+    use super::*;
+    #[test]
+    fn boost_is_the_moebius_map() {
+        let tc = |c: [f64; 3], x: [f64; 3]| {
+            let cx = c[0] * x[0] + c[1] * x[1] + c[2] * x[2];
+            let cc = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+            let den = 1.0 - 2.0 * cx + cc;
+            let y = [0, 1, 2].map(|i| ((1.0 - cc) * x[i] - 2.0 * (1.0 - cx) * c[i]) / den);
+            let ny = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
+            y.map(|t| t / ny)
+        };
+        // compositions
+        let (c1, c2) = ([0.2, 0.1, -0.3], [-0.1, 0.4, 0.2]);
+        let (b1, b2) = (boost_of_ball_point(c1), boost_of_ball_point(c2));
+        let l12 = mat4_mul(&b2, &b1);
+        let l12i = lorentz_inverse(&l12);
+        for p in [[1.0, 0.0, 0.0], [0.0, 0.6, 0.8]] {
+            let a = tc(c2, tc(c1, p));
+            let b = lorentz_apply(&l12, p);
+            let back = lorentz_apply(&l12i, b);
+            println!("{a:?} {b:?} {back:?}");
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-12, "compose {a:?} {b:?}");
+                assert!((back[k] - p[k]).abs() < 1e-12, "inverse {back:?} {p:?}");
+            }
+        }
+        let c = [0.3, -0.2, 0.45];
+        let l = boost_of_ball_point(c);
+        let li = lorentz_inverse(&l);
+        for p in [[1.0, 0.0, 0.0], [0.0, 0.6, 0.8], [-0.48, 0.6, -0.64]] {
+            let a = tc(c, p);
+            let b = lorentz_apply(&l, p);
+            let back = lorentz_apply(&li, b);
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-12, "{a:?} {b:?}");
+                assert!((back[k] - p[k]).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+/// one row of a parameter fit (Doc::fit_parameters): the free parameters, the fitted values (the others at their
+/// present values), the |Gp| left at the shape, and whether all moduli are >= 0
+#[derive(Clone, Debug)]
+pub struct FitRow {
+    pub free: Vec<&'static str>,
+    pub c0: f64,
+    /// effective spontaneous curvature C0 - 2 (K_ADE / K_b) C / A (what the shape determines)
+    pub c0_eff: f64,
+    /// K_b (fixed), K_ADE, Ka, mu
+    pub moduli: [f64; 4],
+    pub gp: f64,
+    pub feasible: bool,
+}
+
+/// result of Doc::fit_parameters
+#[derive(Clone, Debug)]
+pub struct ParamFit {
+    pub member: usize,
+    /// the subsets (C0 and K_ADE not together); rows[0]: nothing free (the present parameters)
+    pub rows: Vec<FitRow>,
+    pub best: usize,
+    pub gp_now: f64,
+    pub corr: Vec<(&'static str, &'static str, f64)>,
+}
+
+impl ParamFit {
+    /// the table for the terminal
+    pub fn table(&self) -> String {
+        let mut t = format!("parameter fit of member {}: |Gp| with the present parameters {:.4e}\n  free                     C0          C0_eff      K_ADE       Ka          mu          |Gp|        rel.\n", self.member + 1, self.gp_now);
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        order.sort_by(|&a, &b| self.rows[a].gp.partial_cmp(&self.rows[b].gp).unwrap_or(std::cmp::Ordering::Equal));
+        for i in order {
+            let r = &self.rows[i];
+            t += &format!(
+                "  {:<22} {:>11.5} {:>11.5} {:>11.5} {:>11.5} {:>11.5}  {:.4e}  {:>6.3}{}{}\n",
+                if r.free.is_empty() { "(present)".to_string() } else { r.free.join(",") },
+                r.c0,
+                r.c0_eff,
+                r.moduli[1],
+                r.moduli[2],
+                r.moduli[3],
+                r.gp,
+                r.gp / self.gp_now.max(1e-300),
+                if r.feasible { "" } else { "  negative modulus" },
+                if i == self.best { "  <- best" } else { "" }
+            );
+        }
+        t += "  C0 and K_ADE are not separable at a fixed shape (both act along grad C): only C0_eff = C0 - 2 (K_ADE / K_b) C / A is determined\n";
+        t += "  correlations of the four (projected gradients, W metric): ";
+        t += &self.corr.iter().map(|(a, b, c)| format!("{a}/{b} {c:+.3}")).collect::<Vec<_>>().join(", ");
+        t
+    }
+}

@@ -1,9 +1,14 @@
-//! Spicule count from local maxima of the mean curvature H on a triangulated grid mesh
-//! (port of Chain_spicules() in MemRBC.CUDA R/Spicules.R, same defaults and definitions).
+//! Spicule count from local extrema of the mean curvature H on a triangulated grid mesh
+//! (port of Chain_spicules() in MemRBC.CUDA R/Spicules.R, extended).
 //!
 //! A spicule tip is a strict local maximum of `sign * H` over its `ring`-neighbourhood on the mesh with
-//! `sign * H >= h_crit`; maxima closer than `merge` (Euclidean, length unit of the shape) to a higher tip
-//! are merged into it. Polarity P = |mean unit vector from the centroid to the tips|.
+//! `sign * H >= h_crit` (H = k1 + k2, sum of the principal curvatures). With `both` (default) the local minima
+//! with `-sign * H >= h_crit` are counted as well (negative-curvature spicules: inward tips / dimples). A tip must
+//! also be nearly umbilic: anisotropy |k1 - k2| / |k1 + k2| = sqrt(H^2 - 4K) / |H| <= `umbilic` (K = k1 k2 the
+//! Gaussian curvature; 0 or less: no such test). This drops ridges and rims (one large principal curvature)
+//! that are local extrema of H but no caps. Maxima closer than `merge` (Euclidean, length unit of the shape) to
+//! a higher tip of the same polarity are merged into it. Polarity P = |mean unit vector from the centroid to the
+//! tips| (all tips).
 
 #[derive(Clone, Copy, Debug)]
 pub struct SpiculeSettings {
@@ -11,32 +16,67 @@ pub struct SpiculeSettings {
     pub ring: usize,
     pub merge: f64,
     pub sign: f64,
+    /// count the tips of both signs of H
+    pub both: bool,
+    /// largest anisotropy |k1 - k2| / |k1 + k2| at a tip (<= 0: not tested)
+    pub umbilic: f64,
+}
+
+static DEFAULTS: std::sync::Mutex<(bool, f64)> = std::sync::Mutex::new((true, 0.3));
+
+/// defaults of `both` and `umbilic` for new documents (command line)
+pub fn set_defaults(both: bool, umbilic: f64) {
+    *DEFAULTS.lock().unwrap() = (both, umbilic);
+}
+
+/// present defaults (both, umbilic)
+pub fn defaults() -> (bool, f64) {
+    *DEFAULTS.lock().unwrap()
 }
 
 impl Default for SpiculeSettings {
     fn default() -> Self {
-        SpiculeSettings { h_crit: 2.0, ring: 2, merge: 0.5, sign: 1.0 }
+        let (both, umbilic) = *DEFAULTS.lock().unwrap();
+        SpiculeSettings { h_crit: 2.0, ring: 2, merge: 0.5, sign: 1.0, both, umbilic }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Spicules {
-    /// number of spicules
+    /// number of spicules (both signs)
     pub n: usize,
+    /// tips with sign * H > 0 / < 0
+    pub n_pos: usize,
+    pub n_neg: usize,
+    /// range of H over the positive tips (NaN if none)
     pub h_tip_min: f64,
     pub h_tip_max: f64,
-    /// largest local maximum below h_crit (margin of the threshold); NaN if none
+    /// range of H over the negative tips (NaN if none)
+    pub h_neg_min: f64,
+    pub h_neg_max: f64,
+    /// largest local maximum of sign * H below h_crit (margin of the threshold, in H); NaN if none
     pub h_next: f64,
+    /// lowest local minimum of sign * H above -h_crit (with `both`); NaN if none
+    pub h_next_neg: f64,
     /// polarity (0: evenly spread, towards 1: all on one side); NaN without tips
     pub polarity: f64,
     /// tip positions
     pub tips: Vec<[f32; 3]>,
+    /// +1 / -1 per tip (sign of sign * H)
+    pub tips_sign: Vec<i8>,
+    /// anisotropy |k1 - k2| / |k1 + k2| per tip (NaN without K)
+    pub tips_aniso: Vec<f32>,
     /// tip parameters (u = polar angle, v = azimuth) when the mesh vertices have them
     pub tips_uv: Vec<[f64; 2]>,
     /// (H, alpha, beta) at the tips when the strain fields are given (for the scatter plot)
     pub tips_hab: Vec<[f32; 3]>,
-    /// all local maxima (count)
+    /// all local extrema counted (maxima of sign * H, and minima with `both`)
     pub n_maxima: usize,
+    /// extrema beyond h_crit not counted because they are not umbilic enough
+    pub n_aniso: usize,
+    /// settings used
+    pub both: bool,
+    pub umbilic: f64,
     /// mesh used: "stored grid ..." or "GLS display mesh"
     pub mesh: String,
 }
@@ -61,16 +101,19 @@ pub fn neighbours(n: usize, faces: &[[u32; 3]]) -> Vec<Vec<u32>> {
 
 /// `uv`: (u, v) of the mesh vertices, to report the tip parameters
 pub fn count(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str, uv: Option<(&[f64], &[f64])>) -> Spicules {
-    count_ab(hfield, x, nb, st, mesh, uv, None)
+    count_k(hfield, None, x, nb, st, mesh, uv, None)
 }
 
 /// as [count]; `ab`: alpha and beta per mesh point, to report (H, alpha, beta) at the tips
 pub fn count_ab(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str, uv: Option<(&[f64], &[f64])>, ab: Option<(&[f32], &[f32])>) -> Spicules {
-    let n = hfield.len().min(x.len()).min(nb.len());
-    let h: Vec<f64> = (0..n).map(|i| st.sign * hfield[i] as f64).collect();
-    // max over the closed ring-neighbourhood
-    let mut d = h.clone();
-    for _ in 0..st.ring {
+    count_k(hfield, None, x, nb, st, mesh, uv, ab)
+}
+
+/// strict local maxima of h over the ring-neighbourhood, highest first
+fn local_maxima(h: &[f64], nb: &[Vec<u32>], ring: usize) -> Vec<usize> {
+    let n = h.len();
+    let mut d = h.to_vec();
+    for _ in 0..ring {
         let prev = d.clone();
         for i in 0..n {
             for &k in &nb[i] {
@@ -91,19 +134,80 @@ pub fn count_ab(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSet
         })
         .collect();
     maxima.sort_by(|&a, &b| h[b].partial_cmp(&h[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let mut tips: Vec<usize> = Vec::new();
-    for &m in maxima.iter().filter(|&&m| h[m] >= st.h_crit) {
-        let p = x[m];
-        let far = tips.iter().all(|&t| {
-            let q = x[t];
-            let dd = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)) as f64;
-            dd.sqrt() > st.merge
-        });
-        if st.merge <= 0.0 || far {
-            tips.push(m);
+    maxima
+}
+
+/// anisotropy |k1 - k2| / |k1 + k2| = sqrt(max(0, H^2 - 4K)) / |H|
+pub fn anisotropy(h: f64, k: f64) -> f64 {
+    (h * h - 4.0 * k).max(0.0).sqrt() / h.abs().max(1e-300)
+}
+
+/// as [count_ab], with the Gaussian curvature `kfield` for the umbilic test (None: not tested)
+#[allow(clippy::too_many_arguments)]
+pub fn count_k(hfield: &[f32], kfield: Option<&[f32]>, x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSettings, mesh: &str, uv: Option<(&[f64], &[f64])>, ab: Option<(&[f32], &[f32])>) -> Spicules {
+    let n = hfield.len().min(x.len()).min(nb.len());
+    let kf = kfield.filter(|k| k.len() >= n);
+    let aniso = |i: usize| kf.map_or(f64::NAN, |k| anisotropy(hfield[i] as f64, k[i] as f64));
+    let mut tips: Vec<(usize, i8)> = Vec::new();
+    let mut n_maxima = 0;
+    let mut n_aniso = 0;
+    let mut h_next = f64::NAN;
+    let mut h_next_neg = f64::NAN;
+    let signs: &[f64] = if st.both { &[1.0, -1.0] } else { &[1.0] };
+    for &pol in signs {
+        let h: Vec<f64> = (0..n).map(|i| pol * st.sign * hfield[i] as f64).collect();
+        let maxima = local_maxima(&h, &nb[..n], st.ring);
+        n_maxima += maxima.len();
+        let first = tips.len();
+        // connected regions of h >= h_crit on the mesh: one spicule each (its highest umbilic extremum is the tip)
+        let mut comp = vec![usize::MAX; n];
+        let mut nc = 0;
+        for s0 in 0..n {
+            if comp[s0] != usize::MAX || !(h[s0] >= st.h_crit) {
+                continue;
+            }
+            let mut stack = vec![s0];
+            comp[s0] = nc;
+            while let Some(i) = stack.pop() {
+                for &k in &nb[i] {
+                    let k = k as usize;
+                    if k < n && comp[k] == usize::MAX && h[k] >= st.h_crit {
+                        comp[k] = nc;
+                        stack.push(k);
+                    }
+                }
+            }
+            nc += 1;
+        }
+        let mut comp_used = vec![false; nc];
+        for &m in maxima.iter().filter(|&&m| h[m] >= st.h_crit) {
+            if comp_used[comp[m]] {
+                // a second extremum on a spicule already counted
+                continue;
+            }
+            if st.umbilic > 0.0 && kf.is_some() && !(aniso(m) <= st.umbilic) {
+                n_aniso += 1;
+                continue;
+            }
+            let p = x[m];
+            let far = tips[first..].iter().all(|&(t, _)| {
+                let q = x[t];
+                let dd = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)) as f64;
+                dd.sqrt() > st.merge
+            });
+            if (st.merge <= 0.0 || far) && !comp_used[comp[m]] {
+                comp_used[comp[m]] = true;
+                tips.push((m, if pol > 0.0 { 1 } else { -1 }));
+            }
+        }
+        let below = maxima.iter().map(|&m| h[m]).filter(|&v| v < st.h_crit).fold(f64::NEG_INFINITY, f64::max);
+        let v = if below.is_finite() { pol * st.sign * below } else { f64::NAN };
+        if pol > 0.0 {
+            h_next = v;
+        } else {
+            h_next_neg = v;
         }
     }
-    let below = maxima.iter().map(|&m| h[m]).filter(|&v| v < st.h_crit).fold(f64::NEG_INFINITY, f64::max);
     // polarity
     let mut c = [0.0f64; 3];
     for p in &x[..n] {
@@ -112,30 +216,49 @@ pub fn count_ab(hfield: &[f32], x: &[[f32; 3]], nb: &[Vec<u32>], st: &SpiculeSet
         }
     }
     let mut m = [0.0f64; 3];
-    for &t in &tips {
+    for &(t, _) in &tips {
         let u = [x[t][0] as f64 - c[0], x[t][1] as f64 - c[1], x[t][2] as f64 - c[2]];
         let l = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt().max(1e-300);
         for k in 0..3 {
             m[k] += u[k] / l / tips.len() as f64;
         }
     }
-    let ht: Vec<f64> = tips.iter().map(|&t| hfield[t] as f64).collect();
+    let range = |sg: i8| {
+        let v: Vec<f64> = tips.iter().filter(|t| t.1 == sg).map(|&(t, _)| hfield[t] as f64).collect();
+        if v.is_empty() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+        }
+    };
+    let (pmin, pmax) = range(1);
+    let (nmin, nmax) = range(-1);
     Spicules {
         n: tips.len(),
-        h_tip_min: ht.iter().copied().fold(f64::INFINITY, f64::min),
-        h_tip_max: ht.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        h_next: if below.is_finite() { st.sign * below } else { f64::NAN },
+        n_pos: tips.iter().filter(|t| t.1 > 0).count(),
+        n_neg: tips.iter().filter(|t| t.1 < 0).count(),
+        h_tip_min: pmin,
+        h_tip_max: pmax,
+        h_neg_min: nmin,
+        h_neg_max: nmax,
+        h_next,
+        h_next_neg,
         polarity: if tips.is_empty() { f64::NAN } else { (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt() },
-        tips: tips.iter().map(|&t| x[t]).collect(),
+        tips: tips.iter().map(|&(t, _)| x[t]).collect(),
+        tips_sign: tips.iter().map(|&(_, s)| s).collect(),
+        tips_aniso: tips.iter().map(|&(t, _)| aniso(t) as f32).collect(),
         tips_hab: match ab {
-            Some((a, b)) if a.len() >= n && b.len() >= n => tips.iter().map(|&t| [hfield[t], a[t], b[t]]).collect(),
+            Some((a, b)) if a.len() >= n && b.len() >= n => tips.iter().map(|&(t, _)| [hfield[t], a[t], b[t]]).collect(),
             _ => Vec::new(),
         },
         tips_uv: match uv {
-            Some((u, v)) if u.len() >= n && v.len() >= n => tips.iter().map(|&t| [u[t], v[t]]).collect(),
+            Some((u, v)) if u.len() >= n && v.len() >= n => tips.iter().map(|&(t, _)| [u[t], v[t]]).collect(),
             _ => Vec::new(),
         },
-        n_maxima: maxima.len(),
+        n_maxima,
+        n_aniso,
+        both: st.both,
+        umbilic: st.umbilic,
         mesh: mesh.to_string(),
     }
 }

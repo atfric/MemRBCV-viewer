@@ -62,9 +62,9 @@ $$\boldsymbol\lambda = (J S J^\top)^{+}\, J S\,\nabla E,\qquad \mathbf d = S\,(\
 
 Example (L12 stomatocyte, member 1, converged on its stored Fibonacci grid to |Gp| = 3.7·10⁻¹⁴): on the Gauss–Legendre grid of the same size (Ctrl+G) the same shape has |Gp| = 2.1·10⁻³. Its unweighted gradient grows with l, up to 0.44 at l = 11, mostly in the odd degrees. The quadrature error of the Fibonacci grid moves the minimum mainly in high, odd modes.
 
-**Re-parametrisation by a rotation of the parameter sphere (Ctrl+U mode).** X′(p) = X(Rp) is again of degree L. Its coefficients come from projection onto the orthonormal real harmonics, ∫ X(Rp) Y_lm(p) dΩ. The quadrature is Gauss–Legendre in cos u (L + 4 points) and uniform in v (2L + 4 points), exact for the degree-2L integrand. This is the same result as rotating each degree-l block by its rotation matrix (Pinchon & Hoggan, as in MemRBC4 `RotateX.R`; `rotUV` fits it by least squares on the grid). The arrow keys apply R in 5° steps about the parameter axes.
+**Re-parametrisation by a rotation of the parameter sphere (Ctrl+U mode).** X′(p) = X(Rp) is again of degree L. Its coefficients come from projection onto the orthonormal real harmonics, ∫ X(Rp) Y_lm(p) dΩ. The quadrature is Gauss–Legendre in cos u (L + 4 points) and uniform in v (2L + 4 points), exact for the degree-2L integrand. This is the same result as rotating each degree-l block by its rotation matrix (Pinchon & Hoggan [67], as in MemRBC4 `RotateX.R`; `rotUV` fits it by least squares on the grid). The arrow keys apply R in 5° steps about the parameter axes.
 
-- **Invariants:** the surface is unchanged, so A, V, C and Wb are invariant. On the Gauss–Legendre grid they agree to 1e-9 … 1e-14, on a Fibonacci grid only to its quadrature error (~1e-5).
+- **Invariants:** the surface is unchanged, so A, V, C and Wb are invariant. On the Gauss–Legendre grid they agree to 1e-9 … 1e-14, on a Fibonacci grid [68] only to its quadrature error (~1e-5).
 - **Shear energy:** Ws changes, because the reference metric sits at fixed parameter points. Example (L12 stomatocyte): 8 × 5° about y raise Ws from 1.4997 to 30.25 aJ, and 8 × −5° restore the coefficients to 3e-13.
 
 ### 2.3 Constraint iteration (`consiter`)
@@ -80,6 +80,8 @@ It stops after a given number of passes or when max|r_k| is below a tolerance. C
 | s, S (before and after the step) | 2 | 1e-7 |
 | Newton, first call on a member | 5 | 1e-11 |
 | Newton, every trial point | 3 | 1e-11 |
+
+**References for section 2:** Sobolev gradient [5]; gradient projection [6]; pseudo-inverse [8]; minimum-norm Gauss–Newton / retraction [7, 31]; Hutchinson estimator [39]; rotation of real spherical harmonics [67]; Fibonacci grid [68].
 
 ## 3. s – projected Sobolev steepest descent (PRSD)
 
@@ -99,6 +101,8 @@ Properties:
 | Convergence | linear, with a rate set by the ratio of the stiffest to the softest constrained mode in the S-metric; usually slow |
 | Robustness | very high; every accepted step lowers E, and the fixed small step follows the gradient flow |
 | Purpose | first steps from rough or freshly inserted shapes, where Newton's quadratic model is still poor |
+
+**References for section 3:** steepest descent [9]; Sobolev gradient [5]; gradient projection [6]; restoration [7].
 
 ## 4. S – PRSD with Barzilai–Borwein steps
 
@@ -137,6 +141,8 @@ The inner steps run along **d**, which is tangent to the constraints. The constr
 | Convergence | typically much faster than s and r-linear; E is not monotone between single steps, but decreases over the window of 8 |
 | \|Gp\| | can rise temporarily (non-monotone); points in the \|Gp\| plot may jump |
 | Purpose | the main tool far from and moderately near the minimum, e.g. `9000S` in `--overall-process` |
+
+**References for section 4:** Barzilai–Borwein step [10]; adaptive BB1/BB2 switch [11]; non-monotone line search [12]; globalised and projected BB [13, 14]; Armijo condition [15]; textbook treatment [32].
 
 ## 5. n and N – trust-region Newton (SQP)
 
@@ -220,6 +226,8 @@ over the directions tangent to the constraints and free of rotations. It must st
 | Cost | dominated by the CG iterations (1 H·v each), plus one energy and gradient at the trial point |
 | Purpose | the final convergence, after S has brought the shape near the minimum, e.g. `9000S,20N` |
 
+**References for section 5:** SQP [16]; composite-step trust-region SQP [17]; projected CG [18]; CG [21]; Steihaug truncated CG [20]; trust-region update [19]; inexact-Newton forcing term [22]; truncated Newton with finite-difference H·v [23]; forward-mode AD and R-operator [24, 25, 26]; second-order correction [32].
+
 ## 6. String method for minimum energy paths (Ctrl+K, `--string`)
 
 Implemented in `source/core/src/string.rs`. The path between two fixed end shapes is represented by N images (default 36: the ends and 34 inner images). Its parametrisation is the normalised arc length s in the W (Sobolev) metric, so no reaction coordinate such as C is needed. The method is the string method [27] in its simplified form [28] (relaxation, then reparametrisation), with tangents and climbing image from the nudged elastic band method [29, 30, 33]. BB / quasi-Newton optimisers for such path methods are compared in [34].
@@ -275,6 +283,8 @@ The saddle (climbing image 19, s = 0.513, |Gp| ≈ 5·10⁻⁷ … 2·10⁻⁶) 
 **Limits.**
 - The perpendicular gradient of the non-climbing images stays at a noise level of about 10⁻³ … 10⁻¹. It is set by the step limit, the smoothing and the linear reparametrisation, and does not affect the profile.
 
+**References for section 6:** string method [27, 28]; NEB, upwind tangent and climbing image [29, 30, 33]; climbing string [36]; optimisers for path methods [34]; optimal rotation [35]; parabolic interpolation [37]; barrier-crossing rates [38].
+
 ## 7. Choosing the steps
 
 | Situation | Recommended |
@@ -292,6 +302,8 @@ The trace line of each step shows method, E/Es, |Gp|, max|c|, the time and the m
 
 The |Gp| plot shows the same per step, coloured by method: s blue, S green, n red, N violet.
 
+**References for section 7:** the step rules are those of sections 3–5 ([9, 10, 20, 32]).
+
 ## 8. Evaluation cost and mixed precision
 
 One evaluation of E and its gradient has three parts per grid point: the shape and its derivatives X, X_u, …, X_vv as sums over the basis (6 × 3 dot products of length Ai), the local geometry (normals, H, SEN invariants), and the gradient as sums of basis functions times local coefficients (about 39 vector updates of length Ai). Since 2026-12-01:
@@ -305,32 +317,116 @@ Timings on one thread (L = 22, Ai = 528, 6963 grid points): E+grad 174 → 49 ms
 
 **Mixed precision** (`--precision mixed[:G]`, Alt+P, default G = 1e-3, off by default):
 
-- In the steps of s and S and in the BB steps of the string images, the basis table is float32. The products are formed in float64 (synthesis) or in float32 for blocks of 32 grid points (gradient), and all sums over the grid are float64. A single evaluation is then accurate to about 1e-10 in E, A and V and 1e-7 in the gradient (relative).
+- In the steps of s and S and in the BB steps of the string images, the basis table is float32. The products are formed in float64 (synthesis) or in float32 for blocks of 32 grid points (gradient), and all sums over the grid are float64 (mixed precision in the sense of [65, 66]: low precision only where its error is below the accuracy needed). A single evaluation is then accurate to about 1e-10 in E, A and V and 1e-7 in the gradient (relative).
 - A state uses float32 only while its last |Gp| (string images: |g⊥| of the previous iteration) is above G. At a converged L = 12 shape the float32 table gives |Gp| ≈ 6e-8 where float64 gives 2e-11, so G = 1e-3 is far above the float32 noise; below G the Barzilai–Borwein line search needs energy differences that float32 tables could no longer resolve reliably.
 - Always float64: the constraint iteration (A, V to 1e-7 … 1e-10), the state recorded after each step (E/Es, |Gp|, max|c| in the trace), Newton n (finite differences) and N, the Sobolev weights, the string profile, the climbing image and its parabola step, and all saved values.
 - S minimisation of a perturbed L = 12 stomatocyte ends at the same energy (difference 3e-14 aJ) and |Gp| ≈ 1e-11 with or without mixed precision; the coefficients differ by 7e-6 (relative) along the rigid rotations, which leave E unchanged.
+
+**References for section 8:** floating-point summation and error analysis [65]; mixed-precision methods [66]. The fixed-order 8-way partial sums and the |Gp| switching threshold are this implementation's own choices.
 
 ## 9. Langevin dynamics and MALA (Ctrl+J, `--langevin`)
 
 **Target.** exp(−W/kT) with the penalty energy W = E + ρ((A − A_t)² + (V − V_t)²) of MemRBC.CUDA `MMC()`; every member is an independent chain.
 
-**Step.** Euler–Maruyama for the overdamped Langevin equation dx = −M∇W dt + √(2kT) M^½ dB:
+**Step.** Euler–Maruyama [45] for the overdamped Langevin equation dx = −M∇W dt + √(2kT) M^½ dB:
 
   y = x − dt M∇W(x) + √(2 kT dt) M^½ ξ.
 
-MALA [Roberts & Tweedie 1996] accepts y with min(1, exp(−(W(y) − W(x))/kT) q(x|y)/q(y|x)), q(y|x) ∝ exp(−|y − x + dt M∇W(x)|²_{M⁻¹}/(4 kT dt)); the chain then has exp(−W/kT) as its invariant distribution for any dt. Without the test (ULA) the stationary distribution is biased by O(dt) (for a Gaussian: variance / (1 − dt/2) with M = covariance; checked).
+MALA [40] ("smart Monte Carlo" [42]) accepts y with min(1, exp(−(W(y) − W(x))/kT) q(x|y)/q(y|x)) (Metropolis–Hastings [43, 44]), q(y|x) ∝ exp(−|y − x + dt M∇W(x)|²_{M⁻¹}/(4 kT dt)); the chain then has exp(−W/kT) as its invariant distribution for any dt. Without the test (ULA) the stationary distribution is biased by O(dt) (for a Gaussian: variance / (1 − dt/2) with M = covariance; checked).
 
-**Mobility M.** M = S^½ (I − Σ_k (1 − c_k) q_k q_kᵀ) S^½ with the Sobolev weights S. In the whitened coordinates z = S^(−½)x the penalty adds stiffness κ_k = 2ρ·(eigenvalues of [S^½∇A, S^½∇V] Gram matrix) along two directions q_k. These are typically 10³–10⁴ times stiffer than the shape modes; with M = S, the stable dt is set by them and the shape modes relax 10³ times slower. c_k = κ_ref/κ_k, κ_ref the largest eigenvalue of S^½ H_E S^½ orthogonal to the q_k (25 power iterations with the exact Hessian-vector products of N). M is computed once per run at the start point, so it is a constant preconditioner and MALA remains exact; noise M^½ξ, drift M∇W and the inverse M⁻¹ in q are applied in O(n).
+**Mobility M.** M = S^½ (I − Σ_k (1 − c_k) q_k q_kᵀ) S^½ with the Sobolev weights S. In the whitened coordinates z = S^(−½)x the penalty adds stiffness κ_k = 2ρ·(eigenvalues of [S^½∇A, S^½∇V] Gram matrix) along two directions q_k. These are typically 10³–10⁴ times stiffer than the shape modes; with M = S, the stable dt is set by them and the shape modes relax 10³ times slower. c_k = κ_ref/κ_k, κ_ref the largest eigenvalue of S^½ H_E S^½ orthogonal to the q_k (25 power iterations with the exact Hessian-vector products of N). M is computed once per run at the start point, so it is a constant preconditioner and MALA remains exact (preconditioned MALA; position-dependent metrics as in [46] are not used); noise M^½ξ, drift M∇W and the inverse M⁻¹ in q are applied in O(n).
 
-**Step size.** Start at dt = sd²/(96 kT) with sd = 0.0065 (same variance per coefficient as the `MMC` proposal with power-1 weights). During the burn-in log dt += 0.05 (α − 0.574) per step (α the acceptance probability; 0.574 the asymptotically optimal MALA rate [Roberts & Rosenthal 1998]); at its end dt is the geometric mean over the second half and stays fixed. When a run starts at a minimum, the shape modes are still cold during the burn-in and the adapted dt can be larger than ideal at equilibrium (lower acceptance afterwards, still exact); a second run in the same session starts from the adapted dt.
+**Step size.** Start at dt = sd²/(96 kT) with sd = 0.0065 (same variance per coefficient as the `MMC` proposal with power-1 weights). During the burn-in log dt += 0.05 (α − 0.574) per step (α the acceptance probability; 0.574 the asymptotically optimal MALA rate [41]; Robbins–Monro adaptation of the step as in adaptive MCMC [47, 48]); at its end dt is the geometric mean over the second half and stays fixed. When a run starts at a minimum, the shape modes are still cold during the burn-in and the adapted dt can be larger than ideal at equilibrium (lower acceptance afterwards, still exact); a second run in the same session starts from the adapted dt.
 
 **Check (equipartition).** At a minimum each of the d = 3Ai − 3 quadratic degrees of freedom (the 3 rigid rotations leave W unchanged) holds kT/2: ⟨W⟩ − W_min = (d/2) kT, with W_min = E* − (λ_A² + λ_V²)/(4ρ) from the constrained minimum E* and its Lagrange multipliers. L12 stomatocyte (Ai = 168, d = 501), 8000 steps, burn-in 2000: MALA 255.6 / 252.2 kT (first / second half of the samples) for 250.5; ULA at dt = 0.01: 257.7 / 265.5 kT. With M = S: dt ≈ 1e-5 and only 10 kT after the same number of steps.
 
-**Relation to MMC.** `MMC()` is random-walk Metropolis with uniform proposals of amplitude sd/(l(l+1)); uniform proposals are fine there but not for MALA (the reverse proposal density of a shifted box vanishes for most moves in high dimension). Random-walk Metropolis needs O(d) steps per independent sample, MALA O(d^⅓) [Roberts & Rosenthal 1998].
+**Relation to MMC.** `MMC()` is random-walk Metropolis with uniform proposals of amplitude sd/(l(l+1)); uniform proposals are fine there but not for MALA (the reverse proposal density of a shifted box vanishes for most moves in high dimension). Random-walk Metropolis needs O(d) steps per independent sample, MALA O(d^⅓) [41].
 
-## 10. AI Suggested References
+**References for section 9:** MALA [40, 42]; Metropolis–Hastings [43, 44]; Euler–Maruyama [45]; optimal scaling 0.574 and O(d^⅓) [41]; preconditioned / Riemannian MALA [46]; step adaptation [47, 48]. The penalty-adapted mobility M (stiff A/V directions rescaled to κ_ref) is this implementation's own construction.
 
-One representative or original reference per topic, suggested by the AI assistant; the DOIs were checked against Crossref. Numbers are cited in brackets in the text. Refs. 9 and 37 have no DOI.
+## 10. Inversion in a sphere (Alt+I, `--invert`)
+
+The Möbius inversion x' = c + r²(x − c)/|x − c|² with c inside the cell maps the interior to the unbounded region and the exterior (including the lumen of inward fingers) to the new interior: the shape is turned inside out without self-intersection. It is conformal, so for ρ = x − c the principal curvatures become k'ᵢ = (|ρ|²/r²) kᵢ − 2 (ρ·n)/r² (common shift): k'₁ − k'₂ = (|ρ|²/r²)(k₁ − k₂), umbilic points stay umbilic, lines of curvature are preserved, and the Willmore energy ∫(H² − 4K) dA (H = k₁ + k₂) is invariant [50] (conformal invariance of the bending energy of vesicles [49]); with ∫K dA = 4π for a sphere, ∫H² dA is too. Not invariant: A, V, ΔA, the C0 term and the SEN energy (local area scaled by (r/|ρ|)⁴).
+
+Implementation: the image is evaluated on a Gauss–Legendre × uniform grid (2L + 8) × (4L + 8) at the same parameter points and projected onto the real spherical harmonics (l ≥ 1; the l = 0 part, a translation, is dropped). The inversion reverses the orientation: if the volume comes out negative, x → −x (mirror). The parameter sphere is then re-centred by hyperbolic translations T_c(p) = ((1 − |c|²)p − 2(1 − c·p)c)/(1 − 2c·p + |c|²), c = 0.9 × the area-weighted centroid of the parameter points, until the centroid vanishes (Möbius balancing: a conformal parametrisation stays conformal; Möbius normalisation of conformal maps as in [51, 52]), X'(q) = X(T⁻¹(q)), projected again, and scaled to the original area. C0 → −C0 (orientation), Area and Volume targets = the values before. Centre: medial points from the shrinking-ball estimate [53] r_i = min_j |x_i − x_j|²/(2 n_i·(x_i − x_j)) (centre x_i − r_i n_i); default the one with r ≥ r_max/4 that minimises the area-weighted variance of log|x − c| (least distortion), or the largest ball.
+
+St26 (L = 28, 8 inward fingers): ∫H² changes by +10 % (projection at L = 28), Ws rises from 30 aJ to 2·10⁵ aJ (3·10⁶ without the Möbius re-centring); the image is a starting shape for minimisation, not a minimum. Fingers far from c become small (scale r²/|ρ|²), and the basis truncation shows as ripples where the image is finely detailed.
+
+**References for section 10:** conformal invariance of the Willmore / bending energy [49, 50]; Möbius normalisation [51, 52]; shrinking-ball medial axis [53]. The least-distortion choice of the centre and the stored-coefficient involution are this implementation's own.
+
+## 11. Low-eigenvalue modes (Alt+N)
+
+The modes solve H_L v = μ W v on the tangent space T = {v : J v = 0} of the constraints (Area, Volume, and C when it is held), with the three rigid rotations (generators of the l = 1 rotation) added to J; H_L is the Hessian of the Lagrangian E − λ·Q with the multipliers of the Sobolev projection, W = S⁻¹ the metric of the active Sobolev weights. The operator v ↦ P S H_L v (P: W-orthogonal projection onto T) is self-adjoint in the W inner product, so Lanczos [54] in that inner product (full re-orthogonalisation [55], up to 90 steps, one exact Hessian-vector product each, hvp.rs) gives the lowest Ritz pairs; eigenvalues of the tridiagonal matrix by cyclic Jacobi [56]. Residual: β_m |y_m| / (|μ| + ‖T‖). Checked on L12-stomatoflip (test modes.rs): Rayleigh quotients with fresh products equal μ to all printed digits, dA·v and dV·v vanish to 1e-16, μ > 0 at the minimum, the axisymmetric shape gives degenerate pairs.
+
+μ depends on the metric (it is a stiffness per unit W-norm²), the order of the modes and their sign do not. The display evaluates the displacement X(v) on the display mesh (X is linear in the coefficients), normalised to a largest displacement of 1; the normal part Σ(δX·n)² / Σ|δX|² separates shape modes from tangential (material) ones, which cost only shear energy and are among the softest.
+
+**References for section 11:** Lanczos [54]; re-orthogonalisation and Ritz residual bounds [55]; Jacobi eigenvalue method [56]; Hessian-vector products as in section 5.4 [24, 26].
+
+## 12. Saddles and neighbouring minima along a mode (Alt+Shift+N, `--mode-string`) — EXPERIMENTAL
+
+From a minimum x₀ and a chosen low mode v (section 11), in each direction ±v:
+
+1. **Activation** (as the activation–relaxation technique, ART [57], and ART nouveau with Lanczos mode tracking [58]): x = x₀ ± 2h v, then per iteration the followed mode is re-identified at x (30 Lanczos steps started from the previous v; the Ritz vector of largest |⟨y, v⟩_W|, accepted above 0.7, else v is kept with its Rayleigh quotient), and while its eigenvalue μ > 0: a fixed step h along v and 5 Barzilai–Borwein steps on the gradient perpendicular to v with line search (h = 0.01 |x₀|_W).
+2. **Convergence to the saddle** once μ < 0 (eigenvector following [60]): the Newton step −(g·v)/μ along v (capped at h), then the perpendicular descent; stop at |Gp| < 1e-5 with μ < 0.
+3. **Descent** into the next minimum: x_s ± 3h v, PRSD_BB blocks until |Gp| < 1e-3, then exact Newton steps. A minimum within 2 % of |x₀|_W of x₀ (after the optimal rotation) counts as falling back.
+
+The two directions run in parallel. Then a string through min₋ … saddle₋ … x₀ … saddle₊ … min₊: each part (climb, descent per side) resampled at equal W arc length with images in proportion to its length (at least 4), and relaxed by the string method (section 6) with **multi-climbing** (an extension of the climbing image [33] and climbing string [36] to several maxima, not taken from a published implementation): every interior energy maximum is a climbing image (parabola step along the path, perpendicular relaxation, fixed in the reparametrisation, which spaces the others equally between the fixed images), converged when the largest |Gp| of the climbing images is below G. Also `--string-climb multi` for ordinary strings.
+
+Dimer steps [59] (the gradient component along the mode reversed) were tried for the activation and dropped: the followed mode drifted continuously into soft tangential (material) modes without a barrier. Test (mode_search.rs): from the image next to the barrier of a short L12 string the search reaches the saddle (μ = −0.0915, |Gp| 1e-5, 61 iterations) and the descent one of the two end minima.
+
+**References for section 12:** ART / ART nouveau [57, 58]; dimer method [59]; eigenvector following [60]; climbing image / climbing string [33, 36]; string method [27, 28]; energy landscapes, networks of minima and saddles (for `--explore`) [61, 62, 63].
+
+## 13. Parameters for a given shape (Alt+F, `--fit-params`) — EXPERIMENTAL
+
+At a fixed shape X the energy is linear in the moduli: E = K_b W₁ − K_b C0 C + ½ K_b C0² A + K_ADE C²/A + Ka S_a + μ S_μ (W₁ the bending integral without C0; S_a, S_μ the area-stretch and shear integrals with the fixed coefficients a2…a4, b0…b2). Its gradient is g = K_b g_b + x₀ g_C0 + x₁ g_ADE + x₂ g_Ka + x₃ g_μ with x = (K_b C0, K_ADE, Ka, μ); each g is an evaluation with only that modulus set (the C0² A term is a multiple of ∇A and falls into the area multiplier). X is an equilibrium when the projection P g = S (g − Jᵀλ) onto the tangent space of the Area / Volume constraints vanishes. With K_b fixed (it sets the energy scale) the free subset of x minimising ‖P g‖_W² solves a small normal system (linear least squares [64]) (Gram matrix of the projected gradients in the W inner product); every subset is computed, the others at their present values; rows with a negative modulus are infeasible.
+
+**Identifiability.** ∇(C²/A) = (2C/A) ∇C − (C²/A²) ∇A, so after the projection g_ADE and g_C0 are both multiples of P∇C: correlation −1. A single shape determines only the combination K_b C0 − 2 K_ADE C/A, i.e. C0_eff = C0 − 2 (K_ADE/K_b) C/A; C0 is fitted at the given K_ADE. Ka and μ are separable (correlation −0.74 on the L12 minimum). Test (fit_params.rs): the L12 minimum (C0 = −2, Ka = 5, μ = 2.5) with C0 = 0, Ka = 3, μ = 4 set: the fit returns −2.00000, 5.00000, 2.50000 with |Gp| 0.5 → 1e-14; with K_ADE 0.5 instead of 0.2 the fitted C0 changes (−2 → −0.267), C0_eff (−3.15543) does not.
+
+Caveats for measured shapes: the residual is judged against the noise of the shape at degree L; Ws depends on the (unknown) material parametrisation — a conformal one is an assumption; a stationary point is a minimum only if the constrained Hessian is positive (Alt+N after applying).
+
+**References for section 13:** linear least squares [64]; the C0 / K_ADE degeneracy follows from the ADE form [2].
+
+## 14. Relation to the ADE model (Miao et al. 1994; Lim, Wortis & Mukhopadhyay 2002)
+
+The bending part of the model is the area-difference-elasticity (ADE) model with the preferred area difference set to zero and the spontaneous curvature C0 as the shape parameter:
+
+E = K_b/2 ∫(k₁ + k₂ − C0)² dA + K_ADE C²/A + W_s,  C = ∫(k₁ + k₂) dA.
+
+The ADE model as used by Lim et al. (with their skeleton energy W_s, which is identical to the one here, see the README) reads
+
+E_ADE = κ_b/2 ∫(k₁ + k₂ − C0′)² dA + κ̄π/(2AD²) (ΔA − ΔA0)² + W_s,  ΔA = D·C,
+
+with D the distance between the neutral surfaces of the two leaflets. Expanded, both are κ/2 ∫(k₁ + k₂)² dA + (quadratic in C) − (linear in C) + (terms in A only). At fixed area (a constraint here and there) they are the same functional up to a constant, i.e. with the same shapes, stabilities, modes and barriers, if and only if
+
+- K_b = κ_b,
+- K_ADE = κ̄π/2 (Lim et al.: κ̄/κ_b = 2/π, so K_ADE = κ_b = 0.2 aJ, the standard value),
+- K_b·C0 = κ_b·C0′ + κ̄π·ΔA0/(A·D).
+
+Only the combination in the last line is determined by the shapes (also seen in the parameter fit, section 13: C0 and K_ADE act along the same direction). Ways to express it:
+
+1. **Lim et al.'s effective relaxed area difference** Δā0 = ΔA0/A + κ_b·D·C0′/(πκ̄) (their figures, in %). Inserting the conditions above:
+
+   **C0 = (πκ̄ / (κ_b·D)) · Δā0 = (2 K_ADE / (K_b·D)) · Δā0**,  Δā0 = K_b·D·C0 / (2 K_ADE);
+
+   with κ̄/κ_b = 2/π: Δā0 = D·C0/2. This conversion needs D, which the model does not contain and which is not fixed by the shapes; a value of D is an assumption made only for comparisons.
+
+2. **D-free: the preferred integrated curvature.** Completing the square, K_ADE C²/A − K_b C0 C = (K_ADE/A)(C − C_pref)² + const with
+
+   **C_pref = K_b·C0·A / (2 K_ADE)**  (= ΔA0,eff / D; µm).
+
+   In the reduced variables of Miao et al. (sphere: 1), the shape's area difference and the preferred one are
+
+   **Δa = C / (8π R_A),  Δa0 = C_pref / (8π R_A) = K_b·C0·A / (16π K_ADE R_A),**  R_A = (A/4π)^½,
+
+   both without D. For A = 140 µm² (R_A = 3.3378 µm, 8πR_A = 83.888 µm) and K_ADE = K_b: Δa0 = 0.8344·C0 (C0 in µm⁻¹). Conversely C0 = 2 K_ADE · 8π R_A · Δa0 / (K_b A) = Δa0 / 0.8344.
+
+A model C0 can therefore be placed on the Δa0 axis of Miao et al. without assumptions, and on Lim et al.'s Δā0 axis only with an assumed D (Δā0 = Δa0 · 8π D R_A / A = Δa0 · 2D/R_A). The constant energy offset between the two forms (terms in A, C0 and ΔA0 only) shifts reported energies and the area multiplier, not energy differences between shapes.
+
+**References for section 14:** ADE model [2]; RBC shapes with ADE and shear network [3]; Helfrich energy [1].
+
+## 15. AI Suggested References
+
+One representative or original reference per topic, suggested by the AI assistant. Numbers are cited in brackets in the text and in the "References for section …" line at the end of each section. Refs. 1–39 and those marked ✓ were checked against Crossref (DOI, authors, title, volume, pages). Refs. marked **†** are from the assistant's training data and were **not** checked against Crossref: **check them manually** before citing. Refs. 9, 37, 50 and 56 have no DOI.
 
 **Model and representation**
 
@@ -387,3 +483,47 @@ One representative or original reference per topic, suggested by the AI assistan
 37. **Successive parabolic interpolation.** R. P. Brent: *Algorithms for Minimization without Derivatives*. Prentice-Hall (1973).
 38. **Barrier crossing rates (kT scale).** H. A. Kramers: Brownian motion in a field of force and the diffusion model of chemical reactions. *Physica* 7, 284–304 (1940). doi:[10.1016/S0031-8914(40)90098-2](https://doi.org/10.1016/S0031-8914(40)90098-2)
 39. **Hutchinson estimator (diagonal of the Hessian for the weights).** M. F. Hutchinson: A stochastic estimator of the trace of the influence matrix for Laplacian smoothing splines. *Commun. Stat. Simul. Comput.* 18, 1059–1076 (1989). doi:[10.1080/03610918908812806](https://doi.org/10.1080/03610918908812806)
+
+**Langevin dynamics and MALA (section 9)**
+
+40. ✓ **MALA, convergence of Langevin discretisations.** G. O. Roberts, R. L. Tweedie: Exponential convergence of Langevin distributions and their discrete approximations. *Bernoulli* 2, 341–363 (1996). doi:[10.2307/3318418](https://doi.org/10.2307/3318418)
+41. ✓ **Optimal scaling of MALA (acceptance 0.574, O(d^⅓)).** G. O. Roberts, J. S. Rosenthal: Optimal scaling of discrete approximations to Langevin diffusions. *J. R. Stat. Soc. B* 60, 255–268 (1998). doi:[10.1111/1467-9868.00123](https://doi.org/10.1111/1467-9868.00123)
+42. ✓ **Smart Monte Carlo (Langevin proposal with acceptance test).** P. J. Rossky, J. D. Doll, H. L. Friedman: Brownian dynamics as smart Monte Carlo simulation. *J. Chem. Phys.* 69, 4628–4633 (1978). doi:[10.1063/1.436415](https://doi.org/10.1063/1.436415)
+43. ✓ **Metropolis algorithm.** N. Metropolis, A. W. Rosenbluth, M. N. Rosenbluth, A. H. Teller, E. Teller: Equation of state calculations by fast computing machines. *J. Chem. Phys.* 21, 1087–1092 (1953). doi:[10.1063/1.1699114](https://doi.org/10.1063/1.1699114)
+44. † **Metropolis–Hastings (asymmetric proposals).** W. K. Hastings: Monte Carlo sampling methods using Markov chains and their applications. *Biometrika* 57, 97–109 (1970). doi:[10.1093/biomet/57.1.97](https://doi.org/10.1093/biomet/57.1.97)
+45. † **Euler–Maruyama scheme.** P. E. Kloeden, E. Platen: *Numerical Solution of Stochastic Differential Equations*. Springer (1992). doi:[10.1007/978-3-662-12616-5](https://doi.org/10.1007/978-3-662-12616-5)
+46. † **Preconditioned / Riemannian MALA.** M. Girolami, B. Calderhead: Riemann manifold Langevin and Hamiltonian Monte Carlo methods. *J. R. Stat. Soc. B* 73, 123–214 (2011). doi:[10.1111/j.1467-9868.2010.00765.x](https://doi.org/10.1111/j.1467-9868.2010.00765.x)
+47. ✓ **Adaptive MCMC (stochastic-approximation step adaptation).** C. Andrieu, J. Thoms: A tutorial on adaptive MCMC. *Stat. Comput.* 18, 343–373 (2008). doi:[10.1007/s11222-008-9110-y](https://doi.org/10.1007/s11222-008-9110-y)
+48. ✓ **Adaptive MALA.** Y. F. Atchadé: An adaptive version for the Metropolis adjusted Langevin algorithm with a truncated drift. *Methodol. Comput. Appl. Probab.* 8, 235–254 (2006). doi:[10.1007/s11009-006-8550-0](https://doi.org/10.1007/s11009-006-8550-0)
+
+**Inversion (section 10)**
+
+49. † **Conformal invariance of vesicle bending energy.** F. Jülicher, U. Seifert, R. Lipowsky: Conformal degeneracy and conformal diffusion of vesicles. *Phys. Rev. Lett.* 71, 452–455 (1993). doi:[10.1103/PhysRevLett.71.452](https://doi.org/10.1103/PhysRevLett.71.452)
+50. † **Conformal invariance of the Willmore energy.** J. H. White: A global invariant of conformal mappings in space. *Proc. Amer. Math. Soc.* 38, 162–164 (1973).
+51. † **Möbius normalisation of discrete conformal maps.** B. Springborn, P. Schröder, U. Pinkall: Conformal equivalence of triangle meshes. *ACM Trans. Graph.* 27(3), 77 (2008). doi:[10.1145/1360612.1360676](https://doi.org/10.1145/1360612.1360676)
+52. † **Möbius centring of spherical parametrisations.** A. Baden, K. Crane, M. Kazhdan: Möbius registration. *Comput. Graph. Forum* 37(5), 211–220 (2018). doi:[10.1111/cgf.13503](https://doi.org/10.1111/cgf.13503)
+53. † **Shrinking-ball medial axis.** J. Ma, S. W. Bae, S. Choi: 3D medial axis point approximation using nearest neighbors and the normal field. *Visual Comput.* 28, 7–19 (2012). doi:[10.1007/s00371-011-0594-7](https://doi.org/10.1007/s00371-011-0594-7)
+
+**Eigenmodes (section 11)**
+
+54. † **Lanczos method.** C. Lanczos: An iteration method for the solution of the eigenvalue problem of linear differential and integral operators. *J. Res. Natl. Bur. Stand.* 45, 255–282 (1950). doi:[10.6028/jres.045.026](https://doi.org/10.6028/jres.045.026)
+55. † **Lanczos with re-orthogonalisation, Ritz residuals.** B. N. Parlett: *The Symmetric Eigenvalue Problem*. SIAM Classics (1998). doi:[10.1137/1.9781611971163](https://doi.org/10.1137/1.9781611971163)
+56. † **Jacobi eigenvalue method (textbook).** G. H. Golub, C. F. Van Loan: *Matrix Computations*, 4th ed., Johns Hopkins University Press (2013), section 8.5.
+
+**Saddles and landscapes (section 12)**
+
+57. ✓ **Activation–relaxation technique (ART).** G. T. Barkema, N. Mousseau: Event-based relaxation of continuous disordered systems. *Phys. Rev. Lett.* 77, 4358–4361 (1996). doi:[10.1103/PhysRevLett.77.4358](https://doi.org/10.1103/PhysRevLett.77.4358)
+58. † **ART nouveau (Lanczos for the lowest mode).** R. Malek, N. Mousseau: Dynamics of Lennard-Jones clusters: a characterization of the activation-relaxation technique. *Phys. Rev. E* 62, 7723–7728 (2000). doi:[10.1103/PhysRevE.62.7723](https://doi.org/10.1103/PhysRevE.62.7723)
+59. † **Dimer method.** G. Henkelman, H. Jónsson: A dimer method for finding saddle points on high dimensional potential surfaces using only first derivatives. *J. Chem. Phys.* 111, 7010–7022 (1999). doi:[10.1063/1.480097](https://doi.org/10.1063/1.480097)
+60. † **Eigenvector following.** C. J. Cerjan, W. H. Miller: On finding transition states. *J. Chem. Phys.* 75, 2800–2806 (1981). doi:[10.1063/1.442352](https://doi.org/10.1063/1.442352)
+61. † **Energy landscapes (minima, saddles, connectivity).** D. J. Wales: *Energy Landscapes*. Cambridge University Press (2003). doi:[10.1017/CBO9780511721724](https://doi.org/10.1017/CBO9780511721724)
+62. † **Discrete path sampling (database of minima and transition states).** D. J. Wales: Discrete path sampling. *Mol. Phys.* 100, 3285–3305 (2002). doi:[10.1080/00268970210162691](https://doi.org/10.1080/00268970210162691)
+63. † **Disconnectivity graphs.** O. M. Becker, M. Karplus: The topology of multidimensional potential energy surfaces: theory and application to peptide structure and kinetics. *J. Chem. Phys.* 106, 1495–1517 (1997). doi:[10.1063/1.473299](https://doi.org/10.1063/1.473299)
+
+**Least squares, precision, quadrature (sections 2, 8, 13)**
+
+64. † **Linear least squares.** C. L. Lawson, R. J. Hanson: *Solving Least Squares Problems*. SIAM Classics (1995). doi:[10.1137/1.9781611971217](https://doi.org/10.1137/1.9781611971217)
+65. † **Floating-point error analysis, summation.** N. J. Higham: *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM (2002). doi:[10.1137/1.9780898718027](https://doi.org/10.1137/1.9780898718027)
+66. † **Mixed-precision methods.** A. Abdelfattah et al.: A survey of numerical linear algebra methods utilizing mixed-precision arithmetic. *Int. J. High Perform. Comput. Appl.* 35, 344–369 (2021). doi:[10.1177/10943420211003313](https://doi.org/10.1177/10943420211003313)
+67. † **Rotation of real spherical harmonics.** D. Pinchon, P. E. Hoggan: Rotation matrices for real spherical harmonics: general rotations of atomic orbitals in space-fixed axes. *J. Phys. A* 40, 1597–1610 (2007). doi:[10.1088/1751-8113/40/7/011](https://doi.org/10.1088/1751-8113/40/7/011)
+68. † **Fibonacci grid on the sphere.** Á. González: Measurement of areas on a sphere using Fibonacci and latitude–longitude lattices. *Math. Geosci.* 42, 49–64 (2010). doi:[10.1007/s11004-009-9257-x](https://doi.org/10.1007/s11004-009-9257-x)

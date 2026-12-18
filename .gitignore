@@ -20,3 +20,6 @@ samples/S60.qs2
 samples/S28f.qs2
 samples/S90f.qs2
 samples/S60f.qs2
+
+# AppImage build tools (downloaded, see source/tools/build-appimage.sh)
+source/tools/appimage/

@@ -401,6 +401,8 @@ pub struct GradNorms {
 pub struct ShapeEval {
     pub x: Vec<[f32; 3]>,
     pub h: Vec<f32>,
+    /// Gaussian curvature K = k1 k2 per point (k1 + k2 = h)
+    pub kg: Vec<f32>,
     pub alpha: Vec<f32>,
     pub beta: Vec<f32>,
     pub energy: Energy,
@@ -568,6 +570,7 @@ unsafe fn points_avx2<T: TabVal>(m: &Model, lo: usize, hi: usize, tab: Option<&[
 struct Part {
     x: Vec<[f32; 3]>,
     h: Vec<f32>,
+    kg: Vec<f32>,
     al: Vec<f32>,
     be: Vec<f32>,
     sums: [f64; 5], // area, volume, curv, h2bc, ws
@@ -666,6 +669,13 @@ pub(crate) fn par_chunks<R: Send>(n: usize, f: impl Fn(usize, usize) -> R + Sync
 }
 
 impl Model {
+    /// use the basis tables of `other` when basis and grid points are the same (the tables depend on nothing else)
+    pub(crate) fn share_tables(&mut self, other: &Model) {
+        if self.basis.l_max == other.basis.l_max && self.basis.pointsym == other.basis.pointsym && self.grid.u == other.grid.u && self.grid.v == other.grid.v {
+            self.tables = other.tables.clone();
+        }
+    }
+
     pub fn new(basis: Basis, grid: Grid, par: Params, aref: [[f64; 3]; 3]) -> Model {
         let b1 = Basis::new(1, false);
         let mut w = b1.work();
@@ -778,6 +788,7 @@ impl Model {
             h: Vec::with_capacity(hi.saturating_sub(lo)),
             al: Vec::with_capacity(hi.saturating_sub(lo)),
             be: Vec::with_capacity(hi.saturating_sub(lo)),
+            kg: Vec::with_capacity(hi.saturating_sub(lo)),
             sums: [0.0; 5],
             g: if with_grad { vec![0.0; 5 * 3 * ai] } else { Vec::new() },
         };
@@ -830,6 +841,7 @@ impl Model {
                             p.sums[4] += wk * (0.5 * par.ka * (par.a2 * al * al + par.a3 * al.powi(3) + par.a4 * al.powi(4)) * r.da + par.mu * ((par.b0 + par.b1 * al) * be + par.b2 * be * be) * r.da);
                             p.x.push([x[0] as f32, x[1] as f32, x[2] as f32]);
                             p.h.push((curv * inn) as f32);
+                            p.kg.push(((l2 * nn2 - m2 * m2) * inn * inn) as f32);
                             p.al.push(al as f32);
                             p.be.push(be as f32);
                             if with_grad {
@@ -915,6 +927,7 @@ impl Model {
         for p in parts {
             ev.x.extend(p.x);
             ev.h.extend(p.h);
+            ev.kg.extend(p.kg);
             ev.alpha.extend(p.al);
             ev.beta.extend(p.be);
             for i in 0..5 {

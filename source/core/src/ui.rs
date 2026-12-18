@@ -231,6 +231,45 @@ impl Resp {
 // ------------------------------------------------------------------------------------------------
 // state
 
+/// one computed mode for the display (Alt+N)
+pub struct ModeShow {
+    pub mu: f64,
+    pub resid: f64,
+    /// displacement at the display-mesh vertices, scaled to a largest displacement of 1
+    pub dx: Vec<[f32; 3]>,
+    /// vertex colours: normal component of the displacement (red outward, blue inward)
+    pub cols: Vec<[f32; 3]>,
+    /// share of the normal component in the squared displacement (0: tangential / material, 1: pure shape change)
+    pub normal_frac: f64,
+    /// the mode in coefficient space (W-normalised)
+    pub v: Vec<f64>,
+}
+
+/// live data of a mode string (Alt+Shift+N) for the plot panel
+#[derive(Default)]
+pub struct ModeLive {
+    /// points of the two searches: [distance, E (aJ), mu, phase] (see string::SearchObs)
+    pub minus: Vec<[f64; 4]>,
+    pub plus: Vec<[f64; 4]>,
+    /// the string stage: (arc length, E/Es, climbing images, iterations)
+    pub string: Option<(Vec<f64>, Vec<f64>, Vec<usize>, usize)>,
+}
+
+/// Alt+N: low-eigenvalue modes of the current member
+pub struct ModeState {
+    pub member: usize,
+    /// None while computing; Some(Err) on failure
+    pub result: Arc<Mutex<Option<Result<Vec<ModeShow>, String>>>>,
+    pub progress: Arc<Mutex<String>>,
+    pub cancel: Arc<AtomicBool>,
+    pub idx: usize,
+    pub phase: f64,
+    pub arrows: bool,
+    /// Alt+Shift+N: the mode string being computed (mode number, result)
+    pub job: Option<(usize, Arc<Mutex<Option<Result<(Doc, String), String>>>>)>,
+    pub live: Arc<Mutex<ModeLive>>,
+}
+
 pub struct View {
     pub doc: Option<Arc<Doc>>,
     pub error: Option<String>,
@@ -275,8 +314,6 @@ pub struct View {
     pub plot_frac: f32,
     /// Alt+Z: pole-to-pole axis of the parametrisation, 1.2 times the z-range of the shape long
     pub show_axis: bool,
-    /// computing time of this session's steps per member, as last seen (the session is locked during a step)
-    elapsed_cache: std::collections::HashMap<usize, f64>,
     /// member being minimised and start of its current step (for the running time counter)
     min_job: Option<usize>,
     step_t0: Instant,
@@ -311,8 +348,6 @@ pub struct View {
     scatter_member: Arc<Vec<u32>>,
     /// a GIF sweep or its dry run is shown: the scatter plot shows only the current member (axes of all)
     sweeping: bool,
-    /// elapsed minimisation time of the current member (plot footer "temt") and of all members ("TEMT"), seconds
-    temt: (f64, f64),
     /// Del pressed once: member waiting for the confirming second Del
     pending_delete: Option<usize>,
     /// spicule tracks drawn on the surface (Q on, q off); over the minimisation steps of the current shape, or
@@ -328,6 +363,10 @@ pub struct View {
     uv_net: [[f64; 3]; 3],
     /// Ctrl+D: the plot panel shows the gradient spectrum per degree l of the current member
     pub show_spectrum: bool,
+    /// Alt+N: mode display of the current member
+    modes: Option<ModeState>,
+    /// Alt+F: the last parameter fit (Alt+Shift+F applies its best row)
+    last_fit: Option<crate::ParamFit>,
     /// (key, sobolev, unweighted, |Gp|) of the spectrum shown
     spectrum_cache: Option<(u64, Vec<f64>, Vec<f64>, f64)>,
     /// (key, number of traces, members used, surface polylines)
@@ -346,6 +385,8 @@ pub struct View {
     repeat: Option<u32>,
     /// the current key came with a typed count
     rep_given: bool,
+    /// that count
+    rep_last: u32,
     /// stop a repeated minimisation after the current step (Esc)
     min_cancel: Arc<AtomicBool>,
     /// a string run of the command line shown in this window (Ctrl+O in the terminal, --show)
@@ -388,6 +429,12 @@ impl View {
         let lang_hist0 = lang_hist_of(&doc);
         // a stored string without its images: say so at opening
         let string_note = doc.as_ref().and_then(|d| d.set.as_ref().ok()).and_then(|s| s.info.notes.iter().find(|n| n.starts_with("$StringTrans: a string of")).cloned());
+        // at load only: the total computation time recorded in the file (shown until the next message)
+        let tct_note = doc.as_ref().filter(|d| d.set.is_ok()).map(|d| format!("TCT {} (total computation time recorded in the file)", fmt_hms(d.tct())));
+        let string_note = match (string_note, tct_note) {
+            (Some(a), Some(b)) => Some(format!("{b}; {a}")),
+            (a, b) => a.or(b),
+        };
         let n = doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0);
         View {
             doc,
@@ -425,10 +472,8 @@ impl View {
             prefer_profile: false,
             plot_frac: 0.38,
             show_axis: false,
-            elapsed_cache: std::collections::HashMap::new(),
             min_job: None,
             step_t0: Instant::now(),
-            temt: (0.0, 0.0),
             scatter: false,
             xaxis: 0,
             minus_c0sq: false,
@@ -453,6 +498,8 @@ impl View {
             uv_mode: false,
             uv_net: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             show_spectrum: false,
+            modes: None,
+            last_fit: None,
             spectrum_cache: None,
             tiptrace_cache: None,
             tiptrace_want: 0,
@@ -463,6 +510,7 @@ impl View {
             min_busy: false,
             repeat: None,
             rep_given: false,
+            rep_last: 1,
             min_cancel: Arc::new(AtomicBool::new(false)),
             trace_cache: None,
             message: string_note,
@@ -503,7 +551,296 @@ impl View {
         self.doc.as_ref().map(|d| d.n_shapes()).unwrap_or(0)
     }
     pub fn playing(&self) -> bool {
-        self.playing || self.dry.is_some()
+        self.playing || self.dry.is_some() || self.modes_ready()
+    }
+
+    fn modes_ready(&self) -> bool {
+        self.modes.as_ref().map_or(false, |m| matches!(m.result.lock().unwrap().as_ref(), Some(Ok(v)) if !v.is_empty()))
+    }
+
+    /// number of modes computed for Alt+N
+    pub const N_MODES: usize = 12;
+
+    /// Alt+N: start / stop the mode display of the current member (Alt+Shift+N while on: arrows on / off)
+    fn toggle_modes(&mut self, shift: bool) -> Resp {
+        if shift && self.modes_ready() {
+            return self.start_mode_string();
+        }
+        if let Some(ms) = self.modes.as_mut() {
+            ms.cancel.store(true, Ordering::Relaxed);
+            self.modes = None;
+            self.message = Some("mode display off".into());
+            return Resp::redraw();
+        }
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        let j = self.shape;
+        if j >= d.n_shapes() || self.min_busy {
+            self.message = Some(if self.min_busy { "stop the minimisation first (Esc)".into() } else { "modes belong to the chain members".into() });
+            return Resp::redraw();
+        }
+        let result: Arc<Mutex<Option<Result<Vec<ModeShow>, String>>>> = Arc::new(Mutex::new(None));
+        let progress = Arc::new(Mutex::new("modes: starting".to_string()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (r2, p2, c2) = (result.clone(), progress.clone(), cancel.clone());
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        let label = d.shape_label(j);
+        let (wlab, cfix) = (d.weights_label(), d.fix_c(j));
+        let label2 = label.clone();
+        std::thread::spawn(move || {
+            let label = label2;
+            let _guard = guard;
+            let _work = crate::autosave::Work::new();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let nf2 = nf.clone();
+                let modes = d.low_modes(j, Self::N_MODES, 90, &|k, m| {
+                    *p2.lock().unwrap() = format!("modes: Lanczos {k} / {m} (Hessian-vector products)");
+                    if k % 5 == 0 {
+                        if let Some(f) = &nf2 {
+                            f(Notify::Status);
+                        }
+                    }
+                }, &|| c2.load(Ordering::Relaxed))?;
+                let v0 = d.view(j).ok_or("no geometry")?;
+                let mut out = Vec::new();
+                for m in modes {
+                    let dx = d.mode_field(&m.v).ok_or("no display model")?;
+                    let mx = dx.iter().map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()).fold(0.0f32, f32::max).max(1e-30);
+                    let dx: Vec<[f32; 3]> = dx.iter().map(|p| [p[0] / mx, p[1] / mx, p[2] / mx]).collect();
+                    let dnmax = dx.iter().zip(&v0.normals).map(|(p, nn)| (p[0] * nn[0] + p[1] * nn[1] + p[2] * nn[2]).abs()).fold(0.0f32, f32::max).max(1e-30);
+                    let cols = dx.iter().zip(&v0.normals).map(|(p, nn)| {
+                        let t = ((p[0] * nn[0] + p[1] * nn[1] + p[2] * nn[2]) / dnmax).clamp(-1.0, 1.0);
+                        // diverging: blue (inward) - white - red (outward)
+                        if t >= 0.0 { [0.92 + 0.06 * t, 0.92 - 0.70 * t, 0.92 - 0.75 * t] } else { [0.92 + 0.72 * t, 0.92 + 0.55 * t, 0.92 + 0.02 * t] }
+                    }).collect();
+                    let (mut sn, mut st) = (0.0f64, 0.0f64);
+                    for (p, nn) in dx.iter().zip(&v0.normals) {
+                        let dn = (p[0] * nn[0] + p[1] * nn[1] + p[2] * nn[2]) as f64;
+                        sn += dn * dn;
+                        st += (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64;
+                    }
+                    out.push(ModeShow { mu: m.mu, resid: m.resid, dx, cols, normal_frac: sn / st.max(1e-300), v: m.v.clone() });
+                }
+                Ok::<Vec<ModeShow>, String>(out)
+            }));
+            let r = match res {
+                Ok(r) => r,
+                Err(_) => Err("mode computation failed".to_string()),
+            };
+            match &r {
+                Ok(v) => {
+                    println!("{label}: the {} lowest modes of the constrained Hessian (H_L v = mu W v, weights {}; A, V{} fixed, rotations removed)", v.len(), wlab, if cfix { ", C" } else { "" });
+                    println!("  mode          mu   normal %   residual");
+                    for (k, m) in v.iter().enumerate() {
+                        println!("  {:>4}  {:>12.5e}   {:>7.1}    {:.1e}", k + 1, m.mu, 100.0 * m.normal_frac, m.resid);
+                    }
+                }
+                Err(e) => println!("{label}: modes not computed: {e}"),
+            }
+            *r2.lock().unwrap() = Some(r);
+            if let Some(f) = &nf {
+                f(Notify::Status);
+            }
+        });
+        self.modes = Some(ModeState { member: j, result, progress, cancel, idx: 0, phase: 0.0, arrows: true, job: None, live: Arc::new(Mutex::new(ModeLive::default())) });
+        self.message = Some(format!("{label}: computing the {} lowest modes of the constrained Hessian \u{2026} (Alt+N: stop)", Self::N_MODES));
+        Resp::redraw()
+    }
+
+    /// Alt+F: fit C0, Ka, mu (K_ADE, or C0_eff) so that the present shape of the member is closest to an
+    /// equilibrium (Doc::fit_parameters; table on the terminal). Alt+Shift+F: apply the best row of the last fit
+    /// (moduli for the whole chain, C0 for the member); then N relaxes and Alt+N checks the stability.
+    fn fit_params(&mut self, apply: bool) -> Resp {
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("stop the minimisation first (Esc)".into());
+            return Resp::redraw();
+        }
+        let j = self.shape;
+        if apply {
+            let Some(f) = self.last_fit.clone().filter(|f| f.member == j) else {
+                self.message = Some("Alt+F first (a fit of this member)".into());
+                return Resp::redraw();
+            };
+            let r = &f.rows[f.best];
+            let s = d.set.as_ref().ok();
+            let coefs = s.map(|s| Doc::ref_coefs(&s.aref)).unwrap_or([0.0; 3]);
+            let nd = match d.with_params(r.moduli, coefs) {
+                Ok(nd) => Arc::new(nd),
+                Err(e) if e == "nothing changed" => d.clone(),
+                Err(e) => {
+                    self.message = Some(format!("not applied: {e}"));
+                    return Resp::redraw();
+                }
+            };
+            let note = nd.set_c0(j, r.c0).map(|n| n).unwrap_or_else(|e| format!(" (C0 not set: {e})"));
+            if !Arc::ptr_eq(&nd, &d) {
+                let (sh, mn) = (self.shape, self.main);
+                self.swap_doc(nd);
+                self.shape = sh;
+                self.main = mn;
+            }
+            self.message = Some(format!(
+                "{EXPERIMENTAL} applied the fit ({} free): C0 {}, K_ADE {}, Ka {}, mu {} (C0_eff {}){note} \u{2013} N relaxes, Alt+N shows the stability",
+                r.free.join(","),
+                crate::rser::fmt_g((r.c0 * 1e6).round() / 1e6),
+                crate::rser::fmt_g((r.moduli[1] * 1e6).round() / 1e6),
+                crate::rser::fmt_g((r.moduli[2] * 1e6).round() / 1e6),
+                crate::rser::fmt_g((r.moduli[3] * 1e6).round() / 1e6),
+                crate::rser::fmt_g((r.c0_eff * 1e6).round() / 1e6)
+            ));
+            println!("{}", self.message.as_deref().unwrap_or(""));
+            self.refresh_trace();
+            self.ensure_grad();
+            return Resp { redraw: true, title: true, ..Default::default() };
+        }
+        match d.fit_parameters(j) {
+            Ok(f) => {
+                println!("{}: {}", d.shape_label(j), f.table());
+                let r = &f.rows[f.best];
+                self.message = Some(format!(
+                    "{EXPERIMENTAL} fit ({} free): C0 {}, Ka {}, mu {} at K_ADE {} (C0_eff {}): |Gp| {:.2e} (now {:.2e}) \u{2013} table on the terminal; Alt+Shift+F applies",
+                    r.free.join(","),
+                    crate::rser::fmt_g((r.c0 * 1e5).round() / 1e5),
+                    crate::rser::fmt_g((r.moduli[2] * 1e5).round() / 1e5),
+                    crate::rser::fmt_g((r.moduli[3] * 1e5).round() / 1e5),
+                    crate::rser::fmt_g(r.moduli[1]),
+                    crate::rser::fmt_g((r.c0_eff * 1e5).round() / 1e5),
+                    r.gp,
+                    f.gp_now
+                ));
+                self.last_fit = Some(f);
+            }
+            Err(e) => self.message = Some(format!("{EXPERIMENTAL} no fit: {e}")),
+        }
+        Resp::redraw()
+    }
+
+    /// number of images of a mode string besides the start member (Alt+Shift+N, typed count: other number)
+    pub const MODE_STRING_IMAGES: usize = 62;
+
+    /// Alt+Shift+N in the mode display: saddles and minima along the selected mode in both directions and the string
+    /// through them (Doc::mode_string), in the background; saved as <file>-mode-N-string.qs2 and opened
+    fn start_mode_string(&mut self) -> Resp {
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        let Some(ms) = self.modes.as_mut() else { return Resp::none() };
+        if ms.job.is_some() {
+            return Resp::none();
+        }
+        let v = match ms.result.lock().unwrap().as_ref() {
+            Some(Ok(list)) => list.get(ms.idx).map(|m| m.v.clone()),
+            _ => None,
+        };
+        let Some(v) = v else { return Resp::none() };
+        let (j, k) = (ms.member, ms.idx + 1);
+        let nimg = if self.rep_given { (self.rep_last as usize).max(8) } else { Self::MODE_STRING_IMAGES };
+        let res: Arc<Mutex<Option<Result<(Doc, String), String>>>> = Arc::new(Mutex::new(None));
+        let (r2, p2, c2) = (res.clone(), ms.progress.clone(), ms.cancel.clone());
+        *ms.live.lock().unwrap() = ModeLive::default();
+        let (l1, l2) = (ms.live.clone(), ms.live.clone());
+        ms.job = Some((k, res));
+        let nf = self.notifier.clone();
+        let guard = BusyGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let _work = crate::autosave::Work::new();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let nf2 = nf.clone();
+                let tick = std::sync::atomic::AtomicUsize::new(0);
+                d.mode_string(j, &v, k, nimg, 50, &crate::string::SearchOpts::default(), &|m| {
+                    *p2.lock().unwrap() = m.to_string();
+                    if tick.fetch_add(1, Ordering::Relaxed) % 10 == 0 {
+                        if let Some(f) = &nf2 {
+                            f(Notify::Status);
+                        }
+                    }
+                }, &|| c2.load(Ordering::Relaxed), &|side, p| {
+                    let mut g = l1.lock().unwrap();
+                    if side < 0 { g.minus.push(p) } else { g.plus.push(p) }
+                }, &|r| {
+                    l2.lock().unwrap().string = Some((r.s.clone(), r.e_es.clone(), r.climbs.clone(), r.iterations));
+                })
+            }))
+            .unwrap_or_else(|_| Err("the mode string failed".into()));
+            *r2.lock().unwrap() = Some(r);
+            if let Some(f) = &nf {
+                f(Notify::Status);
+            }
+        });
+        println!("{EXPERIMENTAL} mode {k}: searching the saddles and minima in both directions, then the string with {nimg} images \u{2026} (Alt+N: stop)");
+        self.message = None;
+        Resp::redraw()
+    }
+
+    /// a finished mode string: saved next to the file and opened
+    fn finish_mode_string(&mut self) -> Option<Resp> {
+        let (k, res) = self.modes.as_ref()?.job.clone()?;
+        let r = res.lock().unwrap().take()?;
+        self.modes = None;
+        match r {
+            Ok((nd, rep)) => {
+                println!("{rep}");
+                let base = self.path.clone().unwrap_or_else(|| PathBuf::from(&nd.name));
+                let out = crate::mode_string_path(&base, k, nd.object_ext());
+                let saved = match nd.save_object(&out) {
+                    Ok(_) => format!("saved {}", out.display()),
+                    Err(e) => format!("not saved: {e}"),
+                };
+                println!("{saved}");
+                self.swap_doc(Arc::new(nd));
+                self.shape = 0;
+                self.main = 0;
+                self.show_profile = true;
+                self.message = Some(format!("{EXPERIMENTAL} mode string: {} \u{2013} {saved}", rep.replace('\n', " ")));
+                self.refresh_trace();
+            }
+            Err(e) => {
+                println!("mode string: {e}");
+                self.message = Some(format!("{EXPERIMENTAL} mode string: {e}"));
+            }
+        }
+        Some(Resp { redraw: true, title: true, ..Default::default() })
+    }
+
+    /// the present frame of the mode display: (displacement, colours, sin(phase), arrows)
+    fn mode_frame(&self) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, f32, bool)> {
+        let ms = self.modes.as_ref()?;
+        // during a mode string the plot panel shows the energy profile instead
+        if ms.member != self.shape || self.sweeping || ms.job.is_some() {
+            return None;
+        }
+        let r = ms.result.lock().unwrap();
+        let v = r.as_ref()?.as_ref().ok()?;
+        let m = v.get(ms.idx)?;
+        Some((m.dx.clone(), m.cols.clone(), ms.phase.sin() as f32, ms.arrows))
+    }
+
+    /// the info line of the mode display
+    fn mode_line(&self) -> Option<String> {
+        let ms = self.modes.as_ref()?;
+        let r = ms.result.lock().unwrap();
+        Some(match r.as_ref() {
+            None => ms.progress.lock().unwrap().clone(),
+            Some(Err(e)) => format!("modes: {e}"),
+            Some(Ok(v)) if v.is_empty() => "modes: none (no free directions)".into(),
+            Some(Ok(_)) if ms.job.is_some() => {
+                // short (the energy profile is in the plot panel): the phase of the two sides or of the string
+                let p = ms.progress.lock().unwrap().clone();
+                let short = |t: &str| -> String {
+                    let t = t.trim();
+                    // without the leading "mode N:" / "mode N string:"
+                    let t = if t.starts_with("mode ") { t.split_once(": ").map_or(t, |x| x.1) } else { t };
+                    let head: String = t.split(", |Gp|").next().unwrap_or(t).split(" (").next().unwrap_or(t).chars().take(48).collect();
+                    head.replace("saddle search ", "")
+                };
+                let parts: Vec<String> = p.split(" |   ").map(short).collect();
+                format!("{EXPERIMENTAL} mode string: {} (Alt+N: stop)", parts.join("  |  "))
+            }
+            Some(Ok(v)) => {
+                let m = &v[ms.idx.min(v.len() - 1)];
+                format!("mode {} / {}: \u{3bc} = {:.4e}, normal part {:.0} %{} (H_L v = \u{3bc} W v; A, V{} fixed, rotations removed) \u{b7} \u{2191}\u{2193} mode \u{b7} Alt+Shift+N string along it \u{b7} Alt+A arrows \u{b7} Alt+N off", ms.idx + 1, v.len(), m.mu, 100.0 * m.normal_frac, if m.resid > 1e-2 { format!(", rough (residual {:.0e})", m.resid) } else { String::new() }, if self.doc.as_ref().map_or(false, |d| d.fix_c(ms.member)) { ", C" } else { "" })
+            }
+        })
     }
     fn reset_view(&mut self) {
         self.theta = self.init_theta;
@@ -657,7 +994,6 @@ impl View {
             Notify::MinStep(j) => {
                 self.step_t0 = Instant::now();
                 if let Some((jj, tr, tips)) = self.min_live.lock().unwrap().take() {
-                    self.elapsed_cache.insert(jj, tr.iter().skip(1).map(|r| r.seconds).sum());
                     if jj == self.shape && j == jj {
                         self.trace_cache = Some((jj, tr));
                         self.tips_cache = tips;
@@ -734,6 +1070,19 @@ impl View {
 
     /// animation step (call every [PLAY_MS] while [View::playing])
     pub fn tick(&mut self) -> Resp {
+        if let Some(r) = self.finish_mode_string() {
+            return r;
+        }
+        if self.modes_ready() && !self.playing && self.dry.is_none() {
+            if self.message.as_deref().map_or(false, |m| m.contains("lowest modes of the constrained Hessian")) {
+                self.message = None;
+            }
+            if let Some(ms) = self.modes.as_mut() {
+                // one oscillation in 1.8 s
+                ms.phase = (ms.phase + 2.0 * std::f64::consts::PI * PLAY_MS as f64 / 1800.0) % (2.0 * std::f64::consts::PI);
+            }
+            return Resp::redraw();
+        }
         if let Some((seq, k, saved)) = self.dry.take() {
             // a trajectory frame shown: its computed data dropped again (long trajectories at high L)
             if let (Some(d), true) = (self.doc.clone(), self.traj_member.is_some()) {
@@ -761,6 +1110,10 @@ impl View {
     // ---- actions ------------------------------------------------------------------------------------
 
     fn set_shape(&mut self, j: isize) -> Resp {
+        // the mode display belongs to one member
+        if let Some(ms) = self.modes.take() {
+            ms.cancel.store(true, Ordering::Relaxed);
+        }
         let n = self.n() as isize;
         if n == 0 {
             return Resp::none();
@@ -939,6 +1292,8 @@ impl View {
         let base = doc.tagged_path(&self.path.clone().unwrap_or_else(|| PathBuf::from(&doc.name)));
         let out = crate::modified_path(&base, doc.object_ext());
         let wnew = doc.weights_new.lock().unwrap().as_ref().map(|w| w.describe());
+        // the quicklook PNG in the file shows the current member
+        doc.ql_member.store(self.shape.min(doc.n_shapes().saturating_sub(1)), Ordering::Relaxed);
         self.message = Some(match doc.save_object(&out) {
             Ok(0) if !doc.restructured() && doc.ref_new => format!("saved {} (standard SEN reference in $ref; no shape was minimised)", out.display()),
             Ok(0) if !doc.restructured() && wnew.is_some() => format!("saved {} (new {} Sobolev weights; no shape was minimised)", out.display(), wnew.unwrap_or_default()),
@@ -980,7 +1335,6 @@ impl View {
                 self.trace_cache = None;
                 self.tips_cache.clear();
                 self.tracks_cache = None;
-                self.elapsed_cache.clear();
                 self.playing = false;
                 let r = self.set_shape(pos as isize);
                 self.start_prefetch();
@@ -1022,7 +1376,6 @@ impl View {
                 self.trace_cache = None;
                 self.tips_cache.clear();
                 self.tracks_cache = None;
-                self.elapsed_cache.clear();
                 self.playing = false;
                 let r = self.set_shape(j as isize + 1);
                 self.start_prefetch();
@@ -1041,31 +1394,6 @@ impl View {
                 Resp::redraw()
             }
         }
-    }
-
-    /// computing time of all finished minimisation steps (recorded in the file and of this session)
-    /// of the current member and of all main members
-    fn elapsed(&mut self, d: &Doc) -> (f64, f64) {
-        let n = d.n_shapes();
-        let mut cur = 0.0;
-        let mut all = 0.0;
-        for j in 0..n {
-            let ses = match d.session_seconds(j) {
-                Some(x) if self.min_job != Some(j) => {
-                    self.elapsed_cache.insert(j, x);
-                    x
-                }
-                Some(x) => x.max(self.elapsed_cache.get(&j).copied().unwrap_or(0.0)),
-                None => self.elapsed_cache.get(&j).copied().unwrap_or(0.0),
-            };
-            // finished steps only: the values change at the end of each step, not while one runs
-            let t = d.stored_seconds(j) + ses;
-            all += t;
-            if j == self.shape {
-                cur = t;
-            }
-        }
-        (cur, all)
     }
 
     /// (H, alpha, beta) of every display-mesh point of all main members whose geometry is computed, normalised to
@@ -1328,7 +1656,6 @@ impl View {
                 self.trace_cache = None;
                 self.tips_cache.clear();
                 self.tracks_cache = None;
-                self.elapsed_cache.clear();
                 self.playing = false;
                 let r = self.set_shape(j.min(n - 2) as isize);
                 self.start_prefetch();
@@ -1516,6 +1843,9 @@ impl View {
                 crate::CMode::Auto => ((if d.fix_c(j) { "C constraint auto (on)" } else { "C constraint auto" }).to_string(), YELLOW),
             });
         }
+        // Sobolev weights (Ctrl+0 … Ctrl+4 numbering): green for the standard power-1 weights
+        let w = d.weights_label();
+        l.push((format!("weights {w}"), if w == "1" { GREEN } else { RED }));
         l.push(("ortho string".to_string(), if crate::string::string_perp() { RED } else { GREEN }));
         l.push(((if crate::geom::precision_mixed() { "mixed precision" } else { "float64" }).to_string(), if crate::geom::precision_mixed() { RED } else { GREEN }));
         l.push(((if d.grid_alt() { "other grid" } else { "stored grid" }).to_string(), if d.grid_alt() { RED } else { GREEN }));
@@ -1689,6 +2019,53 @@ impl View {
                 self.refresh_trace();
             }
             Err(e) => self.message = Some(format!("C target not changed: {e}")),
+        }
+        println!("{}", self.message.as_deref().unwrap_or(""));
+        Resp { redraw: true, title: true, ..Default::default() }
+    }
+
+    /// Alt+I: the current member turned inside out by an inversion in a sphere about the centre of its largest
+    /// inscribed ball (Doc::invert_member); C0 -> -C0, Area / Volume targets = the values before, no C target
+    fn invert_member(&mut self, balanced: bool) -> Resp {
+        let Some(d) = self.doc.clone() else { return Resp::none() };
+        if self.min_busy {
+            self.message = Some("stop the minimisation first (Esc), then invert".into());
+            return Resp::redraw();
+        }
+        let j = self.shape;
+        if j >= d.n_shapes() {
+            return Resp::none();
+        }
+        match d.invert_member_ex(j, None, balanced) {
+            Ok(info) => {
+                let (c, r, av, vred) = (info.centre, info.r, info.targets, info.v_red);
+                let f = |x: f64| crate::rser::fmt_g((x * 1e4).round() / 1e4);
+                let mut msg = if info.back {
+                    format!(
+                        "{}: inverted back (the recorded inversion about ({}, {}, {}), r = {}, undone): C0 \u{2192} {}, reduced volume {}; targets A {}, V {}",
+                        d.shape_label(j), f(c[0]), f(c[1]), f(c[2]), f(r), crate::rser::fmt_g(d.c0(j)), f(vred), crate::rser::fmt_g(av[0]), crate::rser::fmt_g(av[1])
+                    )
+                } else {
+                    format!(
+                        "{}: inverted about ({}, {}, {}), r = {} ({}): C0 \u{2192} {}, reduced volume now {}; targets A {}, V {} \u{2013} minimise (s, S, N) to relax; Alt+I again inverts back, Ctrl+Z restores the shape",
+                        d.shape_label(j), f(c[0]), f(c[1]), f(c[2]), f(r), if balanced { "least distortion; Alt+Shift+I: largest inscribed ball" } else { "largest inscribed ball" }, crate::rser::fmt_g(d.c0(j)), f(vred), crate::rser::fmt_g(av[0]), crate::rser::fmt_g(av[1])
+                    )
+                };
+                match d.with_targets(j, av, None) {
+                    Ok(nd) => {
+                        let (sh, mn) = (self.shape, self.main);
+                        self.swap_doc(Arc::new(nd));
+                        self.shape = sh;
+                        self.main = mn;
+                    }
+                    Err(e) if e == "nothing changed" => {}
+                    Err(e) => msg += &format!(" (targets not set: {e})"),
+                }
+                self.message = Some(msg);
+                self.refresh_trace();
+                self.ensure_grad();
+            }
+            Err(e) => self.message = Some(format!("not inverted: {e}")),
         }
         println!("{}", self.message.as_deref().unwrap_or(""));
         Resp { redraw: true, title: true, ..Default::default() }
@@ -1994,7 +2371,6 @@ impl View {
         self.trace_cache = None;
         self.tips_cache.clear();
         self.tracks_cache = None;
-        self.elapsed_cache.clear();
         self.scatter_cache = None;
         self.playing = false;
         // never wait for a running string (its state is outside the document while it iterates)
@@ -2591,6 +2967,15 @@ impl View {
             self.help_scroll = 0;
             return Resp::redraw();
         }
+        // mode display (Alt+N): Up / Down switch through the modes (ordered by eigenvalue)
+        if !m.alt && !m.ctrl && matches!(k, Key::Up | Key::Down) && self.modes_ready() {
+            if let Some(ms) = self.modes.as_mut() {
+                let n = ms.result.lock().unwrap().as_ref().and_then(|r| r.as_ref().ok().map(|v| v.len())).unwrap_or(1);
+                ms.idx = if k == Key::Down { (ms.idx + 1).min(n - 1) } else { ms.idx.saturating_sub(1) };
+                ms.phase = 0.5 * std::f64::consts::PI;
+            }
+            return Resp::redraw();
+        }
         if self.show_help {
             let step = (self.last_size.1 as i32 / 2).max(60);
             match k {
@@ -2650,6 +3035,7 @@ impl View {
         let rep = self.repeat.take();
         self.rep_given = rep.is_some();
         let count = rep.unwrap_or(1);
+        self.rep_last = count;
         let had_rep = rep.is_some();
         let r = self.key_inner(k, m, count);
         if had_rep { Resp { redraw: true, ..r } } else { r }
@@ -2744,6 +3130,7 @@ impl View {
             Key::Escape | Key::Enter | Key::Backspace | Key::Tab => Resp::none(),
             Key::Char(c) => match c {
                 // Shift+Ctrl+F: insert the standard SEN reference into a chain without one
+                'F' if m.alt && !m.ctrl => self.fit_params(m.shift),
                 'F' if m.ctrl && m.shift => self.insert_reference(),
                 // Ctrl+G: energies and minimisation on the other grid (Fibonacci <-> Gauss-Legendre)
                 'G' if m.ctrl => {
@@ -2787,6 +3174,14 @@ impl View {
                 }
                 'F' => {
                     self.field = self.field.next();
+                    Resp::redraw()
+                }
+                'I' if m.alt => self.invert_member(!m.shift),
+                'N' if m.alt => self.toggle_modes(m.shift),
+                'A' if m.alt && self.modes.is_some() => {
+                    if let Some(ms) = self.modes.as_mut() {
+                        ms.arrows = !ms.arrows;
+                    }
                     Resp::redraw()
                 }
                 'I' if m.shift => self.insert_frame(),
@@ -2984,7 +3379,8 @@ impl View {
         let has_trace = self.trace_cache.as_ref().map_or(false, |t| t.0 == self.shape && (t.1.len() > 1 || self.min_busy)) && !(self.prefer_profile && n > 1);
         // energy / trace plot next to the 3D view (wide windows) or below it (narrow, tall ones);
         // the |Gp| monitor is always shown while a minimisation runs
-        let plot_rect: Option<(i32, i32, i32, i32)> = if self.show_spectrum || (self.show_langevin && self.show_profile) || ((self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace)) {
+        let mode_job = self.modes.as_ref().map_or(false, |m| m.job.is_some());
+        let plot_rect: Option<(i32, i32, i32, i32)> = if mode_job || self.show_spectrum || (self.show_langevin && self.show_profile) || ((self.show_profile || (self.min_busy && has_trace)) && (n > 1 || has_trace)) {
             if wi >= 520 && hi >= 220 {
                 let pw = ((wi as f32 * self.plot_frac) as i32).clamp(160.min(wi - 160), (wi - 160).max(160));
                 Some((wi - pw, 0, pw, hi))
@@ -3036,6 +3432,39 @@ impl View {
             if self.show_ref {
                 // Ctrl+F: the SEN reference shape, same scale and view as the members
                 d.render_lines(crate::REF_SHAPE, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &[], &[], &[], None, None, None)
+            } else if let Some((dx, cols, s, arrows)) = self.mode_frame() {
+                // Alt+N: the member oscillating along the mode; colour = normal displacement, arrows = displacement
+                let amp = 0.12 * self.radius;
+                let v0 = d.view(self.shape);
+                let mut arr: Vec<Vec<[f32; 3]>> = Vec::new();
+                if let (true, Some(v0)) = (arrows, v0.as_ref()) {
+                    let step = (v0.x.len() / 260).max(1);
+                    for i in (0..v0.x.len()).step_by(step) {
+                        let p = [v0.x[i][0] + s * amp * dx[i][0], v0.x[i][1] + s * amp * dx[i][1], v0.x[i][2] + s * amp * dx[i][2]];
+                        let u = dx[i];
+                        let l = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                        if l < 0.08 {
+                            continue;
+                        }
+                        let len = 0.25 * self.radius * l;
+                        let t = [p[0] + len * u[0] / l, p[1] + len * u[1] / l, p[2] + len * u[2] / l];
+                        // head: two short strokes back from the tip, in the plane of the arrow and the normal
+                        let nn = v0.normals[i];
+                        let mut w = [u[1] * nn[2] - u[2] * nn[1], u[2] * nn[0] - u[0] * nn[2], u[0] * nn[1] - u[1] * nn[0]];
+                        let lw = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+                        if lw < 1e-6 {
+                            w = [nn[1], -nn[0], 0.0];
+                        }
+                        let lw = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt().max(1e-12);
+                        let hb = [t[0] - 0.3 * len * u[0] / l, t[1] - 0.3 * len * u[1] / l, t[2] - 0.3 * len * u[2] / l];
+                        let h1 = [hb[0] + 0.15 * len * w[0] / lw, hb[1] + 0.15 * len * w[1] / lw, hb[2] + 0.15 * len * w[2] / lw];
+                        let h2 = [hb[0] - 0.15 * len * w[0] / lw, hb[1] - 0.15 * len * w[1] / lw, hb[2] - 0.15 * len * w[2] / lw];
+                        arr.push(vec![p, t]);
+                        arr.push(vec![h1, t, h2]);
+                    }
+                }
+                let ac = vec![[0.05f32, 0.45, 0.10]; arr.len()];
+                d.render_deformed(self.shape, &dx, s * amp, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius * 1.15), &arr, &ac, Some(&cols)).map(|img| (img, None))
             } else {
                 d.render_lines(self.shape, self.field, vw as usize, vh as usize, self.rot, zoom, pan, self.bg, Some(self.radius), true, self.section.map(|f| f * r), &marks, &lines, &line_cols, axis, axis2, vcols.as_deref())
             }
@@ -3070,11 +3499,10 @@ impl View {
             None => g.rect(0, 0, vw as i64, vh as i64, crate::render::rgb(bgc)),
         }
         self.profile = None;
-        if let Some(d) = &doc {
-            self.temt = self.elapsed(d);
-        }
         if let (Some(r), Some(d)) = (plot_rect, &doc) {
-            if self.show_spectrum {
+            if mode_job {
+                self.draw_mode_live(&mut g, d, r, fh, dark);
+            } else if self.show_spectrum {
                 self.draw_spectrum(&mut g, d, r, fh, dark);
             } else if self.show_langevin && self.lang_hist.lock().unwrap().is_some() {
                 self.draw_langevin(&mut g, d, r, fh, dark);
@@ -3082,11 +3510,6 @@ impl View {
                 self.draw_trace(&mut g, d, r, fh, dark);
             } else {
                 self.draw_profile(&mut g, d, r, fh, dark);
-            }
-            // footer: elapsed minimisation time of the current member
-            if self.temt.0 > 0.0 {
-                let (rx, ry, rw, rh) = r;
-                text(&mut g, rx + rw - 10, ry + rh - fh - 8, &format!("temt {}", fmt_hms(self.temt.0)), (fh - 3).max(11) as f32, FontKind::Normal, if dark { 0xB0B0B0 } else { 0x606060 }, Align::Right);
             }
         }
 
@@ -3126,6 +3549,9 @@ impl View {
                                 if self.show_tip_trace {
                                     lines.push(self.tiptrace_line());
                                 }
+                                if let Some(ml) = self.mode_line() {
+                                    lines.push(ml);
+                                }
                                 if crate::geom::precision_mixed() {
                                     lines.push(precision_line());
                                 }
@@ -3134,9 +3560,6 @@ impl View {
                                     if self.region_mode == 2 && !rg.info.is_empty() {
                                         lines.push(format!("  {}", rg.info));
                                     }
-                                }
-                                if self.temt.1 > 0.0 {
-                                    lines.push(format!("TEMT {}", fmt_hms(self.temt.1)));
                                 }
                                 if self.show_axis {
                                     if let Some((p, q)) = d.poles(self.shape) {
@@ -3234,13 +3657,20 @@ impl View {
             for l in &mono {
                 tw = tw.max(text_width(l, fsize - 1.0, FontKind::Mono));
             }
+            // the panel stays left of the plot panel
+            if let Some((px0, _, _, _)) = plot_rect {
+                if px0 > 200 {
+                    tw = tw.min(px0 - 30);
+                }
+            }
             let th = lh * (lines.len() + mono.len() + !lights.is_empty() as usize) as i32;
             if rendered.is_some() {
                 blend_rect(&mut g, 6, 6, 6 + tw + 16, 6 + th + 10, panel, 0.72);
             }
             let mut y = 11;
             for (i, l) in lines.iter().enumerate() {
-                text(&mut g, 14, y, l, fsize, if i == 0 { FontKind::Bold } else { FontKind::Normal }, fg, Align::Left);
+                let lc = if l.starts_with(EXPERIMENTAL) { experimental_color(dark) } else { fg };
+                text(&mut g, 14, y, l, fsize, if i == 0 { FontKind::Bold } else { FontKind::Normal }, lc, Align::Left);
                 y += lh;
                 // the status lights below the head line
                 if i == 0 && !lights.is_empty() {
@@ -3592,6 +4022,131 @@ impl View {
 
     /// Ctrl+D: the projected gradient of the current member per spherical-harmonic degree l (log scale): Sobolev
     /// gradient (the parts of |Gp|) and unweighted gradient (high-l content, e.g. quadrature noise of the grid)
+    /// plot panel during a mode string (Alt+Shift+N): the energy of the two saddle searches over the distance from
+    /// the start member (- side to the left), the current points and the saddles marked; then the string profile
+    /// E/Es(s) with its climbing images (the saddles) marked
+    fn draw_mode_live(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
+        let Some(ms) = self.modes.as_ref() else { return };
+        let k = ms.job.as_ref().map_or(0, |j| j.0);
+        let live = ms.live.lock().unwrap();
+        let es = d.set.as_ref().map(|s| s.par.es).unwrap_or(1.0);
+        let (rx, ry, rw, rh) = r;
+        let (fg, grid) = if dark { (0xF0F0F0u32, 0x404048u32) } else { (0x202020u32, 0xD8D8DCu32) };
+        let (fsize, ssize) = (fh as f32, (fh - 3).max(11) as f32);
+        let (cm, cp, red, orange, green, grey) = (0x3060C0u32, 0x209050u32, 0xD02020u32, 0xE08000u32, 0x10A040u32, 0x909098u32);
+        let x0 = rx + 82;
+        let x1 = rx + rw - 22;
+        let y0 = ry + 3 * fh + 40;
+        let y1 = ry + rh - (3 * fh + 14);
+        if x1 - x0 < 40 || y1 - y0 < 30 {
+            return;
+        }
+        if rx > 0 {
+            frame(g, rx, ry, rx, ry + rh - 1, grid, 1);
+        } else {
+            frame(g, rx, ry, rx + rw - 1, ry, grid, 1);
+        }
+        // points (x, y, kind): kind 0 search -, 1 search +, 2 string
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        let string = live.string.clone();
+        let title;
+        let xlab;
+        if let Some((s, e, _, it)) = &string {
+            pts.extend(s.iter().zip(e).map(|(&a, &b)| (a, b)));
+            title = format!("mode {k} string: iteration {it}, E/Es along the path");
+            xlab = "normalised arc length s".to_string();
+        } else {
+            pts.push((0.0, d.view(ms.member).map_or(f64::NAN, |v| v.energy.e) / es));
+            pts.extend(live.minus.iter().map(|p| (-p[0], p[1] / es)));
+            pts.extend(live.plus.iter().map(|p| (p[0], p[1] / es)));
+            title = format!("mode {k}: saddle searches in both directions");
+            xlab = "\u{2212} side  \u{2190}  distance |x \u{2212} x\u{2080}|_W  \u{2192}  + side".to_string();
+        }
+        let fin: Vec<&(f64, f64)> = pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
+        text(g, rx + 14, ry + 8, &title, fsize, FontKind::Normal, fg, Align::Left);
+        if fin.len() < 2 {
+            text(g, rx + 14, ry + 8 + fh + 5, "waiting for the first points \u{2026}", ssize, FontKind::Normal, fg, Align::Left);
+            return;
+        }
+        let (xa, xb) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (ya, yb) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let (xa, xb) = if xb > xa { (xa, xb) } else { (xa - 1.0, xb + 1.0) };
+        let pad = ((yb - ya) * 0.08).max(1e-9);
+        let (ya, yb) = (ya - pad, yb + pad);
+        let px = |x: f64| x0 + ((x1 - x0) as f64 * (x - xa) / (xb - xa)).round() as i32;
+        let py = |y: f64| y1 - ((y1 - y0) as f64 * (y - ya) / (yb - ya)).round() as i32;
+        for i in 0..=4 {
+            let y = ya + (yb - ya) * i as f64 / 4.0;
+            let yy = py(y);
+            for x in x0..=x1 {
+                put(g, x, yy, grid);
+            }
+            text(g, x0 - 6, yy - fh / 2 + 1, &format!("{:.5}", y), ssize, FontKind::Normal, fg, Align::Right);
+        }
+        text(g, x0, y1 + 6, &crate::rser::fmt_g((xa * 1000.0).round() / 1000.0), ssize, FontKind::Normal, fg, Align::Center);
+        text(g, x1, y1 + 6, &crate::rser::fmt_g((xb * 1000.0).round() / 1000.0), ssize, FontKind::Normal, fg, Align::Center);
+        text(g, (x0 + x1) / 2, y1 + fh + 10, &xlab, ssize, FontKind::Normal, fg, Align::Center);
+        if let Some((s, e, climbs, _)) = &string {
+            let lc = if dark { 0x909090 } else { 0x606068 };
+            for w in 1..s.len() {
+                line(g, px(s[w - 1]), py(e[w - 1]), px(s[w]), py(e[w]), lc, false);
+            }
+            for (i, (&a, &b)) in s.iter().zip(e).enumerate() {
+                let c = if climbs.contains(&i) { red } else { cm };
+                disc(g, px(a), py(b), if climbs.contains(&i) { 5 } else { 3 }, c);
+                if climbs.contains(&i) {
+                    text(g, px(a) + 7, py(b) - fh - 2, &format!("saddle {:.6}", b), ssize, FontKind::Normal, red, Align::Left);
+                }
+            }
+            text(g, rx + 14, ry + 8 + fh + 5, &format!("{} images; red: climbing images (saddles)", s.len()), ssize, FontKind::Normal, fg, Align::Left);
+            return;
+        }
+        // the two searches; the start member at 0
+        let e0 = pts[0].1;
+        for (side, col, v) in [(-1.0f64, cm, &live.minus), (1.0, cp, &live.plus)] {
+            let mut last = (px(0.0), py(e0));
+            for p in v.iter() {
+                let q = (px(side * p[0]), py(p[1] / es));
+                let c = match p[3] as i32 {
+                    3 | 4 => grey,
+                    _ => col,
+                };
+                line(g, last.0, last.1, q.0, q.1, c, false);
+                last = q;
+            }
+            // saddles found, the minimum, the current point
+            for p in v.iter() {
+                let q = (px(side * p[0]), py(p[1] / es));
+                match p[3] as i32 {
+                    2 => {
+                        disc(g, q.0, q.1, 6, red);
+                        text(g, q.0 + 8, q.1 - fh - 2, &format!("saddle {:.6}", p[1] / es), ssize, FontKind::Normal, red, Align::Left);
+                    }
+                    4 => {
+                        disc(g, q.0, q.1, 5, green);
+                        text(g, q.0 + 8, q.1 + 2, &format!("minimum {:.6}", p[1] / es), ssize, FontKind::Normal, green, Align::Left);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(p) = v.last() {
+                let q = (px(side * p[0]), py(p[1] / es));
+                let (c, lab) = match p[3] as i32 {
+                    0 => (col, format!("climbing, \u{3bc} {:.2e}", p[2])),
+                    1 => (orange, format!("near the saddle, \u{3bc} {:.2e}", p[2])),
+                    3 => (grey, "descending".to_string()),
+                    _ => (0, String::new()),
+                };
+                if !lab.is_empty() {
+                    disc(g, q.0, q.1, 4, c);
+                    text(g, q.0 + if side < 0.0 { -8 } else { 8 }, q.1 + 4, &lab, ssize, FontKind::Normal, c, if side < 0.0 { Align::Right } else { Align::Left });
+                }
+            }
+        }
+        disc(g, px(0.0), py(e0), 4, fg);
+        text(g, rx + 14, ry + 8 + fh + 5, "blue: \u{2212} side, green: + side; red: saddle, orange: \u{3bc} < 0, grey: descent", ssize, FontKind::Normal, fg, Align::Left);
+    }
+
     fn draw_spectrum(&mut self, g: &mut Image, d: &Doc, r: (i32, i32, i32, i32), fh: i32, dark: bool) {
         use std::hash::{Hash, Hasher};
         let j = self.shape;
@@ -3739,7 +4294,7 @@ impl View {
         }
         // re-orientations of the parameter sphere (Ctrl+U, green), C0 changes (Alt+Up/Down, orange) and switches
         // of the C constraint (Alt+C, violet): dashed vertical lines; consecutive ones labelled once
-        for (mname, label, col) in [("Reorient", "reorient", if dark { 0x40C060u32 } else { 0x209040u32 }), ("C0", "C0", 0xD07010u32), ("Constraint", "C fix", if dark { 0xB080E0u32 } else { 0x8040C0u32 })] {
+        for (mname, label, col) in [("Reorient", "reorient", if dark { 0x40C060u32 } else { 0x209040u32 }), ("C0", "C0", 0xD07010u32), ("Constraint", "C fix", if dark { 0xB080E0u32 } else { 0x8040C0u32 }), ("Invert", "invert", 0xC02060u32)] {
             for k in 1..n {
                 if tr[k].method == mname {
                     let x = px(k);
@@ -3754,6 +4309,7 @@ impl View {
                         let row = match mname {
                             "C0" => 2,
                             "Constraint" => 3,
+                            "Invert" => 4,
                             _ => 1,
                         };
                         text(g, x + 3, y0 + row * (fh + 2) + 2, label, ssize, FontKind::Normal, col, Align::Left);
@@ -3815,6 +4371,76 @@ impl View {
             text(g, (x0 + x1) / 2, y1 + fh + 10, "step", ssize, FontKind::Normal, fg, Align::Center);
         }
     }
+}
+
+/// the quicklook stored in saved files ($quicklook_png): 400 x 400 pixels, member j in three views (oblique, side,
+/// top) coloured by the mean curvature H, and a panel with its numbers (L, C0, A, V, v, C, E, E/Es, |Gp|,
+/// spicules, the recorded $LCh snapshots, $StringTrans images, TCT)
+pub fn quicklook_image(doc: &Doc, j: usize) -> Option<Image> {
+    let (w, h) = (400usize, 400usize);
+    let (pw, ph) = (w / 2, h / 2);
+    let mut g = Image::new(w, h, [1.0, 1.0, 1.0]);
+    let views = [(0.0, DEFAULT_PHI, "oblique"), (0.0, -90.0, "side"), (0.0, 0.0, "top")];
+    let fg = 0x202020u32;
+    for (k, (th, ph_deg, lab)) in views.iter().enumerate() {
+        let (img, _) = doc.render_ex(j, Field::H, pw, ph, crate::render::view_matrix(*th, *ph_deg), 1.0, (0.0, 0.0), Some([1.0, 1.0, 1.0]), None, false, None, &[])?;
+        let (ox, oy) = ((k % 2) * pw, (k / 2) * ph);
+        for y in 0..ph.min(img.h) {
+            for x in 0..pw.min(img.w) {
+                g.px[(oy + y) * w + ox + x] = img.px[y * img.w + x];
+            }
+        }
+        text(&mut g, ox as i32 + 6, oy as i32 + 4, lab, 12.0, FontKind::Normal, fg, Align::Left);
+    }
+    // frames between the panels
+    for i in 0..w {
+        g.px[ph * w + i] = 0x00C8C8CC;
+    }
+    for y in 0..h {
+        g.px[y * w + pw] = 0x00C8C8CC;
+    }
+    let s = doc.set.as_ref().ok()?;
+    let v = doc.view(j)?;
+    let e = &v.energy;
+    let n = doc.n_shapes();
+    let mut lines: Vec<String> = vec![
+        if doc.name.chars().count() > 23 { doc.name.chars().take(22).collect::<String>() + "\u{2026}" } else { doc.name.clone() },
+        format!("{} / {}, L = {}{}", if j < n { "member ".to_string() + &(j + 1).to_string() } else { doc.shape_label(j) }, n, s.l, if s.pointsym { " (p.s.)" } else { "" }),
+        format!("C0 = {}", crate::rser::fmt_g(doc.c0(j))),
+        format!("A = {}  V = {}", crate::rser::fmt_g((e.area * 1e4).round() / 1e4), crate::rser::fmt_g((e.volume * 1e4).round() / 1e4)),
+        format!("v = {:.6}   C = {}", e.v_red, crate::rser::fmt_g((e.curv * 1e4).round() / 1e4)),
+        format!("E = {} aJ", crate::rser::fmt_sig(e.e, 10)),
+        format!("E/Es = {:.8}", e.e / s.par.es),
+    ];
+    if let Some(gn) = doc.cached_grad(j) {
+        lines.push(format!("|Gp| = {:.3e}", gn.gp));
+    }
+    if let Some(sp) = doc.cached_spicules(j) {
+        lines.push(format!("spicules: {}", sp.n));
+    }
+    let hf = v.field(Field::H).map(crate::render::zlim);
+    if let Some((a, b)) = hf {
+        lines.push(format!("H: {:.3} .. {:.3} (1-99 %)", a, b));
+    }
+    if s.n_la > 0 {
+        lines.push(format!("$LCh / $LA: {} snapshots", s.n_la));
+    }
+    if let Some(st) = s.string_trans.as_ref() {
+        lines.push(format!("$StringTrans: {} images", st.e.len()));
+    }
+    lines.push(format!("TCT {}", fmt_hms(doc.tct())));
+    lines.push(format!("MemRBCV {}", crate::utc_now().chars().take(16).collect::<String>()));
+    let mut y = ph as i32 + 8;
+    for (i, l) in lines.iter().enumerate() {
+        text(&mut g, pw as i32 + 8, y, l, if i == 0 { 12.0 } else { 11.5 }, if i == 0 { FontKind::Bold } else { FontKind::Normal }, fg, Align::Left);
+        y += 15;
+    }
+    Some(g)
+}
+
+/// the quicklook as PNG bytes
+pub fn quicklook_png(doc: &Doc, j: usize) -> Option<Vec<u8>> {
+    quicklook_image(doc, j).map(|img| crate::render::png_bytes(&img))
 }
 
 /// thumbnail image (shape 0, white background)
@@ -4167,6 +4793,8 @@ pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+2 / Ctrl+Shift+2", "Hessian weights per (l, m) / per l"),
             ("Ctrl+3", "physical weights"),
             ("Alt+E", "moduli, reference, A / V / C targets, C0 + estimate"),
+            ("Alt+N", "lowest modes of the constrained Hessian, animated; \u{2191}\u{2193} next mode, Alt+A arrows"),
+            ("Alt+I (+Shift)", "invert the member in a sphere (inside out), C0 \u{2192} \u{2212}C0 (Shift: about the largest inscribed ball)"),
             ("Alt+PgUp / PgDn (+Shift)", "C target \u{b1} 0.1 (\u{b1} 0.01)"),
             ("Ctrl+G", "grid: Fibonacci \u{2194} Gauss\u{2013}Legendre"),
             ("Alt+C", "C constraint: auto \u{2192} off \u{2192} on"),
@@ -4219,7 +4847,28 @@ pub const HELP_KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Q", "quit"),
         ],
     ),
+    (
+        "Experimental (results not validated)",
+        &[
+            ("Alt+Shift+N", "EXPERIMENTAL: (mode display) saddles, minima along the mode, string"),
+            ("Alt+F (+Shift)", "EXPERIMENTAL: fit C0, Ka, mu to make the shape an equilibrium (Shift: apply the fit)"),
+            ("--explore DIR", "EXPERIMENTAL (command line): recursive search of minima and saddles along the modes"),
+            ("--mode-string, --fit-params", "EXPERIMENTAL (command line): Alt+Shift+N / Alt+F without window"),
+        ],
+    ),
 ];
+
+/// prefix of the info lines, messages and help entries of experimental tools (drawn in red)
+pub const EXPERIMENTAL: &str = "EXPERIMENTAL";
+
+/// red for experimental entries
+fn experimental_color(dark: bool) -> u32 {
+    if dark {
+        0xFF6A6A
+    } else {
+        0xC81E1E
+    }
+}
 
 /// draw the keyboard help over the whole image: sections in columns (as many as fit), scrolled by `scroll` pixels;
 /// returns the scroll offset clamped to the content
@@ -4285,13 +4934,14 @@ fn draw_help(g: &mut Image, scroll: i32, dark: bool, small: bool) -> i32 {
         for &i in cs {
             let (title, items) = HELP_KEYS[i];
             if y >= top - 2 && y + lh <= h {
-                text(g, x, y, title, hs, FontKind::Bold, accent, Align::Left);
+                text(g, x, y, title, hs, FontKind::Bold, if title.starts_with("Experimental") { experimental_color(dark) } else { accent }, Align::Left);
             }
             y += lh + 3;
             for (k, a) in items.iter() {
                 if y >= top - 2 && y + lh <= h {
-                    text(g, x + kw, y, k, fs, FontKind::Bold, fg, Align::Right);
-                    text(g, x + kw + 14, y, a, fs, FontKind::Normal, fg, Align::Left);
+                    let c = if a.starts_with(EXPERIMENTAL) { experimental_color(dark) } else { fg };
+                    text(g, x + kw, y, k, fs, FontKind::Bold, c, Align::Right);
+                    text(g, x + kw + 14, y, a, fs, FontKind::Normal, c, Align::Left);
                 }
                 y += lh;
             }

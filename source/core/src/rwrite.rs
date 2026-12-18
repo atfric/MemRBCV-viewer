@@ -19,6 +19,8 @@ pub enum V {
     Lgl(Vec<i32>),
     Str(Vec<Option<String>>),
     List(Vec<W>),
+    /// a raw vector (bytes), e.g. a PNG image
+    Raw(Vec<u8>),
 }
 
 pub const NA_INT: i32 = i32::MIN;
@@ -162,6 +164,7 @@ impl Writer {
             V::Lgl(_) => 10,
             V::Str(_) => 16,
             V::List(_) => 19,
+            V::Raw(_) => 24,
         };
         let is_obj = w.attr.iter().any(|a| a.0 == "class");
         self.int(ty | if is_obj { 1 << 8 } else { 0 } | if w.attr.is_empty() { 0 } else { 1 << 9 });
@@ -189,6 +192,10 @@ impl Writer {
                 for e in x {
                     self.item(e);
                 }
+            }
+            V::Raw(x) => {
+                self.int(x.len() as i32);
+                self.b.extend_from_slice(x);
             }
             V::Null => {}
         }
